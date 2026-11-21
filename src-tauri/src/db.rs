@@ -1,0 +1,21 @@
+// SQLite 初始化：在应用数据目录创建 intebuddy.db 并建表
+
+use std::fs::create_dir_all;
+
+use rusqlite::Connection;
+use tauri::{AppHandle, Manager};
+
+const SCHEMA: &str = include_str!("schema.sql");
+
+pub fn init(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = app.path().app_data_dir()?;
+    create_dir_all(&dir)?;
+
+    let path = dir.join("intebuddy.db");
+    let conn = Connection::open(&path)?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    conn.execute_batch(SCHEMA)?;
+
+    crate::logging::info(&format!("数据库就绪: {}", path.display()));
+    Ok(())
+}

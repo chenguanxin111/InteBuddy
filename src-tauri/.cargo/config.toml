@@ -1,0 +1,17 @@
+# 项目级 cargo 镜像配置：仅影响本仓库的构建，不修改全局配置。
+# 说明：清华镜像只镜像了索引，包体仍指向 static.crates.io（本机网络不可达），
+# 因此改用 rsproxy（索引与包体均镜像）。
+# 如需恢复官方源，删除本文件即可。
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+git-fetch-with-cli = true
+
+[http]
+# Windows 上偶发 CRYPT_E_REVOCATION_OFFLINE（吊销服务器不可达）导致握手失败，
+# 关闭证书吊销检查以规避；仍会校验证书链本身。
+check-revoke = false

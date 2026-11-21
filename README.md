@@ -5,7 +5,7 @@
 
 ## 当前状态
 
-项目处于方案设计阶段，尚未开始编码。
+M0（环境与空壳）已完成：Tauri v2 窗口、托盘常驻、窗口尺寸记忆、SQLite 初始化与文件日志。
 
 - 产品与技术方案：[InteBuddy_初版方案.md](./InteBuddy_%E5%88%9D%E7%89%88%E6%96%B9%E6%A1%88.md)
 
@@ -20,15 +20,30 @@
 | 模型服务 | DeepSeek API |
 | 信源 | 知乎开放平台（站内搜索 / 全网搜索）、arXiv API |
 
-## 运行环境（待补充）
+## 运行环境
 
-- Windows 10 / 11，需安装 WebView2 运行时
-- Node.js 与 npm
-- Rust stable 工具链（x86_64-pc-windows-msvc）
+- Windows 10 / 11，需安装 WebView2 运行时（Windows 11 通常自带）
+- Node.js 20 及以上与 npm
+- Rust stable 工具链（x86_64-pc-windows-msvc）与 MSVC C++ 生成工具
 
-## 安装与启动（待补充）
+## 安装与启动
 
-编码开始后在此补充。
+```powershell
+npm install
+npm run tauri dev
+```
+
+打包安装程序：
+
+```powershell
+npm run tauri build
+```
+
+运行后关闭窗口不会退出程序，应用会驻留托盘；单击托盘图标可重新显示主界面，退出需使用托盘菜单。
+
+## 数据位置
+
+任务、条目与配置保存在本机应用数据目录（界面「运行状态」中会显示具体路径），不随仓库分发。
 
 ## 注意事项
 
