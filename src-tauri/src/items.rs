@@ -1,0 +1,139 @@
+// 情报条目的入库与查询
+
+use rusqlite::{params, Connection};
+use serde::Serialize;
+
+/// 待入库的规范化条目
+pub struct NewItem {
+    pub source: String,
+    pub external_id: String,
+    pub title: String,
+    pub url: String,
+    pub url_norm: String,
+    pub title_fp: String,
+    pub author: String,
+    pub published_at: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemRow {
+    pub id: i64,
+    pub source: String,
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    pub published_at: String,
+    pub snippet: String,
+}
+
+/// 批量入库，返回新增条数。
+/// 去重规则：链接规范化后相同，或标题指纹相同，视为已存在，直接跳过。
+pub fn insert_many(conn: &Connection, items: &[NewItem]) -> rusqlite::Result<usize> {
+    let mut inserted = 0;
+
+    for item in items {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE url_norm = ?1 OR title_fp = ?2)",
+            params![item.url_norm, item.title_fp],
+            |row| row.get(0),
+        )?;
+
+        if exists {
+            continue;
+        }
+
+        conn.execute(
+            "INSERT INTO items
+               (source, external_id, title, url, url_norm, title_fp, author, published_at, snippet)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                item.source,
+                item.external_id,
+                item.title,
+                item.url,
+                item.url_norm,
+                item.title_fp,
+                item.author,
+                item.published_at,
+                item.snippet
+            ],
+        )?;
+        inserted += 1;
+    }
+
+    Ok(inserted)
+}
+
+pub fn list(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<ItemRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, source, title, url, author, published_at, snippet
+           FROM items
+          ORDER BY published_at DESC, id DESC
+          LIMIT ?1",
+    )?;
+
+    let rows = stmt.query_map(params![limit.min(200)], |row| {
+        Ok(ItemRow {
+            id: row.get(0)?,
+            source: row.get(1)?,
+            title: row.get(2)?,
+            url: row.get(3)?,
+            author: row.get(4)?,
+            published_at: row.get(5)?,
+            snippet: row.get(6)?,
+        })
+    })?;
+
+    rows.collect()
+}
+
+pub fn count(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        conn
+    }
+
+    fn sample(url: &str, title: &str) -> NewItem {
+        NewItem {
+            source: "arxiv".to_string(),
+            external_id: "test".to_string(),
+            title: title.to_string(),
+            url: url.to_string(),
+            url_norm: crate::arxiv::normalize_url(url),
+            title_fp: crate::arxiv::fingerprint(title),
+            author: "tester".to_string(),
+            published_at: "2026-11-20T00:00:00Z".to_string(),
+            snippet: String::new(),
+        }
+    }
+
+    #[test]
+    fn dedupes_by_normalized_url_and_title() {
+        let conn = memory_db();
+
+        assert_eq!(insert_many(&conn, &[sample("https://a.com/1", "Paper A")]).unwrap(), 1);
+        // 同一链接，仅多了跟踪参数
+        assert_eq!(
+            insert_many(&conn, &[sample("https://a.com/1?utm_source=x", "Paper A2")]).unwrap(),
+            0
+        );
+        // 不同链接但标题相同
+        assert_eq!(
+            insert_many(&conn, &[sample("https://b.com/2", "Paper, A!")]).unwrap(),
+            0
+        );
+        // 全新内容
+        assert_eq!(insert_many(&conn, &[sample("https://c.com/3", "Paper B")]).unwrap(), 1);
+        assert_eq!(count(&conn).unwrap(), 2);
+    }
+}

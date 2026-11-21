@@ -7,7 +7,8 @@ use tauri::{AppHandle, Manager};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
-pub fn init(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+/// 打开数据库、建表并返回连接，由调用方放进应用状态。
+pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
     let dir = app.path().app_data_dir()?;
     create_dir_all(&dir)?;
 
@@ -17,5 +18,5 @@ pub fn init(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     conn.execute_batch(SCHEMA)?;
 
     crate::logging::info(&format!("数据库就绪: {}", path.display()));
-    Ok(())
+    Ok(conn)
 }
