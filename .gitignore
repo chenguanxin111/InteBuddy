@@ -1,0 +1,28 @@
+# 作业与课程材料（不纳入代码仓库）
+作业要求/
+
+# 依赖与构建产物
+node_modules/
+dist/
+dist-ssr/
+src-tauri/target/
+*.local
+
+# 环境与密钥
+.env
+.env.*
+!.env.example
+
+# 本地数据
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+*.log
+
+# 编辑器与工具
+.vscode/
+.idea/
+.trae/
+.DS_Store
+Thumbs.db
