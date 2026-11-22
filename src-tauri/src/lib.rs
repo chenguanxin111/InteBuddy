@@ -8,18 +8,19 @@ mod llm;
 mod logging;
 mod preferences;
 mod runner;
+mod scheduler;
 mod settings;
 mod tasks;
 mod tray;
 mod zhihu;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection};
 use tauri::{Manager, State, WindowEvent};
 
 pub struct AppState {
-    pub db: Mutex<Connection>,
+    pub db: Arc<Mutex<Connection>>,
 }
 
 #[tauri::command]
@@ -514,14 +515,16 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             logging::init(app.handle())?;
             logging::info("应用启动");
             let conn = db::init(app.handle())?;
             app.manage(AppState {
-                db: Mutex::new(conn),
+                db: Arc::new(Mutex::new(conn)),
             });
             tray::create(app.handle())?;
+            scheduler::spawn(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

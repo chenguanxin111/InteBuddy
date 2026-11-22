@@ -6,7 +6,7 @@ use tauri::{AppHandle, Manager};
 
 pub fn create(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let open = MenuItem::with_id(app, "open", "打开主界面", true, None::<&str>)?;
-    let run_all = MenuItem::with_id(app, "run_all", "立即执行全部", false, None::<&str>)?;
+    let run_all = MenuItem::with_id(app, "run_all", "立即执行全部", true, None::<&str>)?;
     let pause_all = MenuItem::with_id(app, "pause_all", "暂停全部", false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &run_all, &pause_all, &quit])?;
@@ -21,8 +21,29 @@ pub fn create(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 crate::logging::info("用户从托盘退出");
                 app.exit(0);
             }
-            "run_all" | "pause_all" => {
-                crate::logging::info("执行与暂停功能将在 M5 实现");
+            "run_all" => {
+                crate::logging::info("托盘：立即执行全部任务");
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let (ids, cfg) = {
+                        let state = handle.state::<crate::AppState>();
+                        let Ok(conn) = state.db.lock() else {
+                            return;
+                        };
+                        let ids = crate::tasks::active_ids(&conn).unwrap_or_default();
+                        (ids, crate::settings::load_llm(&conn))
+                    };
+
+                    let db = handle.state::<crate::AppState>().db.clone();
+                    for id in ids {
+                        if let Err(e) = crate::runner::run_task(&db, &cfg, id).await {
+                            crate::logging::warn(&format!("托盘执行任务 #{id} 失败: {e}"));
+                        }
+                    }
+                });
+            }
+            "pause_all" => {
+                crate::logging::info("暂停全部功能将在后续版本提供");
             }
             _ => {}
         })

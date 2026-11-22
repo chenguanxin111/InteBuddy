@@ -5,6 +5,79 @@ use serde::Serialize;
 
 use crate::llm::{DraftFrequency, TaskDraft};
 
+/// 计算下一次执行时间；手动任务返回 None
+pub fn compute_next(freq_type: &str, freq_time: &str) -> Option<String> {
+    use chrono::{Datelike, Duration, Local, NaiveTime, Weekday};
+
+    if freq_type == "manual" {
+        return None;
+    }
+
+    let time = NaiveTime::parse_from_str(freq_time.trim(), "%H:%M")
+        .unwrap_or_else(|_| NaiveTime::from_hms_opt(8, 30, 0).unwrap());
+    let now = Local::now().naive_local();
+    let mut date = now.date();
+
+    if freq_type == "weekly" {
+        while date.weekday() != Weekday::Mon {
+            date = date.succ_opt()?;
+        }
+        if date.and_time(time) <= now {
+            date += Duration::days(7);
+        }
+    } else if date.and_time(time) <= now {
+        date = date.succ_opt()?;
+    }
+
+    Some(date.and_time(time).format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+/// 到期且需要执行的任务 id
+pub fn due_ids(conn: &Connection, now: &str) -> rusqlite::Result<Vec<i64>> {    let mut stmt = conn.prepare(
+        "SELECT id FROM tasks
+          WHERE status = 'active'
+            AND freq_type != 'manual'
+            AND (next_run_at IS NULL OR next_run_at <= ?1)
+          ORDER BY id",
+    )?;
+    let rows = stmt.query_map(params![now], |row| row.get(0))?;
+    rows.collect()
+}
+
+/// 所有启用中的任务 id（托盘“立即执行全部”）
+pub fn active_ids(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare("SELECT id FROM tasks WHERE status = 'active' ORDER BY id")?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    rows.collect()
+}
+
+/// 启动时补齐缺失的下次执行时间
+pub fn ensure_schedules(conn: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id, freq_type, freq_time FROM tasks
+          WHERE status = 'active' AND freq_type != 'manual' AND next_run_at IS NULL",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    for (id, freq_type, freq_time) in rows {
+        if let Some(next) = compute_next(&freq_type, &freq_time) {
+            conn.execute(
+                "UPDATE tasks SET next_run_at = ?2 WHERE id = ?1",
+                params![id, next],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRow {
@@ -60,6 +133,13 @@ pub fn create(conn: &mut Connection, draft: &TaskDraft) -> rusqlite::Result<Task
     }
 
     tx.commit()?;
+
+    if let Some(next) = compute_next(&draft.freq.freq_type, &draft.freq.time) {
+        conn.execute(
+            "UPDATE tasks SET next_run_at = ?2 WHERE id = ?1",
+            params![task_id, next],
+        )?;
+    }
 
     let row = conn.query_row(
         "SELECT id, name, status, freq_type, freq_time, sources, next_run_at, created_at
@@ -169,6 +249,13 @@ pub fn update(conn: &mut Connection, id: i64, draft: &TaskDraft) -> rusqlite::Re
     insert_children(&tx, id, draft)?;
 
     tx.commit()?;
+
+    if let Some(next) = compute_next(&draft.freq.freq_type, &draft.freq.time) {
+        conn.execute(
+            "UPDATE tasks SET next_run_at = ?2 WHERE id = ?1",
+            params![id, next],
+        )?;
+    }
 
     conn.query_row(
         "SELECT id, name, status, freq_type, freq_time, sources, next_run_at, created_at

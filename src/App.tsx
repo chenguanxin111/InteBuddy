@@ -584,6 +584,7 @@ export default function App() {
               <div className="task-name">{task.name}</div>
               <div className="task-meta">
                 {taskFreqText(task)} · {task.sources.map((s) => SOURCE_LABEL[s] ?? s).join(" / ")}
+                {task.nextRunAt ? ` · 下次 ${task.nextRunAt.slice(0, 16)}` : ""}
               </div>
             </div>
           ))
