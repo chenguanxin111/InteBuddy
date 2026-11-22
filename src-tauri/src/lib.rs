@@ -17,7 +17,7 @@ mod zhihu;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use tauri::{Manager, State, WindowEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
 
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
@@ -237,6 +237,12 @@ async fn run_task_now(
 fn get_latest_brief(state: State<'_, AppState>) -> Result<Option<runner::BriefView>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     runner::latest_brief(&conn)
+}
+
+#[tauri::command]
+fn get_brief(state: State<'_, AppState>, id: i64) -> Result<Option<runner::BriefView>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    runner::get_brief(&conn, id)
 }
 
 #[tauri::command]
@@ -835,6 +841,32 @@ pub fn run() {
                 db: Arc::new(Mutex::new(conn)),
             });
             tray::create(app.handle())?;
+
+            // 通知点击：显示主窗口并通知前端跳转到对应简报
+            {
+                use tauri_plugin_notification::NotificationExt;
+                let handle = app.handle().clone();
+                if let Err(e) = app.notification().on_action(move |action| {
+                    if action.action_id() != "tap" {
+                        return;
+                    }
+                    let brief_id = action
+                        .notification()
+                        .and_then(|notification| notification.extra().get("briefId"))
+                        .and_then(|value| value.as_i64());
+
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
+                    logging::info(&format!("通知被点击，跳转简报 {brief_id:?}"));
+                    let _ = handle.emit("brief://open", brief_id);
+                }) {
+                    logging::warn(&format!("注册通知点击回调失败: {e}"));
+                }
+            }
+
             scheduler::spawn(app.handle().clone());
             Ok(())
         })
@@ -858,6 +890,7 @@ pub fn run() {
             plan_message,
             run_task_now,
             get_latest_brief,
+            get_brief,
             submit_feedback,
             list_preferences,
             confirm_preference,

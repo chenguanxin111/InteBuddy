@@ -46,11 +46,13 @@ async fn tick(app: &AppHandle) {
 
     let db: Arc<std::sync::Mutex<Connection>> = app.state::<AppState>().db.clone();
     let mut ready = 0usize;
+    let mut last_brief: Option<i64> = None;
 
     for id in ids {
         match crate::runner::run_task(&db, &cfg, id).await {
-            Ok(_) => {
+            Ok(summary) => {
                 ready += 1;
+                last_brief = Some(summary.brief.id);
                 crate::logging::info(&format!("定时任务 #{id} 执行完成"));
             }
             Err(e) => crate::logging::warn(&format!("定时任务 #{id} 执行失败: {e}")),
@@ -77,7 +79,7 @@ async fn tick(app: &AppHandle) {
         if is_quiet_hours() {
             crate::logging::info(&format!("静默时段，跳过系统通知（{ready} 份新简报）"));
         } else {
-            notify(app, ready);
+            notify(app, ready, last_brief);
         }
     }
 }
@@ -88,22 +90,27 @@ fn is_quiet_hours() -> bool {
     hour >= 22 || hour < 8
 }
 
-fn notify(app: &AppHandle, count: usize) {
+fn notify(app: &AppHandle, count: usize, brief_id: Option<i64>) {
     use tauri_plugin_notification::NotificationExt;
 
     let body = if count == 1 {
-        "1 份新简报已生成".to_string()
+        "1 份新简报已生成，点击查看".to_string()
     } else {
-        format!("{count} 份新简报已生成")
+        format!("{count} 份新简报已生成，点击查看最新一份")
     };
 
-    if let Err(e) = app
+    let mut builder = app
         .notification()
         .builder()
         .title("InteBuddy")
-        .body(body)
-        .show()
-    {
+        .body(body);
+
+    // 把简报 ID 带进通知，点击时据此跳转到对应简报
+    if let Some(id) = brief_id {
+        builder = builder.extra("briefId", id);
+    }
+
+    if let Err(e) = builder.show() {
         crate::logging::warn(&format!("系统通知发送失败: {e}"));
     } else {
         crate::logging::info(&format!("已发送系统通知（{count} 份新简报）"));

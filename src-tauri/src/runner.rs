@@ -358,6 +358,36 @@ pub fn latest_brief(conn: &Connection) -> Result<Option<BriefView>, String> {
         return Ok(None);
     };
 
+    build_brief_view(conn, id, task_id, status, digest_text, missing_text).map(Some)
+}
+
+/// 按 ID 读取指定简报，用于通知点击后跳转到对应那一份
+pub fn get_brief(conn: &Connection, id: i64) -> Result<Option<BriefView>, String> {
+    let row: Option<(Option<i64>, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT task_id, status, digest, missing_sources FROM briefs WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let Some((task_id, status, digest_text, missing_text)) = row else {
+        return Ok(None);
+    };
+
+    build_brief_view(conn, id, task_id, status, digest_text, missing_text).map(Some)
+}
+
+fn build_brief_view(
+    conn: &Connection,
+    id: i64,
+    task_id: Option<i64>,
+    status: String,
+    digest_text: String,
+    missing_text: Option<String>,
+) -> Result<BriefView, String> {
+
     let digest: BriefDigest = serde_json::from_str(&digest_text).unwrap_or(BriefDigest {
         key_points: Vec::new(),
         sections: Vec::new(),
@@ -419,7 +449,7 @@ pub fn latest_brief(conn: &Connection) -> Result<Option<BriefView>, String> {
         )
         .unwrap_or_default();
 
-    Ok(Some(BriefView {
+    Ok(BriefView {
         id,
         task_id,
         task_name,
@@ -429,7 +459,7 @@ pub fn latest_brief(conn: &Connection) -> Result<Option<BriefView>, String> {
         sections,
         missing_sources: missing,
         degraded: status == "degraded",
-    }))
+    })
 }
 
 fn filter_reason(item: &NewItem, blocks: &[String]) -> Option<String> {

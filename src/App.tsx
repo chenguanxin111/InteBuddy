@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { briefToMarkdown, briefToPng, exportFileStem } from "./export";
 import "./App.css";
@@ -369,6 +370,38 @@ export default function App() {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, sending]);
+
+  // 系统通知点击后跳转到对应简报
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    void listen<number | null>("brief://open", (event) => {
+      setTab("brief");
+      setBriefError("");
+      void (async () => {
+        try {
+          if (event.payload != null) {
+            const view = await invoke<BriefView | null>("get_brief", { id: event.payload });
+            if (view) setBrief(view);
+          } else {
+            const view = await invoke<BriefView | null>("get_latest_brief");
+            if (view) setBrief(view);
+          }
+        } catch (e) {
+          setBriefError(String(e));
+        }
+      })();
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   async function send() {
     const text = input.trim();
