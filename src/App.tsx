@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
@@ -19,24 +19,226 @@ type FetchResult = {
   skipped: number;
 };
 
+type TaskRow = {
+  id: number;
+  name: string;
+  status: string;
+  freqType: string;
+  freqTime: string;
+  sources: string[];
+  nextRunAt: string | null;
+  createdAt: string;
+};
+
+type Draft = {
+  name: string;
+  topics: string[];
+  keywords: string[];
+  blocks: string[];
+  sources: string[];
+  freq: { type: string; time: string };
+  missing: string[];
+  question: string;
+};
+
+type ChatMessage = {
+  id: number;
+  role: "user" | "assistant";
+  text: string;
+  draft?: Draft;
+  action?: "create" | "update";
+  taskId?: number | null;
+  confirmed?: boolean;
+  failed?: boolean;
+};
+
+type PlanResult = {
+  action: "create" | "update";
+  taskId: number | null;
+  draft: Draft;
+  reply: string;
+};
+
+type LlmSettings = {
+  baseUrl: string;
+  model: string;
+  keyHint: string;
+};
+
 const SOURCE_LABEL: Record<string, string> = {
   arxiv: "arXiv",
   zhihu_site: "知乎站内",
   zhihu_global: "知乎全网",
 };
 
+const ALL_SOURCES = ["zhihu_site", "zhihu_global", "arxiv"];
+
+function splitTerms(value: string): string[] {
+  return value
+    .split(/[,，、;；\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function freqText(freq: Draft["freq"]): string {
+  if (freq.type === "manual") return "手动执行";
+  if (freq.type === "weekly") return `每周一 ${freq.time}`;
+  return `每天 ${freq.time}`;
+}
+
+function taskFreqText(task: TaskRow): string {
+  if (task.freqType === "manual") return "手动执行";
+  if (task.freqType === "weekly") return `每周一 ${task.freqTime}`;
+  return `每天 ${task.freqTime}`;
+}
+
+/** 把结构化草稿翻译成人话，先给结论再挂细节，避免直接铺表单 */
+function summarize(draft: Draft): string {
+  const parts: string[] = [];
+  const topic = draft.topics.length ? draft.topics.join("、") : draft.name;
+  parts.push(`我理解你要关注「${topic}」。`);
+  if (draft.keywords.length) parts.push(`检索词：${draft.keywords.join("、")}。`);
+  if (draft.blocks.length) parts.push(`会排除：${draft.blocks.join("、")}。`);
+  const sources = draft.sources.map((s) => SOURCE_LABEL[s] ?? s).join("、");
+  parts.push(`频率：${freqText(draft.freq)}${sources ? `；来源：${sources}` : ""}。`);
+  if (draft.question) parts.push(draft.question);
+  return parts.join("");
+}
+
+function DraftEditor({
+  draft,
+  onChange,
+}: {
+  draft: Draft;
+  onChange: (patch: Partial<Draft>) => void;
+}) {
+  function toggleSource(source: string) {
+    const next = draft.sources.includes(source)
+      ? draft.sources.filter((s) => s !== source)
+      : [...draft.sources, source];
+    onChange({ sources: next });
+  }
+
+  return (
+    <>
+      <label>
+        任务名称
+        <input value={draft.name} onChange={(e) => onChange({ name: e.currentTarget.value })} />
+      </label>
+
+      <div className="field">
+        <span className="label">主题</span>
+        <div>
+          {draft.topics.map((topic) => (
+            <span className="chip" key={topic}>
+              {topic}
+            </span>
+          ))}
+        </div>
+      </div>
+
+      <label>
+        检索词（逗号分隔）
+        <input
+          value={draft.keywords.join("、")}
+          onChange={(e) => onChange({ keywords: splitTerms(e.currentTarget.value) })}
+        />
+      </label>
+
+      <label>
+        屏蔽词（逗号分隔，可留空）
+        <input
+          value={draft.blocks.join("、")}
+          onChange={(e) => onChange({ blocks: splitTerms(e.currentTarget.value) })}
+        />
+      </label>
+
+      <div className="field">
+        <span className="label">频率</span>
+        <div className="inline">
+          <select
+            value={draft.freq.type}
+            onChange={(e) => onChange({ freq: { ...draft.freq, type: e.currentTarget.value } })}
+          >
+            <option value="manual">手动</option>
+            <option value="daily">每日</option>
+            <option value="weekly">每周</option>
+          </select>
+          <input
+            type="time"
+            value={draft.freq.time}
+            disabled={draft.freq.type === "manual"}
+            onChange={(e) => onChange({ freq: { ...draft.freq, time: e.currentTarget.value } })}
+          />
+        </div>
+      </div>
+
+      <div className="field">
+        <span className="label">信源</span>
+        <div>
+          {ALL_SOURCES.map((source) => (
+            <label className="check" key={source}>
+              <input
+                type="checkbox"
+                checked={draft.sources.includes(source)}
+                onChange={() => toggleSource(source)}
+              />
+              {SOURCE_LABEL[source]}
+            </label>
+          ))}
+        </div>
+      </div>
+    </>
+  );
+}
+
 export default function App() {
-  const [query, setQuery] = useState("large language model");
+  const idRef = useRef(1);
+  const nextId = () => idRef.current++;
+
+  const [tab, setTab] = useState<"chat" | "items">("chat");
+  const [messages, setMessages] = useState<ChatMessage[]>([
+    {
+      id: 0,
+      role: "assistant",
+      text: "告诉我你关注什么，我会整理成监控任务。例如：我关注 AI 大模型动向，每天早上 8 点提醒我，别推营销号内容。",
+    },
+  ]);
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [expandedId, setExpandedId] = useState<number | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [items, setItems] = useState<Item[]>([]);
   const [total, setTotal] = useState(0);
+  const [query, setQuery] = useState("large language model");
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
 
+  const [detailTask, setDetailTask] = useState<TaskRow | null>(null);
+  const [detailDraft, setDetailDraft] = useState<Draft | null>(null);
+  const [detailError, setDetailError] = useState("");
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [baseUrl, setBaseUrl] = useState("");
+  const [model, setModel] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [keyHint, setKeyHint] = useState("");
+  const [testing, setTesting] = useState(false);
+  const [testMsg, setTestMsg] = useState("");
+  const [settingsError, setSettingsError] = useState("");
+  const [savingSettings, setSavingSettings] = useState(false);
+
   async function refresh() {
     try {
-      const list = await invoke<Item[]>("list_items", { limit: 100 });
-      const count = await invoke<number>("count_items");
+      const [taskList, list, count] = await Promise.all([
+        invoke<TaskRow[]>("list_tasks"),
+        invoke<Item[]>("list_items", { limit: 100 }),
+        invoke<number>("count_items"),
+      ]);
+      setTasks(taskList);
       setItems(list);
       setTotal(count);
     } catch (e) {
@@ -47,6 +249,101 @@ export default function App() {
   useEffect(() => {
     void refresh();
   }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages, sending]);
+
+  async function send() {
+    const text = input.trim();
+    if (!text || sending) return;
+
+    setInput("");
+    setMessages((current) => [...current, { id: nextId(), role: "user", text }]);
+    setSending(true);
+
+    const pending = [...messages]
+      .reverse()
+      .find((m) => m.role === "assistant" && m.draft && !m.confirmed);
+
+    try {
+      if (pending && pending.draft) {
+        const updated = await invoke<Draft>("refine_draft", {
+          draft: pending.draft,
+          instruction: text,
+        });
+        setMessages((current) =>
+          current.map((m) =>
+            m.id === pending.id ? { ...m, draft: updated, text: summarize(updated) } : m
+          )
+        );
+      } else {
+        const plan = await invoke<PlanResult>("plan_message", { text });
+        const reply = plan.reply.trim() || summarize(plan.draft);
+        setMessages((current) => [
+          ...current,
+          {
+            id: nextId(),
+            role: "assistant",
+            text: reply,
+            draft: plan.draft,
+            action: plan.action,
+            taskId: plan.taskId,
+          },
+        ]);
+        setExpandedId(null);
+      }
+    } catch (e) {
+      setMessages((current) => [
+        ...current,
+        { id: nextId(), role: "assistant", text: String(e), failed: true },
+      ]);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function patchMessageDraft(id: number, patch: Partial<Draft>) {
+    setMessages((current) =>
+      current.map((m) => (m.id === id && m.draft ? { ...m, draft: { ...m.draft, ...patch } } : m))
+    );
+  }
+
+  async function confirmMessage(message: ChatMessage) {
+    if (!message.draft) return;
+    try {
+      if (message.action === "update" && message.taskId != null) {
+        await invoke("update_task", { id: message.taskId, draft: message.draft });
+        setMessages((current) =>
+          current.map((m) =>
+            m.id === message.id
+              ? { ...m, confirmed: true, text: `已更新任务：${summarize(message.draft!)}` }
+              : m
+          )
+        );
+      } else {
+        await invoke("create_task", { draft: message.draft });
+        setMessages((current) =>
+          current.map((m) =>
+            m.id === message.id
+              ? { ...m, confirmed: true, text: `${summarize(message.draft!)} 已启用。` }
+              : m
+          )
+        );
+      }
+      await refresh();
+    } catch (e) {
+      setMessages((current) => [
+        ...current,
+        { id: nextId(), role: "assistant", text: String(e), failed: true },
+      ]);
+    }
+  }
+
+  function discardMessage(id: number) {
+    setMessages((current) => current.filter((m) => m.id !== id));
+  }
 
   async function runFetch() {
     setLoading(true);
@@ -65,50 +362,385 @@ export default function App() {
     }
   }
 
+  async function openDetail(task: TaskRow) {
+    setDetailTask(task);
+    setDetailDraft(null);
+    setDetailError("");
+    try {
+      const draft = await invoke<Draft>("get_task_draft", { id: task.id });
+      setDetailDraft(draft);
+    } catch (e) {
+      setDetailError(String(e));
+    }
+  }
+
+  async function removeTask(task: TaskRow) {
+    if (!confirm(`确定删除任务「${task.name}」？历史简报会一并删除。`)) return;
+    try {
+      await invoke("delete_task", { id: task.id });
+      setDetailTask(null);
+      await refresh();
+    } catch (e) {
+      setDetailError(String(e));
+    }
+  }
+
+  function startNewConversation() {
+    setMessages([
+      {
+        id: nextId(),
+        role: "assistant",
+        text: "好的，说说你接下来想关注什么。可以直接说主题、频率和不想看的内容。",
+      },
+    ]);
+    setExpandedId(null);
+    setTab("chat");
+  }
+
+  async function openSettings() {
+    setSettingsOpen(true);
+    setTestMsg("");
+    setSettingsError("");
+    setApiKey("");
+    try {
+      const cfg = await invoke<LlmSettings>("get_llm_settings");
+      setBaseUrl(cfg.baseUrl);
+      setModel(cfg.model);
+      setKeyHint(cfg.keyHint);
+    } catch (e) {
+      setSettingsError(String(e));
+    }
+  }
+
+  async function saveSettings() {
+    setSavingSettings(true);
+    setSettingsError("");
+    try {
+      await invoke("save_llm_settings", { baseUrl, model, apiKey });
+      const cfg = await invoke<LlmSettings>("get_llm_settings");
+      setKeyHint(cfg.keyHint);
+      setApiKey("");
+      setTestMsg("已保存");
+    } catch (e) {
+      setSettingsError(String(e));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function testLlm() {
+    setTesting(true);
+    setTestMsg("");
+    setSettingsError("");
+    try {
+      const result = await invoke<{ model: string; latencyMs: number; reply: string }>("test_llm");
+      setTestMsg(`连通正常 · ${result.model} · ${result.latencyMs}ms · ${result.reply}`);
+    } catch (e) {
+      setSettingsError(String(e));
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  const showExamples = messages.length === 1;
+
   return (
-    <main className="shell">
-      <header>
-        <h1>InteBuddy</h1>
-        <p className="sub">M1 数据管道：arXiv 抓取 · 入库 · 去重</p>
-      </header>
+    <div className="app">
+      <aside className="sidebar">
+        <div className="brand">InteBuddy</div>
+        <div className="brand-sub">个人情报 Agent</div>
 
-      <section className="search">
-        <input
-          value={query}
-          onChange={(e) => setQuery(e.currentTarget.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !loading) void runFetch();
-          }}
-          placeholder="输入英文检索词，例如 large language model"
-        />
-        <button onClick={runFetch} disabled={loading}>
-          {loading ? "抓取中…" : "抓取"}
+        <button className="primary" onClick={startNewConversation}>
+          ＋ 新建对话
         </button>
-      </section>
 
-      {status ? <p className="status">{status}</p> : null}
-      {error ? <p className="err">{error}</p> : null}
-      <p className="count">库中共 {total} 条，当前显示最近 {items.length} 条</p>
-
-      <ul className="list">
-        {items.map((item) => (
-          <li key={item.id} className="item">
-            <button className="title" onClick={() => void openUrl(item.url)}>
-              {item.title}
-            </button>
-            <div className="meta">
-              <span className="badge">{SOURCE_LABEL[item.source] ?? item.source}</span>
-              <span>{item.author || "未知作者"}</span>
-              <span>{item.publishedAt.slice(0, 10)}</span>
+        <div className="group-title">生效中的任务</div>
+        {tasks.length === 0 ? (
+          <p className="hint">还没有任务</p>
+        ) : (
+          tasks.map((task) => (
+            <div className="task clickable" key={task.id} onClick={() => void openDetail(task)}>
+              <div className="task-name">{task.name}</div>
+              <div className="task-meta">
+                {taskFreqText(task)} · {task.sources.map((s) => SOURCE_LABEL[s] ?? s).join(" / ")}
+              </div>
             </div>
-            <p className="snippet">{item.snippet}</p>
-          </li>
-        ))}
-      </ul>
+          ))
+        )}
 
-      {items.length === 0 ? (
-        <p className="empty">还没有条目，点上方“抓取”试试。</p>
+        <div className="sidebar-footer">
+          <button className="ghost" onClick={openSettings}>
+            模型设置
+          </button>
+        </div>
+      </aside>
+
+      <main className="main">
+        <header className="main-head">
+          <div className="tabs">
+            <button
+              className={tab === "chat" ? "tab active" : "tab"}
+              onClick={() => setTab("chat")}
+            >
+              对话配置
+            </button>
+            <button
+              className={tab === "items" ? "tab active" : "tab"}
+              onClick={() => setTab("items")}
+            >
+              情报条目
+            </button>
+          </div>
+        </header>
+
+        {tab === "chat" ? (
+          <section className="chat">
+            <div className="bubbles" ref={scrollRef}>
+              {messages.map((message) => (
+                <div
+                  key={message.id}
+                  className={message.role === "user" ? "msg-row user" : "msg-row"}
+                >
+                  <div
+                    className={
+                      "bubble " +
+                      message.role +
+                      (message.failed ? " failed" : "") +
+                      (message.confirmed ? " confirmed" : "")
+                    }
+                  >
+                    {message.text}
+                  </div>
+
+                  {message.draft ? (
+                    <div className="taskcard">
+                      <div className="taskcard-head">
+                        <span className="badge">
+                          {message.action === "update" ? "将修改已有任务" : "监控任务草稿"}
+                        </span>
+                        {message.confirmed ? <span className="badge ok">已生效</span> : null}
+                      </div>
+                      <div className="taskcard-title">{message.draft.name}</div>
+                      <div className="taskcard-meta">
+                        {freqText(message.draft.freq)}
+                        {message.draft.sources.length
+                          ? ` · ${message.draft.sources
+                              .map((s) => SOURCE_LABEL[s] ?? s)
+                              .join(" / ")}`
+                          : ""}
+                      </div>
+
+                      <button
+                        className="link"
+                        onClick={() =>
+                          setExpandedId((current) =>
+                            current === message.id ? null : message.id
+                          )
+                        }
+                      >
+                        {expandedId === message.id ? "收起字段" : "查看 / 编辑字段"}
+                      </button>
+
+                      {expandedId === message.id ? (
+                        <div className="taskcard-body">
+                          <DraftEditor
+                            draft={message.draft}
+                            onChange={(patch) => patchMessageDraft(message.id, patch)}
+                          />
+                        </div>
+                      ) : null}
+
+                      {!message.confirmed && message.draft.missing.length > 0 ? (
+                        <p className="warn">还缺：{message.draft.missing.join("、")}</p>
+                      ) : null}
+
+                      {!message.confirmed ? (
+                        <div className="row">
+                          <button
+                            className="primary"
+                            onClick={() => void confirmMessage(message)}
+                            disabled={message.draft.keywords.length === 0}
+                          >
+                            确认启用
+                          </button>
+                          <button className="ghost" onClick={() => discardMessage(message.id)}>
+                            放弃
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ))}
+
+              {sending ? (
+                <div className="msg-row">
+                  <div className="bubble assistant typing">正在理解你的需求…</div>
+                </div>
+              ) : null}
+            </div>
+
+            {showExamples ? (
+              <div className="examples">
+                {[
+                  "我关注 AI 大模型动向，每天早上 8 点提醒我，别推营销号",
+                  "帮我盯一下学校认证的竞赛，有截止时间提前提醒",
+                  "我想跟进大语言模型的科研论文，每天一篇简报",
+                ].map((example) => (
+                  <button key={example} className="chip-btn" onClick={() => setInput(example)}>
+                    {example}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            <div className="composer">
+              <textarea
+                value={input}
+                onChange={(e) => setInput(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+                placeholder="说说你关注什么，或者直接说怎么改…"
+                rows={2}
+              />
+              <button onClick={() => void send()} disabled={sending || !input.trim()}>
+                {sending ? "处理中…" : "发送"}
+              </button>
+            </div>
+          </section>
+        ) : (
+          <section className="items-view">
+            <section className="search">
+              <input
+                value={query}
+                onChange={(e) => setQuery(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !loading) void runFetch();
+                }}
+                placeholder="输入英文检索词，例如 large language model"
+              />
+              <button onClick={runFetch} disabled={loading}>
+                {loading ? "抓取中…" : "抓取"}
+              </button>
+            </section>
+
+            {status ? <p className="status">{status}</p> : null}
+            {error ? <p className="err">{error}</p> : null}
+            <p className="count">
+              库中共 {total} 条，当前显示最近 {items.length} 条
+            </p>
+
+            <ul className="list">
+              {items.map((item) => (
+                <li key={item.id} className="item">
+                  <button className="title" onClick={() => void openUrl(item.url)}>
+                    {item.title}
+                  </button>
+                  <div className="meta">
+                    <span className="badge">{SOURCE_LABEL[item.source] ?? item.source}</span>
+                    <span>{item.author || "未知作者"}</span>
+                    <span>{item.publishedAt.slice(0, 10)}</span>
+                  </div>
+                  <p className="snippet">{item.snippet}</p>
+                </li>
+              ))}
+            </ul>
+
+            {items.length === 0 ? <p className="empty">还没有条目，点上方“抓取”试试。</p> : null}
+          </section>
+        )}
+      </main>
+
+      {detailTask ? (
+        <div className="overlay" onClick={() => setDetailTask(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h2>{detailTask.name}</h2>
+            <p className="modal-sub">
+              {taskFreqText(detailTask)} ·{" "}
+              {detailTask.sources.map((s) => SOURCE_LABEL[s] ?? s).join(" / ")}
+            </p>
+
+            {detailError ? <p className="err">{detailError}</p> : null}
+
+            {detailDraft ? (
+              <div className="detail">
+                <p>
+                  <span className="label">主题</span>
+                  {detailDraft.topics.join("、")}
+                </p>
+                <p>
+                  <span className="label">检索词</span>
+                  {detailDraft.keywords.join("、")}
+                </p>
+                <p>
+                  <span className="label">屏蔽词</span>
+                  {detailDraft.blocks.length ? detailDraft.blocks.join("、") : "无"}
+                </p>
+                <p className="hint">要修改任务，请新建对话并描述新的关注点。</p>
+              </div>
+            ) : (
+              <p className="hint">读取中…</p>
+            )}
+
+            <div className="row">
+              <button className="danger" onClick={() => void removeTask(detailTask)}>
+                删除任务
+              </button>
+              <button className="ghost" onClick={() => setDetailTask(null)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
-    </main>
+
+      {settingsOpen ? (
+        <div className="overlay" onClick={() => setSettingsOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h2>模型设置</h2>
+            <p className="modal-sub">
+              兼容 OpenAI 协议的服务都可以，默认是 DeepSeek。密钥只保存在本机。
+            </p>
+
+            <label>
+              Base URL
+              <input value={baseUrl} onChange={(e) => setBaseUrl(e.currentTarget.value)} />
+            </label>
+            <label>
+              模型名称
+              <input value={model} onChange={(e) => setModel(e.currentTarget.value)} />
+            </label>
+            <label>
+              API Key
+              <input
+                type="password"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.currentTarget.value)}
+                placeholder={keyHint ? `已保存 ${keyHint}，留空则不修改` : "尚未配置"}
+              />
+            </label>
+
+            {settingsError ? <p className="err">{settingsError}</p> : null}
+            {testMsg ? <p className="status">{testMsg}</p> : null}
+
+            <div className="row">
+              <button className="primary" onClick={saveSettings} disabled={savingSettings}>
+                {savingSettings ? "保存中…" : "保存"}
+              </button>
+              <button className="ghost" onClick={testLlm} disabled={testing}>
+                {testing ? "测试中…" : "测试连通"}
+              </button>
+              <button className="ghost" onClick={() => setSettingsOpen(false)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }

@@ -17,6 +17,9 @@ pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     conn.execute_batch(SCHEMA)?;
 
+    // 兼容早期数据库：M2 为 tasks 增加 sources 字段，已存在时忽略错误
+    let _ = conn.execute("ALTER TABLE tasks ADD COLUMN sources TEXT", []);
+
     crate::logging::info(&format!("数据库就绪: {}", path.display()));
     Ok(conn)
 }

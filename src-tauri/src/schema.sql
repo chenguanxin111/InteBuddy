@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   freq_time         TEXT NOT NULL DEFAULT '08:30',
   time_window_days  INTEGER NOT NULL DEFAULT 7,
   max_per_source    INTEGER NOT NULL DEFAULT 20,
+  sources           TEXT,
   last_run_at       TEXT,
   next_run_at       TEXT,
   created_at        TEXT NOT NULL DEFAULT (datetime('now')),

@@ -1,0 +1,353 @@
+// LLM 调用：兼容 OpenAI 协议的 chat/completions
+// 默认 DeepSeek，也可在设置里改为其他兼容服务（如 LongCat）。
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::settings::LlmConfig;
+
+/// 容错：模型偶尔会把数组字段写成 false / null / 字符串，统一收敛为字符串数组
+fn de_vec_string<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                serde_json::Value::String(s) => Some(s),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
+        serde_json::Value::String(s) => {
+            if s.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![s]
+            }
+        }
+        _ => Vec::new(),
+    })
+}
+
+fn de_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    })
+}
+
+fn de_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftFrequency {
+    #[serde(rename = "type", default, deserialize_with = "de_string")]
+    pub freq_type: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub time: String,
+}
+
+fn de_freq<'de, D>(deserializer: D) -> Result<DraftFrequency, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.is_object() {
+        serde_json::from_value(value).map_err(serde::de::Error::custom)
+    } else {
+        Ok(default_freq())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDraft {
+    #[serde(default, deserialize_with = "de_string")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_vec_string")]
+    pub topics: Vec<String>,
+    #[serde(default, deserialize_with = "de_vec_string")]
+    pub keywords: Vec<String>,
+    #[serde(default, deserialize_with = "de_vec_string")]
+    pub blocks: Vec<String>,
+    #[serde(default, deserialize_with = "de_vec_string")]
+    pub sources: Vec<String>,
+    #[serde(default = "default_freq", deserialize_with = "de_freq")]
+    pub freq: DraftFrequency,
+    #[serde(default, deserialize_with = "de_vec_string")]
+    pub missing: Vec<String>,
+    #[serde(default, deserialize_with = "de_string")]
+    pub question: String,
+}
+
+fn default_freq() -> DraftFrequency {
+    DraftFrequency {
+        freq_type: "daily".to_string(),
+        time: "08:30".to_string(),
+    }
+}
+
+const SYSTEM_PROMPT: &str = r#"你是 InteBuddy 的任务配置解析器。把用户的一句话转换为 JSON，只输出 JSON，不要任何解释或代码块标记。
+
+字段定义：
+- name：任务名称，不超过 30 个字
+- topics：主题数组，1-3 个，用于简报分组
+- keywords：检索词数组，5-8 个，必须包含同义词与常见英文写法
+- blocks：屏蔽词数组，用户没提就返回空数组
+- sources：数组，取值只能是 zhihu_site、zhihu_global、arxiv；论文科研类用 arxiv，行业动向解读类用 zhihu_global，赛事认证类用 zhihu_site 和 zhihu_global
+- freq：{ "type": "manual"|"daily"|"weekly", "time": "HH:MM" }
+- missing：缺少但必要的信息名称数组
+- question：需要向用户追问的一句话，没有则为空字符串
+
+规则：
+1. 专有名词不确定时（如"学校认证赛事"里的学校名），不要编造，放入 missing，并在 question 中追问。
+2. 用户未指定频率时，type 用 daily，time 用 08:30。
+3. 只做信息抽取，不要添加用户没提到的屏蔽词或主题。
+4. 所有字段都必须出现。"#;
+
+const REFINE_PROMPT: &str = r#"你是 InteBuddy 的任务配置修改器。用户会给你当前任务配置（JSON）和一句修改要求。输出修改后的完整 JSON，字段结构与输入一致。
+
+规则：
+1. 只修改用户明确提到的字段，其余字段保持原值。
+2. 不要删除已有的检索词或屏蔽词，除非用户明确要求删除。
+3. 检索词保持在 5-8 个，可补充同义词。
+4. 只输出 JSON，不要解释或代码块标记。"#;
+
+const PLAN_PROMPT: &str = r#"你是 InteBuddy 的任务调度器。输入包含已生效任务列表（JSON）和用户最新一句话。
+
+判断用户意图：
+1. 如果在修改某个已生效任务（例如"把频率改成每周一 9 点""再加一个屏蔽词""以后别推广告"），action=update，taskId 填对应任务 id。
+2. 如果在描述新的关注点，action=create，taskId 为 null。
+3. 拿不准时优先 update，避免产生重复任务。
+
+输出 JSON 结构：
+{"action":"create|update","taskId":number|null,"draft":{...},"reply":"一句给用户看的说明"}
+
+draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、sources（zhihu_site/zhihu_global/arxiv）、freq{type,time}、missing、question。
+update 时 draft 必须是修改后的完整配置：只改用户明确提到的字段，其余保持原值。
+只输出 JSON，不要解释或代码块标记。"#;
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskBrief {
+    pub id: i64,
+    pub name: String,
+    pub freq: String,
+    pub keywords: Vec<String>,
+    pub sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanResult {
+    #[serde(default, deserialize_with = "de_string")]
+    pub action: String,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub task_id: Option<i64>,
+    #[serde(default)]
+    pub draft: Option<TaskDraft>,
+    #[serde(default, deserialize_with = "de_string")]
+    pub reply: String,
+}
+
+/// 判断这次输入是新建任务，还是修改已有任务。
+pub async fn plan_message(
+    cfg: &LlmConfig,
+    text: &str,
+    tasks: &[TaskBrief],
+) -> Result<PlanResult, String> {
+    let tasks_json =
+        serde_json::to_string(tasks).map_err(|e| format!("序列化任务列表失败: {e}"))?;
+    let user = format!("已生效任务：{tasks_json}\n用户最新一句话：{text}");
+
+    let content = post_chat(cfg, PLAN_PROMPT, &user, true).await?;
+    let mut plan: PlanResult = serde_json::from_str(strip_fences(&content))
+        .map_err(|e| format!("解析调度结果失败: {e}"))?;
+
+    if let Some(draft) = plan.draft.as_mut() {
+        normalize(draft);
+    } else {
+        return Err("没有从这句话里提取到任务配置，请换个说法再试".to_string());
+    }
+
+    if plan.action != "update" {
+        plan.action = "create".to_string();
+        plan.task_id = None;
+    }
+
+    Ok(plan)
+}
+
+fn endpoint(cfg: &LlmConfig) -> String {
+    format!(
+        "{}/chat/completions",
+        cfg.base_url.trim_end_matches('/')
+    )
+}
+
+async fn post_chat(
+    cfg: &LlmConfig,
+    system: &str,
+    user: &str,
+    json_mode: bool,
+) -> Result<String, String> {
+    if cfg.api_key.trim().is_empty() {
+        return Err("未配置 API Key，请在设置中填写模型服务的密钥".to_string());
+    }
+
+    let mut body = serde_json::json!({
+        "model": cfg.model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ],
+        "temperature": 0.2
+    });
+    if json_mode {
+        body["response_format"] = serde_json::json!({ "type": "json_object" });
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("创建请求客户端失败: {e}"))?;
+
+    let res = client
+        .post(endpoint(cfg))
+        .bearer_auth(&cfg.api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("请求模型服务失败: {e}"))?;
+
+    let status = res.status();
+    let payload = res
+        .text()
+        .await
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+
+    if !status.is_success() {
+        return Err(format!(
+            "模型服务返回 {}：{}",
+            status,
+            truncate(&payload, 240)
+        ));
+    }
+
+    let json: serde_json::Value =
+        serde_json::from_str(&payload).map_err(|e| format!("响应不是合法 JSON: {e}"))?;
+
+    json["choices"][0]["message"]["content"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| "响应中缺少模型输出".to_string())
+}
+
+async fn chat(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, String> {
+    post_chat(cfg, system, user, false).await
+}
+
+/// 解析任务配置；以 JSON 模式要求模型返回结构化结果。
+pub async fn parse_task(cfg: &LlmConfig, text: &str) -> Result<TaskDraft, String> {
+    let content = post_chat(cfg, SYSTEM_PROMPT, text, true).await?;
+    let mut draft: TaskDraft = serde_json::from_str(strip_fences(&content))
+        .map_err(|e| format!("解析任务草稿失败: {e}"))?;
+    normalize(&mut draft);
+    Ok(draft)
+}
+
+/// 在原任务上按一句话修改，返回修改后的完整草稿。
+pub async fn refine_task(
+    cfg: &LlmConfig,
+    current: &TaskDraft,
+    instruction: &str,
+) -> Result<TaskDraft, String> {
+    let current_json =
+        serde_json::to_string(current).map_err(|e| format!("序列化当前配置失败: {e}"))?;
+    let user = format!("当前配置：{current_json}\n修改要求：{instruction}");
+
+    let content = post_chat(cfg, REFINE_PROMPT, &user, true).await?;
+    let mut draft: TaskDraft = serde_json::from_str(strip_fences(&content))
+        .map_err(|e| format!("解析修改结果失败: {e}"))?;
+    normalize(&mut draft);
+    Ok(draft)
+}
+
+/// 连通性测试：发一条极短请求，返回模型回复片段与耗时。
+pub async fn ping(cfg: &LlmConfig) -> Result<serde_json::Value, String> {
+    let started = std::time::Instant::now();
+    let reply = chat(cfg, "你是一个连通性测试助手。", "只回复两个字：正常").await?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "model": cfg.model,
+        "latencyMs": started.elapsed().as_millis(),
+        "reply": truncate(reply.trim(), 60)
+    }))
+}
+
+fn strip_fences(s: &str) -> &str {
+    let trimmed = s.trim();
+    let trimmed = trimmed.strip_prefix("```json").unwrap_or(trimmed);
+    let trimmed = trimmed.strip_prefix("```").unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix("```").unwrap_or(trimmed);
+    trimmed.trim()
+}
+
+fn normalize(draft: &mut TaskDraft) {
+    draft.name = draft.name.trim().to_string();
+    draft.topics.retain(|t| !t.trim().is_empty());
+    draft.keywords.retain(|k| !k.trim().is_empty());
+    draft.blocks.retain(|b| !b.trim().is_empty());
+    draft
+        .sources
+        .retain(|s| matches!(s.as_str(), "zhihu_site" | "zhihu_global" | "arxiv"));
+
+    if draft.name.is_empty() {
+        draft.name = draft
+            .topics
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "未命名任务".to_string());
+    }
+    if !matches!(draft.freq.freq_type.as_str(), "manual" | "daily" | "weekly") {
+        draft.freq.freq_type = "daily".to_string();
+    }
+    if draft.freq.time.len() != 5 || !draft.freq.time.contains(':') {
+        draft.freq.time = "08:30".to_string();
+    }
+    if draft.sources.is_empty() && !draft.keywords.is_empty() {
+        draft.sources.push("zhihu_global".to_string());
+    }
+    if draft.topics.is_empty() {
+        draft.missing.push("主题".to_string());
+    }
+    if draft.keywords.is_empty() {
+        draft.missing.push("检索词".to_string());
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        s.to_string()
+    } else {
+        chars[..max].iter().collect()
+    }
+}
