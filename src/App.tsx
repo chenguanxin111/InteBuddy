@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent } from "react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { briefToMarkdown, briefToPng, exportFileStem } from "./export";
@@ -128,6 +128,7 @@ type AnnotationRow = {
   itemId: number;
   action: string;
   note: string;
+  quote: string;
   snippet: string;
   createdAt: string;
 };
@@ -309,21 +310,14 @@ export default function App() {
   const [diveAsked, setDiveAsked] = useState("");
 
   const [annotations, setAnnotations] = useState<AnnotationRow[]>([]);
-  const [inkMode, setInkMode] = useState(false);
-  const [inkHint, setInkHint] = useState("");
-  const [pendingStroke, setPendingStroke] = useState<{
+  const [selectionMark, setSelectionMark] = useState<{
     itemId: number;
+    text: string;
     x: number;
     y: number;
   } | null>(null);
   const [annotatedItem, setAnnotatedItem] = useState<BriefItem | null>(null);
 
-  const briefViewRef = useRef<HTMLElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const drawingRef = useRef<{
-    points: { x: number; y: number }[];
-    hits: { clientX: number; clientY: number }[];
-  } | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
 
   const [feedbackMsg, setFeedbackMsg] = useState("");
@@ -375,18 +369,6 @@ export default function App() {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, sending]);
-
-  useEffect(() => {
-    if (tab !== "brief") return;
-    const frame = requestAnimationFrame(() => syncInkCanvas());
-    const onResize = () => syncInkCanvas();
-    window.addEventListener("resize", onResize);
-    return () => {
-      cancelAnimationFrame(frame);
-      window.removeEventListener("resize", onResize);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, brief, inkMode, annotations]);
 
   async function send() {
     const text = input.trim();
@@ -563,110 +545,42 @@ export default function App() {
     void runDive(item, "");
   }
 
-  /** 让画布与简报滚动内容等高；同时清空临时笔迹（笔迹不落库） */
-  function syncInkCanvas() {
-    const view = briefViewRef.current;
-    const canvas = canvasRef.current;
-    if (!view || !canvas) return;
+  /** 鼠标选中简报里的句子后，在选区旁弹出批注动作 */
+  function handleTextSelection(event: ReactMouseEvent<HTMLElement>) {
+    const target = event.target as HTMLElement;
+    if (target.closest(".selection-actions")) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    const width = Math.max(view.clientWidth, 1);
-    const height = Math.max(view.scrollHeight, view.clientHeight, 1);
-
-    canvas.style.width = `${width}px`;
-    canvas.style.height = `${height}px`;
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
-
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
-    ctx.lineWidth = 2.5;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.strokeStyle = "#2d5c4d";
-  }
-
-  function drawInk() {
-    const canvas = canvasRef.current;
-    const drawing = drawingRef.current;
-    if (!canvas || !drawing) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.restore();
-
-    ctx.beginPath();
-    drawing.points.forEach((point, index) => {
-      if (index === 0) ctx.moveTo(point.x, point.y);
-      else ctx.lineTo(point.x, point.y);
-    });
-    ctx.stroke();
-  }
-
-  function inkDown(event: ReactPointerEvent<HTMLCanvasElement>) {
-    if (!inkMode || pendingStroke) return;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    const rect = event.currentTarget.getBoundingClientRect();
-    drawingRef.current = {
-      points: [{ x: event.clientX - rect.left, y: event.clientY - rect.top }],
-      hits: [{ clientX: event.clientX, clientY: event.clientY }],
-    };
-    setInkHint("");
-    drawInk();
-  }
-
-  function inkMove(event: ReactPointerEvent<HTMLCanvasElement>) {
-    const drawing = drawingRef.current;
-    if (!drawing) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const y = event.clientY - rect.top;
-    const last = drawing.points[drawing.points.length - 1];
-    if (Math.hypot(x - last.x, y - last.y) < 2) return;
-
-    drawing.points.push({ x, y });
-    if (drawing.hits.length < 160) {
-      drawing.hits.push({ clientX: event.clientX, clientY: event.clientY });
-    }
-    drawInk();
-  }
-
-  function inkUp(event: ReactPointerEvent<HTMLCanvasElement>) {
-    const drawing = drawingRef.current;
-    drawingRef.current = null;
-    if (!drawing) return;
-
-    // 用笔迹采样点做命中统计，取落点最多的条目作为批注对象
-    const counts = new Map<number, number>();
-    for (const point of drawing.hits) {
-      const stack = document.elementsFromPoint(point.clientX, point.clientY);
-      let itemId = 0;
-      for (const element of stack) {
-        const host = element.closest?.("[data-item-id]") as HTMLElement | null;
-        if (host?.dataset.itemId) {
-          itemId = Number(host.dataset.itemId);
-          break;
-        }
-      }
-      if (itemId) counts.set(itemId, (counts.get(itemId) ?? 0) + 1);
-    }
-
-    const ranked = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-    if (!ranked.length) {
-      setInkHint("没认出圈的是哪一条，请在具体条目范围内再画一次");
-      syncInkCanvas();
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+      setSelectionMark(null);
       return;
     }
 
-    const [itemId] = ranked[0];
-    const x = Math.max(12, Math.min(event.clientX, window.innerWidth - 320));
-    const y = Math.max(12, Math.min(event.clientY, window.innerHeight - 180));
-    setPendingStroke({ itemId, x, y });
+    const text = selection.toString().replace(/\s+/g, " ").trim();
+    if (!text) {
+      setSelectionMark(null);
+      return;
+    }
+
+    const range = selection.getRangeAt(0);
+    const node = range.commonAncestorContainer;
+    const element =
+      node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+    const host = element?.closest("[data-item-id]") as HTMLElement | null;
+    if (!host?.dataset.itemId) {
+      setSelectionMark(null);
+      return;
+    }
+
+    const rect = range.getBoundingClientRect();
+    const x = Math.max(12, Math.min(rect.left + rect.width / 2 - 150, window.innerWidth - 316));
+    const y = rect.top > 190 ? rect.top - 54 : Math.min(rect.bottom + 10, window.innerHeight - 70);
+    setSelectionMark({
+      itemId: Number(host.dataset.itemId),
+      text: text.slice(0, 300),
+      x,
+      y,
+    });
   }
 
   function findBriefItem(itemId: number): BriefItem | null {
@@ -678,12 +592,23 @@ export default function App() {
     return null;
   }
 
-  async function saveAnnotation(item: BriefItem, action: string, note: string) {
+  function clearSelectionMark() {
+    window.getSelection()?.removeAllRanges();
+    setSelectionMark(null);
+  }
+
+  async function saveAnnotation(
+    item: BriefItem,
+    action: string,
+    note: string,
+    quote: string
+  ) {
     try {
       await invoke("save_annotation", {
         itemId: item.id,
         action,
         note: note.trim() ? note.trim() : null,
+        quote: quote.trim() ? quote.trim() : null,
       });
       setAnnotations(await invoke<AnnotationRow[]>("list_annotations"));
     } catch (e) {
@@ -691,34 +616,36 @@ export default function App() {
     }
   }
 
-  async function decideStroke(action: "up" | "down" | "comment" | "to_chat") {
-    const stroke = pendingStroke;
-    if (!stroke) return;
-    const item = findBriefItem(stroke.itemId);
+  async function decideSelection(action: "up" | "down" | "comment" | "to_chat") {
+    const mark = selectionMark;
+    if (!mark) return;
+    const item = findBriefItem(mark.itemId);
     if (!item) {
-      setPendingStroke(null);
+      clearSelectionMark();
       return;
     }
 
     if (action === "comment") {
       setCommentItem(item);
       setCommentText("");
+      window.getSelection()?.removeAllRanges();
       return;
     }
 
-    setPendingStroke(null);
-
     if (action === "to_chat") {
+      clearSelectionMark();
       setTab("chat");
-      setInkMode(false);
-      setInput(`关于「${item.title}」这条情报：\n${item.summary}\n${item.url}\n\n我想说：`);
-      void saveAnnotation(item, "to_chat", "");
+      setInput(
+        `关于「${item.title}」中的这段：\n> ${mark.text}\n${item.url}\n\n我想说：`
+      );
+      void saveAnnotation(item, "to_chat", "", mark.text);
       requestAnimationFrame(() => composerRef.current?.focus());
       return;
     }
 
+    clearSelectionMark();
     await sendFeedback(item, action);
-    await saveAnnotation(item, action, "");
+    await saveAnnotation(item, action, "", mark.text);
   }
 
   async function submitComment() {
@@ -729,11 +656,10 @@ export default function App() {
 
     setCommentItem(null);
     await sendFeedback(item, "comment", text);
-    if (pendingStroke) {
-      setPendingStroke(null);
-      await saveAnnotation(item, "comment", text);
+    if (selectionMark) {
+      await saveAnnotation(item, "comment", text, selectionMark.text);
+      setSelectionMark(null);
     }
-    syncInkCanvas();
   }
 
   async function removeAnnotation(id: number) {
@@ -1044,48 +970,30 @@ export default function App() {
             </div>
           </section>
         ) : tab === "brief" ? (
-          <section className="brief-view" ref={briefViewRef}>
-            <canvas
-              ref={canvasRef}
-              className={inkMode ? "ink active" : "ink"}
-              onPointerDown={inkDown}
-              onPointerMove={inkMove}
-              onPointerUp={inkUp}
-              onPointerCancel={inkUp}
-            />
-
-            {inkMode ? (
-              <div className="ink-hint">
-                批注模式：在条目上圈一笔，松手后选择动作
-                {inkHint ? ` · ${inkHint}` : ""}
-              </div>
-            ) : null}
-
-            {pendingStroke ? (
+          <section
+            className="brief-view"
+            onMouseUp={handleTextSelection}
+            onScroll={() => setSelectionMark(null)}
+          >
+            {selectionMark ? (
               <div
-                className="ink-actions"
-                style={{ left: pendingStroke.x, top: pendingStroke.y }}
+                className="selection-actions"
+                style={{ left: selectionMark.x, top: selectionMark.y }}
               >
-                <span className="ink-actions-title">这条情报怎么处理？</span>
-                <button className="chip-btn" onClick={() => void decideStroke("up")}>
+                <span className="selection-actions-title">这段怎么处理？</span>
+                <button className="chip-btn" onClick={() => void decideSelection("up")}>
                   赞
                 </button>
-                <button className="chip-btn" onClick={() => void decideStroke("down")}>
+                <button className="chip-btn" onClick={() => void decideSelection("down")}>
                   踩
                 </button>
-                <button className="chip-btn" onClick={() => void decideStroke("comment")}>
+                <button className="chip-btn" onClick={() => void decideSelection("comment")}>
                   短评
                 </button>
-                <button className="chip-btn" onClick={() => void decideStroke("to_chat")}>
+                <button className="chip-btn" onClick={() => void decideSelection("to_chat")}>
                   加入对话
                 </button>
-                <button
-                  className="link"
-                  onClick={() => {
-                    setPendingStroke(null);
-                    syncInkCanvas();
-                  }}
-                >
+                <button className="link" onClick={clearSelectionMark}>
                   取消
                 </button>
               </div>
@@ -1126,16 +1034,6 @@ export default function App() {
                   </div>
                   <div className="row">
                     <button
-                      className={inkMode ? "chip-btn on" : "chip-btn"}
-                      onClick={() => {
-                        setInkMode((current) => !current);
-                        setPendingStroke(null);
-                        setInkHint("");
-                      }}
-                    >
-                      {inkMode ? "退出批注" : "批注"}
-                    </button>
-                    <button
                       className="chip-btn"
                       onClick={() => void exportBrief("md")}
                       disabled={!!exporting}
@@ -1151,6 +1049,10 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+
+                <p className="select-hint">
+                  选中简报里的句子即可批注：赞、踩、短评或加入对话。
+                </p>
 
                 {exportMsg ? (
                   <p className="status">
@@ -1356,10 +1258,7 @@ export default function App() {
                 className="ghost"
                 onClick={() => {
                   setCommentItem(null);
-                  if (pendingStroke) {
-                    setPendingStroke(null);
-                    syncInkCanvas();
-                  }
+                  clearSelectionMark();
                 }}
               >
                 取消
@@ -1390,7 +1289,11 @@ export default function App() {
                         </div>
                         <div className="pref-meta">
                           {mark.createdAt}
-                          {mark.snippet ? ` · “${mark.snippet.slice(0, 40)}…”` : ""}
+                          {mark.quote
+                            ? ` · “${mark.quote.slice(0, 40)}${mark.quote.length > 40 ? "…" : ""}”`
+                            : mark.snippet
+                              ? ` · “${mark.snippet.slice(0, 40)}…”`
+                              : ""}
                         </div>
                       </div>
                       <button

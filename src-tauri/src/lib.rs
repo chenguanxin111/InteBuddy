@@ -689,6 +689,7 @@ struct AnnotationRow {
     item_id: i64,
     action: String,
     note: String,
+    quote: String,
     snippet: String,
     created_at: String,
 }
@@ -702,13 +703,14 @@ fn clip_text(value: &str, max: usize) -> String {
     }
 }
 
-/// 保存批注：只记录条目 ID 与文本片段，不存像素坐标，避免窗口缩放后错位
+/// 保存批注：记录条目 ID 与用户选中的原句，不存像素坐标
 #[tauri::command]
 fn save_annotation(
     state: State<'_, AppState>,
     item_id: i64,
     action: String,
     note: Option<String>,
+    quote: Option<String>,
 ) -> Result<AnnotationRow, String> {
     if !matches!(action.as_str(), "up" | "down" | "comment" | "to_chat") {
         return Err("未知的批注动作".to_string());
@@ -725,10 +727,12 @@ fn save_annotation(
         .map_err(|e| format!("条目不存在: {e}"))?;
 
     let snippet = snippet.unwrap_or_default();
+    let quote = quote.unwrap_or_default().trim().to_string();
     let anchor = serde_json::json!({
         "itemId": item_id,
         "titleSnippet": clip_text(&title, 40),
         "snippet": clip_text(&snippet, 120),
+        "quote": clip_text(&quote, 300),
     })
     .to_string();
     let note = note.unwrap_or_default().trim().to_string();
@@ -750,7 +754,8 @@ fn save_annotation(
         .unwrap_or_default();
 
     logging::info(&format!(
-        "批注已保存: item={item_id} action={action}"
+        "批注已保存: item={item_id} action={action} quote_len={}",
+        quote.chars().count()
     ));
 
     Ok(AnnotationRow {
@@ -758,6 +763,7 @@ fn save_annotation(
         item_id,
         action,
         note,
+        quote,
         snippet: clip_text(&snippet, 120),
         created_at,
     })
@@ -778,21 +784,25 @@ fn list_annotations(state: State<'_, AppState>) -> Result<Vec<AnnotationRow>, St
             let action: Option<String> = row.get(2)?;
             let note: Option<String> = row.get(3)?;
             let anchor: Option<String> = row.get(4)?;
-            let snippet = anchor
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                .and_then(|value| {
-                    value
-                        .get("snippet")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_default();
+            let parsed = anchor
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+            let read_anchor = |key: &str| {
+                parsed
+                    .as_ref()
+                    .and_then(|value| value.get(key))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let snippet = read_anchor("snippet");
+            let quote = read_anchor("quote");
 
             Ok(AnnotationRow {
                 id: row.get(0)?,
                 item_id: row.get(1)?,
                 action: action.unwrap_or_default(),
                 note: note.unwrap_or_default(),
+                quote,
                 snippet,
                 created_at: row.get(5)?,
             })
