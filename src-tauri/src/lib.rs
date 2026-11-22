@@ -682,6 +682,135 @@ fn save_export(
     Ok(path.to_string_lossy().to_string())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnnotationRow {
+    id: i64,
+    item_id: i64,
+    action: String,
+    note: String,
+    snippet: String,
+    created_at: String,
+}
+
+fn clip_text(value: &str, max: usize) -> String {
+    let chars: Vec<char> = value.trim().chars().collect();
+    if chars.len() <= max {
+        chars.iter().collect()
+    } else {
+        chars[..max].iter().collect()
+    }
+}
+
+/// 保存批注：只记录条目 ID 与文本片段，不存像素坐标，避免窗口缩放后错位
+#[tauri::command]
+fn save_annotation(
+    state: State<'_, AppState>,
+    item_id: i64,
+    action: String,
+    note: Option<String>,
+) -> Result<AnnotationRow, String> {
+    if !matches!(action.as_str(), "up" | "down" | "comment" | "to_chat") {
+        return Err("未知的批注动作".to_string());
+    }
+
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+
+    let (title, snippet): (String, Option<String>) = conn
+        .query_row(
+            "SELECT title, snippet FROM items WHERE id = ?1",
+            params![item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| format!("条目不存在: {e}"))?;
+
+    let snippet = snippet.unwrap_or_default();
+    let anchor = serde_json::json!({
+        "itemId": item_id,
+        "titleSnippet": clip_text(&title, 40),
+        "snippet": clip_text(&snippet, 120),
+    })
+    .to_string();
+    let note = note.unwrap_or_default().trim().to_string();
+
+    conn.execute(
+        "INSERT INTO annotations (item_id, anchor, stroke, note, action)
+         VALUES (?1, ?2, NULL, ?3, ?4)",
+        params![item_id, anchor, note, action],
+    )
+    .map_err(|e| format!("保存批注失败: {e}"))?;
+
+    let id = conn.last_insert_rowid();
+    let created_at = conn
+        .query_row(
+            "SELECT created_at FROM annotations WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_or_default();
+
+    logging::info(&format!(
+        "批注已保存: item={item_id} action={action}"
+    ));
+
+    Ok(AnnotationRow {
+        id,
+        item_id,
+        action,
+        note,
+        snippet: clip_text(&snippet, 120),
+        created_at,
+    })
+}
+
+#[tauri::command]
+fn list_annotations(state: State<'_, AppState>) -> Result<Vec<AnnotationRow>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, item_id, action, note, anchor, created_at
+               FROM annotations ORDER BY id DESC LIMIT 200",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            let action: Option<String> = row.get(2)?;
+            let note: Option<String> = row.get(3)?;
+            let anchor: Option<String> = row.get(4)?;
+            let snippet = anchor
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|value| {
+                    value
+                        .get("snippet")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+
+            Ok(AnnotationRow {
+                id: row.get(0)?,
+                item_id: row.get(1)?,
+                action: action.unwrap_or_default(),
+                note: note.unwrap_or_default(),
+                snippet,
+                created_at: row.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_annotation(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let removed = conn
+        .execute("DELETE FROM annotations WHERE id = ?1", params![id])
+        .map_err(|e| format!("删除批注失败: {e}"))?;
+    Ok(removed > 0)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -730,7 +859,10 @@ pub fn run() {
             refine_task_intent,
             update_task,
             deep_dive_item,
-            save_export
+            save_export,
+            save_annotation,
+            list_annotations,
+            delete_annotation
         ])
         .run(tauri::generate_context!())
         .expect("InteBuddy 启动失败");

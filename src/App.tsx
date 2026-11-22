@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { briefToMarkdown, briefToPng, exportFileStem } from "./export";
@@ -120,6 +121,22 @@ type DeepDive = {
   model: string;
   cached: boolean;
   createdAt: string;
+};
+
+type AnnotationRow = {
+  id: number;
+  itemId: number;
+  action: string;
+  note: string;
+  snippet: string;
+  createdAt: string;
+};
+
+const ACTION_LABEL: Record<string, string> = {
+  up: "赞",
+  down: "踩",
+  comment: "短评",
+  to_chat: "加入对话",
 };
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -291,6 +308,24 @@ export default function App() {
   const [diveQuestion, setDiveQuestion] = useState("");
   const [diveAsked, setDiveAsked] = useState("");
 
+  const [annotations, setAnnotations] = useState<AnnotationRow[]>([]);
+  const [inkMode, setInkMode] = useState(false);
+  const [inkHint, setInkHint] = useState("");
+  const [pendingStroke, setPendingStroke] = useState<{
+    itemId: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [annotatedItem, setAnnotatedItem] = useState<BriefItem | null>(null);
+
+  const briefViewRef = useRef<HTMLElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawingRef = useRef<{
+    points: { x: number; y: number }[];
+    hits: { clientX: number; clientY: number }[];
+  } | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+
   const [feedbackMsg, setFeedbackMsg] = useState("");
   const [proposal, setProposal] = useState<PreferenceRow | null>(null);
   const [commentItem, setCommentItem] = useState<BriefItem | null>(null);
@@ -315,16 +350,18 @@ export default function App() {
 
   async function refresh() {
     try {
-      const [taskList, list, count, latest] = await Promise.all([
+      const [taskList, list, count, latest, marks] = await Promise.all([
         invoke<TaskRow[]>("list_tasks"),
         invoke<Item[]>("list_items", { limit: 100 }),
         invoke<number>("count_items"),
         invoke<BriefView | null>("get_latest_brief"),
+        invoke<AnnotationRow[]>("list_annotations"),
       ]);
       setTasks(taskList);
       setItems(list);
       setTotal(count);
       setBrief(latest);
+      setAnnotations(marks);
     } catch (e) {
       setError(String(e));
     }
@@ -338,6 +375,18 @@ export default function App() {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, sending]);
+
+  useEffect(() => {
+    if (tab !== "brief") return;
+    const frame = requestAnimationFrame(() => syncInkCanvas());
+    const onResize = () => syncInkCanvas();
+    window.addEventListener("resize", onResize);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", onResize);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, brief, inkMode, annotations]);
 
   async function send() {
     const text = input.trim();
@@ -512,6 +561,188 @@ export default function App() {
     setDiveQuestion("");
     setDiveAsked("");
     void runDive(item, "");
+  }
+
+  /** 让画布与简报滚动内容等高；同时清空临时笔迹（笔迹不落库） */
+  function syncInkCanvas() {
+    const view = briefViewRef.current;
+    const canvas = canvasRef.current;
+    if (!view || !canvas) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const width = Math.max(view.clientWidth, 1);
+    const height = Math.max(view.scrollHeight, view.clientHeight, 1);
+
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    ctx.lineWidth = 2.5;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "#2d5c4d";
+  }
+
+  function drawInk() {
+    const canvas = canvasRef.current;
+    const drawing = drawingRef.current;
+    if (!canvas || !drawing) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.restore();
+
+    ctx.beginPath();
+    drawing.points.forEach((point, index) => {
+      if (index === 0) ctx.moveTo(point.x, point.y);
+      else ctx.lineTo(point.x, point.y);
+    });
+    ctx.stroke();
+  }
+
+  function inkDown(event: ReactPointerEvent<HTMLCanvasElement>) {
+    if (!inkMode || pendingStroke) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const rect = event.currentTarget.getBoundingClientRect();
+    drawingRef.current = {
+      points: [{ x: event.clientX - rect.left, y: event.clientY - rect.top }],
+      hits: [{ clientX: event.clientX, clientY: event.clientY }],
+    };
+    setInkHint("");
+    drawInk();
+  }
+
+  function inkMove(event: ReactPointerEvent<HTMLCanvasElement>) {
+    const drawing = drawingRef.current;
+    if (!drawing) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    const last = drawing.points[drawing.points.length - 1];
+    if (Math.hypot(x - last.x, y - last.y) < 2) return;
+
+    drawing.points.push({ x, y });
+    if (drawing.hits.length < 160) {
+      drawing.hits.push({ clientX: event.clientX, clientY: event.clientY });
+    }
+    drawInk();
+  }
+
+  function inkUp(event: ReactPointerEvent<HTMLCanvasElement>) {
+    const drawing = drawingRef.current;
+    drawingRef.current = null;
+    if (!drawing) return;
+
+    // 用笔迹采样点做命中统计，取落点最多的条目作为批注对象
+    const counts = new Map<number, number>();
+    for (const point of drawing.hits) {
+      const stack = document.elementsFromPoint(point.clientX, point.clientY);
+      let itemId = 0;
+      for (const element of stack) {
+        const host = element.closest?.("[data-item-id]") as HTMLElement | null;
+        if (host?.dataset.itemId) {
+          itemId = Number(host.dataset.itemId);
+          break;
+        }
+      }
+      if (itemId) counts.set(itemId, (counts.get(itemId) ?? 0) + 1);
+    }
+
+    const ranked = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+    if (!ranked.length) {
+      setInkHint("没认出圈的是哪一条，请在具体条目范围内再画一次");
+      syncInkCanvas();
+      return;
+    }
+
+    const [itemId] = ranked[0];
+    const x = Math.max(12, Math.min(event.clientX, window.innerWidth - 320));
+    const y = Math.max(12, Math.min(event.clientY, window.innerHeight - 180));
+    setPendingStroke({ itemId, x, y });
+  }
+
+  function findBriefItem(itemId: number): BriefItem | null {
+    if (!brief) return null;
+    for (const section of brief.sections) {
+      const hit = section.items.find((item) => item.id === itemId);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  async function saveAnnotation(item: BriefItem, action: string, note: string) {
+    try {
+      await invoke("save_annotation", {
+        itemId: item.id,
+        action,
+        note: note.trim() ? note.trim() : null,
+      });
+      setAnnotations(await invoke<AnnotationRow[]>("list_annotations"));
+    } catch (e) {
+      setFeedbackMsg(String(e));
+    }
+  }
+
+  async function decideStroke(action: "up" | "down" | "comment" | "to_chat") {
+    const stroke = pendingStroke;
+    if (!stroke) return;
+    const item = findBriefItem(stroke.itemId);
+    if (!item) {
+      setPendingStroke(null);
+      return;
+    }
+
+    if (action === "comment") {
+      setCommentItem(item);
+      setCommentText("");
+      return;
+    }
+
+    setPendingStroke(null);
+
+    if (action === "to_chat") {
+      setTab("chat");
+      setInkMode(false);
+      setInput(`关于「${item.title}」这条情报：\n${item.summary}\n${item.url}\n\n我想说：`);
+      void saveAnnotation(item, "to_chat", "");
+      requestAnimationFrame(() => composerRef.current?.focus());
+      return;
+    }
+
+    await sendFeedback(item, action);
+    await saveAnnotation(item, action, "");
+  }
+
+  async function submitComment() {
+    if (!commentItem) return;
+    const item = commentItem;
+    const text = commentText.trim();
+    if (!text) return;
+
+    setCommentItem(null);
+    await sendFeedback(item, "comment", text);
+    if (pendingStroke) {
+      setPendingStroke(null);
+      await saveAnnotation(item, "comment", text);
+    }
+    syncInkCanvas();
+  }
+
+  async function removeAnnotation(id: number) {
+    try {
+      await invoke("delete_annotation", { id });
+      setAnnotations(await invoke<AnnotationRow[]>("list_annotations"));
+    } catch (e) {
+      setFeedbackMsg(String(e));
+    }
   }
 
   async function sendFeedback(item: BriefItem, kind: string, comment?: string) {
@@ -795,6 +1026,7 @@ export default function App() {
 
             <div className="composer">
               <textarea
+                ref={composerRef}
                 value={input}
                 onChange={(e) => setInput(e.currentTarget.value)}
                 onKeyDown={(e) => {
@@ -812,7 +1044,52 @@ export default function App() {
             </div>
           </section>
         ) : tab === "brief" ? (
-          <section className="brief-view">
+          <section className="brief-view" ref={briefViewRef}>
+            <canvas
+              ref={canvasRef}
+              className={inkMode ? "ink active" : "ink"}
+              onPointerDown={inkDown}
+              onPointerMove={inkMove}
+              onPointerUp={inkUp}
+              onPointerCancel={inkUp}
+            />
+
+            {inkMode ? (
+              <div className="ink-hint">
+                批注模式：在条目上圈一笔，松手后选择动作
+                {inkHint ? ` · ${inkHint}` : ""}
+              </div>
+            ) : null}
+
+            {pendingStroke ? (
+              <div
+                className="ink-actions"
+                style={{ left: pendingStroke.x, top: pendingStroke.y }}
+              >
+                <span className="ink-actions-title">这条情报怎么处理？</span>
+                <button className="chip-btn" onClick={() => void decideStroke("up")}>
+                  赞
+                </button>
+                <button className="chip-btn" onClick={() => void decideStroke("down")}>
+                  踩
+                </button>
+                <button className="chip-btn" onClick={() => void decideStroke("comment")}>
+                  短评
+                </button>
+                <button className="chip-btn" onClick={() => void decideStroke("to_chat")}>
+                  加入对话
+                </button>
+                <button
+                  className="link"
+                  onClick={() => {
+                    setPendingStroke(null);
+                    syncInkCanvas();
+                  }}
+                >
+                  取消
+                </button>
+              </div>
+            ) : null}
             {briefError ? <p className="err">{briefError}</p> : null}
             {runMsg ? <p className="status">{runMsg}</p> : null}
             {feedbackMsg ? <p className="status">{feedbackMsg}</p> : null}
@@ -848,6 +1125,16 @@ export default function App() {
                     </p>
                   </div>
                   <div className="row">
+                    <button
+                      className={inkMode ? "chip-btn on" : "chip-btn"}
+                      onClick={() => {
+                        setInkMode((current) => !current);
+                        setPendingStroke(null);
+                        setInkHint("");
+                      }}
+                    >
+                      {inkMode ? "退出批注" : "批注"}
+                    </button>
                     <button
                       className="chip-btn"
                       onClick={() => void exportBrief("md")}
@@ -900,7 +1187,7 @@ export default function App() {
                   <div className="brief-section" key={section.topic}>
                     <h3>{section.topic}</h3>
                     {section.items.map((item) => (
-                      <article className="brief-item" key={item.id}>
+                      <article className="brief-item" key={item.id} data-item-id={item.id}>
                         <button className="title" onClick={() => void openUrl(item.url)}>
                           {item.title}
                         </button>
@@ -934,6 +1221,14 @@ export default function App() {
                           <button className="chip-btn" onClick={() => openDive(item)}>
                             深挖
                           </button>
+                          {annotations.filter((mark) => mark.itemId === item.id).length > 0 ? (
+                            <button
+                              className="chip-btn annot"
+                              onClick={() => setAnnotatedItem(item)}
+                            >
+                              批注 {annotations.filter((mark) => mark.itemId === item.id).length}
+                            </button>
+                          ) : null}
                         </div>
                       </article>
                     ))}
@@ -1053,15 +1348,65 @@ export default function App() {
               <button
                 className="primary"
                 disabled={!commentText.trim()}
-                onClick={() => {
-                  void sendFeedback(commentItem, "comment", commentText);
-                  setCommentItem(null);
-                }}
+                onClick={() => void submitComment()}
               >
                 提交
               </button>
-              <button className="ghost" onClick={() => setCommentItem(null)}>
+              <button
+                className="ghost"
+                onClick={() => {
+                  setCommentItem(null);
+                  if (pendingStroke) {
+                    setPendingStroke(null);
+                    syncInkCanvas();
+                  }
+                }}
+              >
                 取消
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {annotatedItem ? (
+        <div className="overlay" onClick={() => setAnnotatedItem(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h2>批注记录</h2>
+            <p className="modal-sub">{annotatedItem.title}</p>
+
+            {annotations.filter((mark) => mark.itemId === annotatedItem.id).length === 0 ? (
+              <p className="hint">这条内容还没有批注。</p>
+            ) : (
+              <div className="pref-list">
+                {annotations
+                  .filter((mark) => mark.itemId === annotatedItem.id)
+                  .map((mark) => (
+                    <div className="pref-row" key={mark.id}>
+                      <div>
+                        <div className="pref-title">
+                          {ACTION_LABEL[mark.action] ?? mark.action}
+                          {mark.note ? ` · ${mark.note}` : ""}
+                        </div>
+                        <div className="pref-meta">
+                          {mark.createdAt}
+                          {mark.snippet ? ` · “${mark.snippet.slice(0, 40)}…”` : ""}
+                        </div>
+                      </div>
+                      <button
+                        className="ghost"
+                        onClick={() => void removeAnnotation(mark.id)}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            <div className="row">
+              <button className="ghost" onClick={() => setAnnotatedItem(null)}>
+                关闭
               </button>
             </div>
           </div>

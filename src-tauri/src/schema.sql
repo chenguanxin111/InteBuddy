@@ -110,9 +110,10 @@ CREATE TABLE IF NOT EXISTS feedbacks (
 CREATE TABLE IF NOT EXISTS annotations (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   item_id     INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
-  anchor      TEXT NOT NULL,                           -- JSON: 段落序号 + 文本片段
-  stroke      TEXT,                                    -- JSON: 描边坐标，仅用于同宽度重绘
+  anchor      TEXT NOT NULL,                           -- JSON: 条目 ID + 文本片段，不存像素坐标
+  stroke      TEXT,                                    -- 预留：仅在需要时存临时描边，不参与定位
   note        TEXT,
+  action      TEXT,                                    -- up / down / comment / to_chat
   created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
