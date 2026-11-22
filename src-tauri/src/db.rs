@@ -19,6 +19,8 @@ pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
 
     // 兼容早期数据库：M2 为 tasks 增加 sources 字段，已存在时忽略错误
     let _ = conn.execute("ALTER TABLE tasks ADD COLUMN sources TEXT", []);
+    // M4：反馈记录聚合目标
+    let _ = conn.execute("ALTER TABLE feedbacks ADD COLUMN target TEXT", []);
 
     crate::logging::info(&format!("数据库就绪: {}", path.display()));
     Ok(conn)

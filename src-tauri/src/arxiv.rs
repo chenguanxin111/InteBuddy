@@ -164,6 +164,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "需要访问 arXiv，手动执行：cargo test --lib -- --ignored"]
     async fn fetch_real_items_from_arxiv() {
         let items = search("large language model", 3)
             .await

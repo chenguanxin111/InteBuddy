@@ -6,6 +6,7 @@ mod db;
 mod items;
 mod llm;
 mod logging;
+mod preferences;
 mod runner;
 mod settings;
 mod tasks;
@@ -14,7 +15,7 @@ mod zhihu;
 
 use std::sync::Mutex;
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use tauri::{Manager, State, WindowEvent};
 
 pub struct AppState {
@@ -238,6 +239,213 @@ fn get_latest_brief(state: State<'_, AppState>) -> Result<Option<runner::BriefVi
 }
 
 #[tauri::command]
+async fn submit_feedback(
+    state: State<'_, AppState>,
+    item_id: i64,
+    brief_id: Option<i64>,
+    kind: String,
+    comment: Option<String>,
+) -> Result<preferences::FeedbackOutcome, String> {
+    if !matches!(kind.as_str(), "up" | "down" | "comment") {
+        return Err("未知的反馈类型".to_string());
+    }
+
+    let (title, snippet, source, task_name, cfg) = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+
+        let (title, snippet, source): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT title, snippet, source FROM items WHERE id = ?1",
+                params![item_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| format!("条目不存在: {e}"))?;
+
+        let task_config = brief_id
+            .and_then(|brief| {
+                conn.query_row(
+                    "SELECT task_id FROM briefs WHERE id = ?1",
+                    params![brief],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .ok()
+                .flatten()
+            })
+            .and_then(|task_id| tasks::load_config(&conn, task_id).ok().flatten());
+
+        let task_name = match task_config {
+            Some(config) => config.name,
+            None => String::new(),
+        };
+
+        (
+            title,
+            snippet.unwrap_or_default(),
+            source,
+            task_name,
+            settings::load_llm(&conn),
+        )
+    };
+
+    // 赞踩与短评都交给模型判断：具体内容类型 + 倾向
+    let mut note = String::new();
+    let mut stored_kind = kind.clone();
+    let mut target = String::new();
+    let target_kind = "keyword";
+    let text = format!("{title} {snippet}").to_lowercase();
+
+    if kind == "comment" {
+        let comment_text = comment.as_deref().unwrap_or("").trim().to_string();
+        if comment_text.is_empty() {
+            return Err("短评内容不能为空".to_string());
+        }
+
+        let mut decided: Option<(String, String)> = None;
+        for attempt in 0..2 {
+            let extra = if attempt == 0 {
+                None
+            } else {
+                Some("请重新判断：给出明确倾向，并选一个确实出现在原文中的具体内容形态词。")
+            };
+
+            if let Ok(result) =
+                llm::interpret_comment(&cfg, &comment_text, &title, &snippet, extra).await
+            {
+                let sentiment = result.sentiment.trim().to_lowercase();
+                let category = result.category.trim().to_lowercase();
+                let known = matches!(
+                    category.as_str(),
+                    "policy"
+                        | "filing"
+                        | "funding"
+                        | "course"
+                        | "product"
+                        | "research"
+                        | "competition"
+                        | "advertisement"
+                );
+                let candidate = llm::canonical_target(&category, &result.target);
+                let usable = if known {
+                    !candidate.is_empty()
+                } else {
+                    !candidate.is_empty()
+                        && text.contains(&candidate.to_lowercase())
+                        && !llm::is_broad_target(&candidate)
+                };
+
+                if (sentiment == "like" || sentiment == "dislike") && usable {
+                    if !result.reason.trim().is_empty() {
+                        note = format!("（{}）", result.reason.trim());
+                    }
+                    decided = Some((candidate, sentiment));
+                    break;
+                }
+            }
+        }
+
+        match decided {
+            Some((value, sentiment)) => {
+                stored_kind = if sentiment == "like" {
+                    "up".to_string()
+                } else {
+                    "down".to_string()
+                };
+                target = value;
+            }
+            None => {
+                note = "（未识别出明确偏好，已存档）".to_string();
+            }
+        }
+    } else {
+        let mut picked: Option<String> = None;
+        for attempt in 0..2 {
+            let extra = if attempt == 0 {
+                None
+            } else {
+                Some("上一次结果太宽泛或不在原文中，请换成更具体、且确实出现在标题或摘要里的内容形态词。")
+            };
+
+            if let Ok(result) =
+                llm::feedback_target(&cfg, &title, &snippet, &task_name, extra).await
+            {
+                let category = result.category.trim().to_lowercase();
+                let known = matches!(
+                    category.as_str(),
+                    "policy"
+                        | "filing"
+                        | "funding"
+                        | "course"
+                        | "product"
+                        | "research"
+                        | "competition"
+                        | "advertisement"
+                );
+                let candidate = llm::canonical_target(&category, &result.target);
+                let usable = if known {
+                    !candidate.is_empty()
+                } else {
+                    !candidate.is_empty()
+                        && text.contains(&candidate.to_lowercase())
+                        && !llm::is_broad_target(&candidate)
+                };
+
+                if usable {
+                    picked = Some(candidate);
+                    break;
+                }
+            }
+        }
+
+        match picked {
+            Some(value) => target = value,
+            None => {
+                note = "（未能判断内容类别，暂按来源处理）".to_string();
+                target = source;
+            }
+        }
+    }
+
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let mut outcome = preferences::submit(
+        &conn,
+        item_id,
+        brief_id,
+        &stored_kind,
+        comment.as_deref(),
+        &target,
+        target_kind,
+    )
+    .map_err(|e| format!("记录反馈失败: {e}"))?;
+
+    logging::info(&format!(
+        "反馈已记录: item={item_id} kind={kind} target={target}"
+    ));
+
+    if !note.is_empty() {
+        outcome.message = format!("{}{}", outcome.message, note);
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+fn list_preferences(state: State<'_, AppState>) -> Result<Vec<preferences::PreferenceRow>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    preferences::list(&conn).map_err(|e| format!("读取偏好失败: {e}"))
+}
+
+#[tauri::command]
+fn confirm_preference(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    preferences::confirm(&conn, id).map_err(|e| format!("确认偏好失败: {e}"))
+}
+
+#[tauri::command]
+fn revoke_preference(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    preferences::revoke(&conn, id).map_err(|e| format!("撤销偏好失败: {e}"))
+}
+
+#[tauri::command]
 fn create_task(
     state: State<'_, AppState>,
     draft: llm::TaskDraft,
@@ -336,6 +544,10 @@ pub fn run() {
             plan_message,
             run_task_now,
             get_latest_brief,
+            submit_feedback,
+            list_preferences,
+            confirm_preference,
+            revoke_preference,
             create_task,
             list_tasks,
             delete_task,

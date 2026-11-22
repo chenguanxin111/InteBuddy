@@ -360,7 +360,6 @@ pub struct BriefDigest {
 }
 
 const BRIEF_PROMPT: &str = r#"你是 InteBuddy 的情报简报编辑。输入包含任务名称和一批已筛选的条目（JSON，含 id、title、snippet、source、publishedAt）。
-
 只输出 JSON：
 {"keyPoints":["3-5 条要点"],"sections":[{"topic":"主题","items":[{"id":123,"summary":"一句话摘要","relation":"与用户关注点的关系"}]}]}
 
@@ -382,6 +381,138 @@ pub async fn generate_brief(
 
     let content = post_chat(cfg, BRIEF_PROMPT, &user, true).await?;
     serde_json::from_str(strip_fences(&content)).map_err(|e| format!("解析简报失败: {e}"))
+}
+
+const FEEDBACK_PROMPT: &str = r#"你是 InteBuddy 的反馈解析器。输入是一条内容的标题、摘要和所属任务。用户对这条内容点了"有用"或"不感兴趣"。
+
+请判断这条内容属于哪一类内容形态，输出 JSON：
+{"category":"policy|filing|funding|course|product|research|competition|advertisement|other","target":"具体说明词","reason":"一句话说明"}
+
+category 定义：
+- policy：政策法规、政府部署、规划、官方通稿
+- filing：备案、资质、审批
+- funding：融资、财报、上市
+- course：课程、培训、招生广告
+- product：产品发布、版本更新
+- research：论文、研究进展
+- competition：竞赛、赛事、认证
+- advertisement：营销导流、软文
+- other：无法归入以上类别
+
+规则：
+1. target 只在 category 为 other 时必填，必须是原文中出现的内容类型词，不能是机构名、项目名、地名等专有名词。
+2. 只输出 JSON，不要解释或代码块标记。"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackTarget {
+    #[serde(default, deserialize_with = "de_string")]
+    pub category: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub target: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub reason: String,
+}
+
+/// 把模型给出的内容类别映射成稳定的中文偏好目标
+pub fn canonical_target(category: &str, fallback: &str) -> String {
+    let label = match category.trim().to_lowercase().as_str() {
+        "policy" => "政策",
+        "filing" => "备案",
+        "funding" => "融资",
+        "course" => "课程",
+        "product" => "产品发布",
+        "research" => "论文",
+        "competition" => "竞赛",
+        "advertisement" => "营销",
+        _ => "",
+    };
+
+    if label.is_empty() {
+        fallback.trim().to_string()
+    } else {
+        label.to_string()
+    }
+}
+
+/// 从被反馈的条目里概括出具体的内容类型词，用于生成偏好目标
+pub async fn feedback_target(
+    cfg: &LlmConfig,
+    title: &str,
+    snippet: &str,
+    task_name: &str,
+    extra: Option<&str>,
+) -> Result<FeedbackTarget, String> {
+    let mut user = format!("任务：{task_name}\n标题：{title}\n摘要：{snippet}");
+    if let Some(extra) = extra {
+        user.push_str(&format!("\n补充要求：{extra}"));
+    }
+
+    let content = post_chat(cfg, FEEDBACK_PROMPT, &user, true).await?;
+    serde_json::from_str(strip_fences(&content)).map_err(|e| format!("解析反馈目标失败: {e}"))
+}
+
+/// 宽泛词检查：这些词一旦成为偏好目标，会误伤整个领域
+pub fn is_broad_target(target: &str) -> bool {
+    let target = target.trim();
+    if target.chars().count() < 2 {
+        return true;
+    }
+    matches!(
+        target.to_lowercase().as_str(),
+        "人工智能" | "ai" | "大模型" | "科技" | "行业" | "新闻" | "资讯" | "技术" | "内容"
+    )
+}
+
+const COMMENT_PROMPT: &str = r#"你是 InteBuddy 的短评解析器。输入是用户对一条内容的短评，以及该内容的标题和摘要。
+
+请判断用户对这类内容的态度，并判断内容形态，输出 JSON：
+{"category":"policy|filing|funding|course|product|research|competition|advertisement|other","target":"具体说明词","sentiment":"like|dislike|neutral","reason":"一句话说明"}
+
+category 定义：
+- policy：政策法规、政府部署、规划、官方通稿
+- filing：备案、资质、审批
+- funding：融资、财报、上市
+- course：课程、培训、招生广告
+- product：产品发布、版本更新
+- research：论文、研究进展
+- competition：竞赛、赛事、认证
+- advertisement：营销导流、软文
+- other：无法归入以上类别
+
+规则：
+1. sentiment 为 neutral 时表示短评没有表达明确取舍（如"收到""看看"）。
+2. target 只在 category 为 other 时必填，且不能是机构名、项目名、地名等专有名词。
+3. 只输出 JSON，不要解释或代码块标记。"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentInterpret {
+    #[serde(default, deserialize_with = "de_string")]
+    pub category: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub target: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub sentiment: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub reason: String,
+}
+
+/// 把短评解析为偏好信号：倾向 + 具体内容类型
+pub async fn interpret_comment(
+    cfg: &LlmConfig,
+    comment: &str,
+    title: &str,
+    snippet: &str,
+    extra: Option<&str>,
+) -> Result<CommentInterpret, String> {
+    let mut user = format!("短评：{comment}\n标题：{title}\n摘要：{snippet}");
+    if let Some(extra) = extra {
+        user.push_str(&format!("\n补充要求：{extra}"));
+    }
+
+    let content = post_chat(cfg, COMMENT_PROMPT, &user, true).await?;
+    serde_json::from_str(strip_fences(&content)).map_err(|e| format!("解析短评失败: {e}"))
 }
 
 /// 连通性测试：发一条极短请求，返回模型回复片段与耗时。
@@ -443,5 +574,27 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         chars[..max].iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_category_to_stable_label() {
+        assert_eq!(canonical_target("policy", "中试基地"), "政策");
+        assert_eq!(canonical_target("funding", "英伟达"), "融资");
+        assert_eq!(canonical_target("other", "招聘"), "招聘");
+        assert_eq!(canonical_target("", "招聘"), "招聘");
+    }
+
+    #[test]
+    fn rejects_broad_targets() {
+        assert!(is_broad_target("人工智能"));
+        assert!(is_broad_target("AI"));
+        assert!(is_broad_target("大模型"));
+        assert!(!is_broad_target("政策"));
+        assert!(!is_broad_target("备案"));
     }
 }

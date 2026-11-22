@@ -150,6 +150,7 @@ pub async fn run_task(
 
         // 过滤 + 打分
         let mut filtered_count = 0;
+        let prefs = crate::preferences::active_weighted(&conn).unwrap_or_default();
         let mut scored: Vec<(NewItem, i64, f64, serde_json::Value)> = Vec::new();
         for (item, id) in with_ids {
             if let Some(reason) = filter_reason(&item, &task.blocks) {
@@ -162,15 +163,47 @@ pub async fn run_task(
                 .ok();
                 continue;
             }
-            let (score, detail) = score_item(&item, &task.keywords);
+            let (score, detail) = score_item(&item, &task.keywords, &prefs);
             scored.push((item, id, score, detail));
         }
         scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
 
-        let keep = 8.min(scored.len());
+        let total_keep = 8.min(scored.len());
+        let base_keep = if scored.len() > 3 {
+            total_keep.saturating_sub(1)
+        } else {
+            total_keep
+        };
+        let mut keep_flags = vec![false; scored.len()];
+        for flag in keep_flags.iter_mut().take(base_keep) {
+            *flag = true;
+        }
+
+        // 探索位：优先选不含检索词但排序靠前的条目，避免信息茧房
+        let mut explore_index = None;
+        for index in base_keep..scored.len() {
+            let title_hits = scored[index]
+                .3
+                .get("titleHits")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if title_hits == 0 {
+                explore_index = Some(index);
+                break;
+            }
+        }
+        if let Some(index) = explore_index {
+            keep_flags[index] = true;
+        } else if base_keep < scored.len() {
+            keep_flags[base_keep] = true;
+        }
+
         let mut selected = Vec::new();
-        for (index, (item, id, score, detail)) in scored.into_iter().enumerate() {
-            if index < keep {
+        for (index, (item, id, score, mut detail)) in scored.into_iter().enumerate() {
+            if keep_flags[index] {
+                if Some(index) == explore_index {
+                    detail["exploration"] = serde_json::json!(true);
+                }
                 conn.execute(
                     "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state)
                      VALUES (?1, ?2, ?3, ?4, 'included')",
@@ -443,7 +476,11 @@ fn is_homepage(url: &str) -> bool {
     path.trim_matches('/').is_empty()
 }
 
-fn score_item(item: &NewItem, keywords: &[String]) -> (f64, serde_json::Value) {
+fn score_item(
+    item: &NewItem,
+    keywords: &[String],
+    prefs: &[crate::preferences::ActivePreference],
+) -> (f64, serde_json::Value) {
     let authority = match item.source.as_str() {
         "arxiv" => 1.0,
         "zhihu_site" => 0.85,
@@ -479,7 +516,25 @@ fn score_item(item: &NewItem, keywords: &[String]) -> (f64, serde_json::Value) {
         0.0
     };
 
-    let score = authority * 0.25 + freshness * 0.25 + relevance * 0.3 + title_bonus + quality;
+    let mut preference = 0.0;
+    for pref in prefs {
+        match pref.kind.as_str() {
+            "keyword" => {
+                if !pref.target.is_empty() && text_lower.contains(&pref.target.to_lowercase()) {
+                    preference += pref.weight;
+                }
+            }
+            "source" => {
+                if item.source == pref.target {
+                    preference += pref.weight;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let score =
+        authority * 0.25 + freshness * 0.25 + relevance * 0.3 + title_bonus + quality + preference;
 
     (
         score,
@@ -488,7 +543,9 @@ fn score_item(item: &NewItem, keywords: &[String]) -> (f64, serde_json::Value) {
             "freshness": freshness,
             "relevance": relevance,
             "titleBonus": title_bonus,
+            "titleHits": title_hits,
             "quality": quality,
+            "preference": preference,
         }),
     )
 }

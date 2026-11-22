@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS feedbacks (
   brief_id    INTEGER REFERENCES briefs(id) ON DELETE SET NULL,
   kind        TEXT NOT NULL,                           -- up / down / comment / to_chat
   comment     TEXT,
+  target      TEXT,
   aggregated  INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );

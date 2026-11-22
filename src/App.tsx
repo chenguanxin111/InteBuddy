@@ -93,6 +93,21 @@ type RunSummary = {
   filtered: number;
 };
 
+type PreferenceRow = {
+  id: number;
+  kind: string;
+  target: string;
+  delta: number;
+  status: string;
+  evidenceCount: number;
+  createdAt: string;
+};
+
+type FeedbackOutcome = {
+  proposal: PreferenceRow | null;
+  message: string;
+};
+
 type LlmSettings = {
   baseUrl: string;
   model: string;
@@ -255,6 +270,14 @@ export default function App() {
   const [briefError, setBriefError] = useState("");
   const [runMsg, setRunMsg] = useState("");
   const [running, setRunning] = useState(false);
+
+  const [feedbackMsg, setFeedbackMsg] = useState("");
+  const [proposal, setProposal] = useState<PreferenceRow | null>(null);
+  const [commentItem, setCommentItem] = useState<BriefItem | null>(null);
+  const [commentText, setCommentText] = useState("");
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [preferences, setPreferences] = useState<PreferenceRow[]>([]);
+  const [memoryError, setMemoryError] = useState("");
 
   const [detailTask, setDetailTask] = useState<TaskRow | null>(null);
   const [detailDraft, setDetailDraft] = useState<Draft | null>(null);
@@ -423,6 +446,43 @@ export default function App() {
     }
   }
 
+  async function sendFeedback(item: BriefItem, kind: string, comment?: string) {
+    setFeedbackMsg("");
+    try {
+      const outcome = await invoke<FeedbackOutcome>("submit_feedback", {
+        itemId: item.id,
+        briefId: brief?.id ?? null,
+        kind,
+        comment: comment ?? null,
+      });
+      setFeedbackMsg(outcome.message);
+      if (outcome.proposal) setProposal(outcome.proposal);
+    } catch (e) {
+      setFeedbackMsg(String(e));
+    }
+  }
+
+  async function openMemory() {
+    setMemoryOpen(true);
+    setMemoryError("");
+    try {
+      setPreferences(await invoke<PreferenceRow[]>("list_preferences"));
+    } catch (e) {
+      setMemoryError(String(e));
+    }
+  }
+
+  async function decidePreference(id: number, action: "confirm" | "revoke") {
+    try {
+      const command = action === "confirm" ? "confirm_preference" : "revoke_preference";
+      await invoke(command, { id });
+      setPreferences(await invoke<PreferenceRow[]>("list_preferences"));
+      if (proposal?.id === id) setProposal(null);
+    } catch (e) {
+      setMemoryError(String(e));
+    }
+  }
+
   async function openDetail(task: TaskRow) {
     setDetailTask(task);
     setDetailDraft(null);
@@ -530,6 +590,9 @@ export default function App() {
         )}
 
         <div className="sidebar-footer">
+          <button className="ghost" onClick={openMemory}>
+            记忆
+          </button>
           <button className="ghost" onClick={openSettings}>
             模型设置
           </button>
@@ -683,6 +746,24 @@ export default function App() {
           <section className="brief-view">
             {briefError ? <p className="err">{briefError}</p> : null}
             {runMsg ? <p className="status">{runMsg}</p> : null}
+            {feedbackMsg ? <p className="status">{feedbackMsg}</p> : null}
+
+            {proposal ? (
+              <div className="proposal">
+                <span>
+                  建议：{proposal.delta > 0 ? "多推" : "少推"}「{proposal.target}」
+                </span>
+                <button
+                  className="primary"
+                  onClick={() => void decidePreference(proposal.id, "confirm")}
+                >
+                  生效
+                </button>
+                <button className="ghost" onClick={() => setProposal(null)}>
+                  忽略
+                </button>
+              </div>
+            ) : null}
 
             {!brief ? (
               <p className="empty">
@@ -730,6 +811,26 @@ export default function App() {
                         {item.relation ? (
                           <p className="relation">与你关注点的关系：{item.relation}</p>
                         ) : null}
+                        <div className="brief-actions">
+                          <button className="chip-btn" onClick={() => void sendFeedback(item, "up")}>
+                            有用
+                          </button>
+                          <button
+                            className="chip-btn"
+                            onClick={() => void sendFeedback(item, "down")}
+                          >
+                            不感兴趣
+                          </button>
+                          <button
+                            className="chip-btn"
+                            onClick={() => {
+                              setCommentItem(item);
+                              setCommentText("");
+                            }}
+                          >
+                            短评
+                          </button>
+                        </div>
                       </article>
                     ))}
                   </div>
@@ -827,6 +928,94 @@ export default function App() {
                 删除任务
               </button>
               <button className="ghost" onClick={() => setDetailTask(null)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {commentItem ? (
+        <div className="overlay" onClick={() => setCommentItem(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h2>给这条内容写句短评</h2>
+            <p className="modal-sub">{commentItem.title}</p>
+            <textarea
+              value={commentText}
+              onChange={(e) => setCommentText(e.currentTarget.value)}
+              placeholder="例如：这种课程广告以后少推一点"
+            />
+            <div className="row">
+              <button
+                className="primary"
+                disabled={!commentText.trim()}
+                onClick={() => {
+                  void sendFeedback(commentItem, "comment", commentText);
+                  setCommentItem(null);
+                }}
+              >
+                提交
+              </button>
+              <button className="ghost" onClick={() => setCommentItem(null)}>
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {memoryOpen ? (
+        <div className="overlay" onClick={() => setMemoryOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h2>记忆</h2>
+            <p className="modal-sub">
+              这些偏好会影响下一轮检索与排序。撤销只影响后续，不会改写已生成的简报。
+            </p>
+
+            {memoryError ? <p className="err">{memoryError}</p> : null}
+            {preferences.length === 0 ? (
+              <p className="hint">
+                还没有偏好。对同类内容累计两次“有用 / 不感兴趣”后会生成建议。
+              </p>
+            ) : null}
+
+            <div className="pref-list">
+              {preferences.map((pref) => (
+                <div className="pref-row" key={pref.id}>
+                  <div>
+                    <div className="pref-title">
+                      {pref.kind === "keyword" ? "关键词" : "信源"} · {pref.target}
+                    </div>
+                    <div className="pref-meta">
+                      {pref.delta > 0 ? "多推" : "少推"} · 依据 {pref.evidenceCount} 次反馈 ·{" "}
+                      {pref.status === "active"
+                        ? "生效中"
+                        : pref.status === "proposed"
+                          ? "待确认"
+                          : "已撤销"}
+                    </div>
+                  </div>
+                  <div className="pref-actions">
+                    {pref.status === "proposed" ? (
+                      <button
+                        className="primary"
+                        onClick={() => void decidePreference(pref.id, "confirm")}
+                      >
+                        启用
+                      </button>
+                    ) : null}
+                    {pref.status !== "revoked" ? (
+                      <button className="ghost" onClick={() => void decidePreference(pref.id, "revoke")}>
+                        撤销
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="row">
+              <button className="ghost" onClick={() => setMemoryOpen(false)}>
                 关闭
               </button>
             </div>
