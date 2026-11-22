@@ -7,6 +7,10 @@ use crate::items::NewItem;
 
 const SITE: &str = "https://developer.zhihu.com/api/v1/content/zhihu_search";
 const GLOBAL: &str = "https://developer.zhihu.com/api/v1/content/global_search";
+const CHAT: &str = "https://developer.zhihu.com/v1/chat/completions";
+
+/// 直答模型固定使用快速版，额度 100 次/天，只在用户主动深挖时调用
+pub const DIVE_MODEL: &str = "zhida-fast-1p5";
 
 pub async fn search_site(query: &str, count: u32) -> Result<Vec<NewItem>, String> {
     let mut params = vec![("Query", query.to_string()), ("Count", count.min(10).to_string())];
@@ -89,6 +93,103 @@ async fn request(
         .collect())
 }
 
+/// 调用知乎直答展开解读一条情报。返回（正文，模型名）。
+/// 注意：直答额度 100 次/天，调用方必须先查缓存再决定是否真正请求。
+pub async fn deep_dive(
+    title: &str,
+    snippet: &str,
+    url: &str,
+    question: &str,
+) -> Result<(String, String), String> {
+    let secret = crate::config::secret("ZHIHU_ACCESS_SECRET")
+        .ok_or_else(|| "未配置知乎 Access Secret，请写入 .env.local".to_string())?;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("创建请求客户端失败: {e}"))?;
+
+    let user = format!(
+        "请就下面这条内容展开解读，回答用户的问题。\n\n标题：{title}\n摘要：{snippet}\n链接：{url}\n\n用户问题：{question}\n\n要求：\n1. 先给结论，再给依据；\n2. 区分「原文所述」与「你的推断」；\n3. 不编造数字、人名与时间，不确定就明说；\n4. 控制在 400 字以内，可用短段落或列表。"
+    );
+    let body = serde_json::json!({
+        "model": DIVE_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": "你是 InteBuddy 的情报分析助手，负责把一条情报展开讲清楚。只输出正文，不要复述指令。"
+            },
+            { "role": "user", "content": user }
+        ],
+        "stream": false
+    });
+
+    let res = client
+        .post(CHAT)
+        .bearer_auth(secret)
+        .header(
+            "X-Request-Timestamp",
+            chrono::Utc::now().timestamp().to_string(),
+        )
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("请求知乎直答失败: {e}"))?;
+
+    let status = res.status();
+    let text = res
+        .text()
+        .await
+        .map_err(|e| format!("读取知乎直答响应失败: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("知乎直答返回 {}：{}", status, truncate(&text, 160)));
+    }
+
+    let json: Value =
+        serde_json::from_str(&text).map_err(|e| format!("知乎直答响应不是 JSON: {e}"))?;
+
+    let code = json
+        .get("Code")
+        .or_else(|| json.get("code"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if code != 0 {
+        let msg = json
+            .get("Message")
+            .or_else(|| json.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return Err(format!("知乎直答业务错误 {code}：{msg}"));
+    }
+
+    let content = json
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .and_then(|list| list.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if content.is_empty() {
+        return Err(format!(
+            "知乎直答未返回内容：{}",
+            truncate(&text, 160)
+        ));
+    }
+
+    let model = json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(DIVE_MODEL)
+        .to_string();
+
+    Ok((content, model))
+}
+
 fn to_item(raw: &Value, source: &str) -> Option<NewItem> {
     let title = strip(&text(raw, &["Title", "Headline", "title"]));
     let url = text(raw, &["Url", "url"]);
@@ -167,5 +268,32 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("{}…", chars[..max].iter().collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_removes_markup_and_whitespace() {
+        assert_eq!(strip("<em>大模型</em>   推理\n成本"), "大模型 推理 成本");
+    }
+
+    /// 真实调用知乎直答会消耗每日额度（100 次/天），默认不跑
+    #[tokio::test]
+    #[ignore = "调用真实知乎直答，消耗每日额度"]
+    async fn deep_dive_returns_content() {
+        let (content, model) = deep_dive(
+            "大模型推理成本持续下降",
+            "近期多家厂商下调推理服务价格，行业竞争加剧。",
+            "https://www.zhihu.com/question/000000",
+            "这对开发者意味着什么？",
+        )
+        .await
+        .expect("直答调用失败");
+
+        assert!(!content.trim().is_empty(), "直答返回为空");
+        assert!(!model.is_empty(), "缺少模型名");
     }
 }

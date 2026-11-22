@@ -127,6 +127,16 @@ CREATE TABLE IF NOT EXISTS preferences (
   created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS deep_dives (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id     INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  question    TEXT NOT NULL,
+  content     TEXT NOT NULL,
+  model       TEXT,
+  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (item_id, question)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL

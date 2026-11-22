@@ -16,7 +16,7 @@ mod zhihu;
 
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use tauri::{Manager, State, WindowEvent};
 
 pub struct AppState {
@@ -510,6 +510,178 @@ fn update_task(
     Ok(row)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeepDiveResult {
+    content: String,
+    model: String,
+    cached: bool,
+    created_at: String,
+}
+
+const DEFAULT_DIVE_QUESTION: &str =
+    "这条内容讲了什么？关键结论、影响与值得继续追踪的线索分别是什么？";
+
+/// 知乎直答按需深挖。同一条目同一问题直接读缓存，避免消耗每天 100 次的额度。
+#[tauri::command]
+async fn deep_dive_item(
+    state: State<'_, AppState>,
+    item_id: i64,
+    question: Option<String>,
+) -> Result<DeepDiveResult, String> {
+    let question = question
+        .map(|q| q.trim().to_string())
+        .filter(|q| !q.is_empty())
+        .unwrap_or_else(|| DEFAULT_DIVE_QUESTION.to_string());
+
+    let (title, snippet, url, cached) = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+
+        let (title, snippet, url): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT title, snippet, url FROM items WHERE id = ?1",
+                params![item_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| format!("条目不存在: {e}"))?;
+
+        let cached: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT content, model, created_at FROM deep_dives
+                  WHERE item_id = ?1 AND question = ?2",
+                params![item_id, question],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        (title, snippet.unwrap_or_default(), url, cached)
+    };
+
+    if let Some((content, model, created_at)) = cached {
+        return Ok(DeepDiveResult {
+            content,
+            model,
+            cached: true,
+            created_at,
+        });
+    }
+
+    logging::info(&format!("调用知乎直答深挖 item={item_id}"));
+    let (content, model) = zhihu::deep_dive(&title, &snippet, &url, &question).await?;
+
+    let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+    {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO deep_dives (item_id, question, content, model, created_at)
+             VALUES (?1, ?2, ?3, ?4, datetime('now', 'localtime'))",
+            params![item_id, question, content, model],
+        )
+        .map_err(|e| format!("保存深挖结果失败: {e}"))?;
+    }
+
+    Ok(DeepDiveResult {
+        content,
+        model,
+        cached: false,
+        created_at,
+    })
+}
+
+fn sanitize_file_stem(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim();
+    if cleaned.is_empty() {
+        "intebuddy".to_string()
+    } else {
+        cleaned.chars().take(80).collect()
+    }
+}
+
+/// 解码标准 base64（导出 PNG 用，避免为一行解包引入额外依赖）
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return Err("导出数据不是合法的 PNG 编码".to_string()),
+        };
+        buf = (buf << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+
+    Ok(out)
+}
+
+/// 把导出内容写进下载目录（不可用时退回到应用数据目录下的 exports）
+#[tauri::command]
+fn save_export(
+    app: tauri::AppHandle,
+    file_stem: String,
+    kind: String,
+    data: String,
+) -> Result<String, String> {
+    let ext = match kind.as_str() {
+        "md" => "md",
+        "png" => "png",
+        _ => return Err("不支持的导出格式".to_string()),
+    };
+
+    let dir = match app.path().download_dir() {
+        Ok(dir) if dir.is_dir() => dir,
+        _ => {
+            let dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| e.to_string())?
+                .join("exports");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+            dir
+        }
+    };
+
+    let stem = sanitize_file_stem(&file_stem);
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    let mut index = 2;
+    while path.exists() {
+        path = dir.join(format!("{stem}-{index}.{ext}"));
+        index += 1;
+    }
+
+    if kind == "md" {
+        std::fs::write(&path, data.as_bytes()).map_err(|e| format!("写入导出文件失败: {e}"))?;
+    } else {
+        let payload = data
+            .strip_prefix("data:image/png;base64,")
+            .unwrap_or(&data);
+        let bytes = decode_base64(payload)?;
+        if bytes.is_empty() {
+            return Err("导出图片为空".to_string());
+        }
+        std::fs::write(&path, bytes).map_err(|e| format!("写入导出文件失败: {e}"))?;
+    }
+
+    logging::info(&format!("导出已保存: {}", path.display()));
+    Ok(path.to_string_lossy().to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -556,8 +728,28 @@ pub fn run() {
             delete_task,
             get_task_draft,
             refine_task_intent,
-            update_task
+            update_task,
+            deep_dive_item,
+            save_export
         ])
         .run(tauri::generate_context!())
         .expect("InteBuddy 启动失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_png_base64_payload() {
+        assert_eq!(decode_base64("UE5H").unwrap(), b"PNG".to_vec());
+        assert_eq!(decode_base64("UE5H\n").unwrap(), b"PNG".to_vec());
+        assert!(decode_base64("!!!!").is_err());
+    }
+
+    #[test]
+    fn sanitizes_export_file_names() {
+        assert_eq!(sanitize_file_stem("简报:2026/11/22"), "简报20261122");
+        assert_eq!(sanitize_file_stem("  ..  "), "intebuddy");
+    }
 }

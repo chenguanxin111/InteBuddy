@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { briefToMarkdown, briefToPng, exportFileStem } from "./export";
 import "./App.css";
 
 type Item = {
@@ -112,6 +113,13 @@ type LlmSettings = {
   baseUrl: string;
   model: string;
   keyHint: string;
+};
+
+type DeepDive = {
+  content: string;
+  model: string;
+  cached: boolean;
+  createdAt: string;
 };
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -270,6 +278,18 @@ export default function App() {
   const [briefError, setBriefError] = useState("");
   const [runMsg, setRunMsg] = useState("");
   const [running, setRunning] = useState(false);
+
+  const [exporting, setExporting] = useState<"" | "md" | "png">("");
+  const [exportMsg, setExportMsg] = useState("");
+  const [exportedPath, setExportedPath] = useState("");
+  const [exportError, setExportError] = useState("");
+
+  const [diveItem, setDiveItem] = useState<BriefItem | null>(null);
+  const [dive, setDive] = useState<DeepDive | null>(null);
+  const [diveLoading, setDiveLoading] = useState(false);
+  const [diveError, setDiveError] = useState("");
+  const [diveQuestion, setDiveQuestion] = useState("");
+  const [diveAsked, setDiveAsked] = useState("");
 
   const [feedbackMsg, setFeedbackMsg] = useState("");
   const [proposal, setProposal] = useState<PreferenceRow | null>(null);
@@ -444,6 +464,54 @@ export default function App() {
     } finally {
       setRunning(false);
     }
+  }
+
+  async function exportBrief(kind: "md" | "png") {
+    if (!brief || exporting) return;
+    setExporting(kind);
+    setExportMsg("");
+    setExportError("");
+    setExportedPath("");
+    try {
+      const data = kind === "md" ? briefToMarkdown(brief) : await briefToPng(brief);
+      const path = await invoke<string>("save_export", {
+        fileStem: exportFileStem(brief),
+        kind,
+        data,
+      });
+      setExportedPath(path);
+      setExportMsg(kind === "md" ? "已导出 Markdown：" : "已导出长图：");
+    } catch (e) {
+      setExportError(String(e));
+    } finally {
+      setExporting("");
+    }
+  }
+
+  async function runDive(item: BriefItem, question: string) {
+    setDiveLoading(true);
+    setDiveError("");
+    try {
+      const result = await invoke<DeepDive>("deep_dive_item", {
+        itemId: item.id,
+        question: question.trim() ? question.trim() : null,
+      });
+      setDive(result);
+      setDiveAsked(question.trim());
+    } catch (e) {
+      setDiveError(String(e));
+    } finally {
+      setDiveLoading(false);
+    }
+  }
+
+  function openDive(item: BriefItem) {
+    setDiveItem(item);
+    setDive(null);
+    setDiveError("");
+    setDiveQuestion("");
+    setDiveAsked("");
+    void runDive(item, "");
   }
 
   async function sendFeedback(item: BriefItem, kind: string, comment?: string) {
@@ -773,11 +841,43 @@ export default function App() {
             ) : (
               <>
                 <div className="brief-head">
-                  <h2>{brief.taskName}</h2>
-                  <p className="count">
-                    {brief.createdAt} · {brief.degraded ? "降级输出（模型摘要不可用）" : "已生成"}
-                  </p>
+                  <div>
+                    <h2>{brief.taskName}</h2>
+                    <p className="count">
+                      {brief.createdAt} · {brief.degraded ? "降级输出（模型摘要不可用）" : "已生成"}
+                    </p>
+                  </div>
+                  <div className="row">
+                    <button
+                      className="chip-btn"
+                      onClick={() => void exportBrief("md")}
+                      disabled={!!exporting}
+                    >
+                      {exporting === "md" ? "导出中…" : "导出 Markdown"}
+                    </button>
+                    <button
+                      className="chip-btn"
+                      onClick={() => void exportBrief("png")}
+                      disabled={!!exporting}
+                    >
+                      {exporting === "png" ? "导出中…" : "导出长图"}
+                    </button>
+                  </div>
                 </div>
+
+                {exportMsg ? (
+                  <p className="status">
+                    {exportMsg}
+                    <span className="path">{exportedPath}</span>
+                    <button
+                      className="link"
+                      onClick={() => void revealItemInDir(exportedPath)}
+                    >
+                      打开所在文件夹
+                    </button>
+                  </p>
+                ) : null}
+                {exportError ? <p className="err">{exportError}</p> : null}
 
                 {brief.missingSources.length > 0 ? (
                   <p className="warn">
@@ -830,6 +930,9 @@ export default function App() {
                             }}
                           >
                             短评
+                          </button>
+                          <button className="chip-btn" onClick={() => openDive(item)}>
+                            深挖
                           </button>
                         </div>
                       </article>
@@ -1065,6 +1168,66 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      ) : null}
+      {diveItem ? (
+        <div className="drawer-mask" onClick={() => setDiveItem(null)}>
+          <aside className="drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-head">
+              <div>
+                <h2>深度挖掘</h2>
+                <p className="modal-sub">{diveItem.title}</p>
+              </div>
+              <button className="ghost" onClick={() => setDiveItem(null)}>
+                关闭
+              </button>
+            </div>
+
+            <div className="drawer-body">
+              <p className="dive-note">由知乎直答生成，仅供参考；事实请以原文为准。</p>
+
+              {diveLoading ? <p className="hint">正在请知乎直答展开…</p> : null}
+              {diveError ? <p className="err">{diveError}</p> : null}
+
+              {dive ? (
+                <div className="dive-content">
+                  {diveAsked ? <p className="dive-question">追问：{diveAsked}</p> : null}
+                  <p className="dive-text">{dive.content}</p>
+                  <p className="dive-meta">
+                    {dive.model} · {dive.cached ? "缓存结果" : "本次生成"} · {dive.createdAt}
+                  </p>
+                </div>
+              ) : null}
+
+              <div className="dive-ask">
+                <textarea
+                  value={diveQuestion}
+                  onChange={(e) => setDiveQuestion(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      if (diveQuestion.trim() && !diveLoading) {
+                        void runDive(diveItem, diveQuestion);
+                      }
+                    }
+                  }}
+                  placeholder="继续追问，例如：这对国内大模型公司意味着什么？"
+                  rows={2}
+                />
+                <button
+                  className="primary"
+                  disabled={diveLoading || !diveQuestion.trim()}
+                  onClick={() => void runDive(diveItem, diveQuestion)}
+                >
+                  {diveLoading ? "生成中…" : "追问"}
+                </button>
+              </div>
+
+              <button className="link" onClick={() => void openUrl(diveItem.url)}>
+                打开原文
+              </button>
+            </div>
+          </aside>
         </div>
       ) : null}
     </div>
