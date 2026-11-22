@@ -154,7 +154,7 @@ pub struct TaskBrief {
     pub sources: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanResult {
     #[serde(default, deserialize_with = "de_string")]
@@ -288,6 +288,100 @@ pub async fn refine_task(
         .map_err(|e| format!("解析修改结果失败: {e}"))?;
     normalize(&mut draft);
     Ok(draft)
+}
+
+fn de_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0),
+        serde_json::Value::String(s) => s.parse().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+fn de_vec_section<'de, D>(deserializer: D) -> Result<Vec<BriefSection>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<BriefSection>(item).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefItemRef {
+    #[serde(default, deserialize_with = "de_i64")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_string")]
+    pub summary: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub relation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefSection {
+    #[serde(default, deserialize_with = "de_string")]
+    pub topic: String,
+    #[serde(default, deserialize_with = "de_vec_section_items")]
+    pub items: Vec<BriefItemRef>,
+}
+
+fn de_vec_section_items<'de, D>(deserializer: D) -> Result<Vec<BriefItemRef>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<BriefItemRef>(item).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefDigest {
+    #[serde(default, deserialize_with = "de_vec_string")]
+    pub key_points: Vec<String>,
+    #[serde(default, deserialize_with = "de_vec_section")]
+    pub sections: Vec<BriefSection>,
+}
+
+const BRIEF_PROMPT: &str = r#"你是 InteBuddy 的情报简报编辑。输入包含任务名称和一批已筛选的条目（JSON，含 id、title、snippet、source、publishedAt）。
+
+只输出 JSON：
+{"keyPoints":["3-5 条要点"],"sections":[{"topic":"主题","items":[{"id":123,"summary":"一句话摘要","relation":"与用户关注点的关系"}]}]}
+
+规则：
+1. 只能使用输入条目中的信息，不得编造日期、数字、报名入口或链接。
+2. 每条 summary 不超过 60 字，用中文陈述事实。
+3. 按主题分组，主题不超过 4 个；每条至少归入一个主题。
+4. keyPoints 用 3-5 条概括本期最重要的信息。
+5. 只输出 JSON，不要解释或代码块标记。"#;
+
+/// 根据入选条目生成简报结构
+pub async fn generate_brief(
+    cfg: &LlmConfig,
+    task_name: &str,
+    items: &serde_json::Value,
+) -> Result<BriefDigest, String> {
+    let payload = serde_json::to_string(items).map_err(|e| format!("序列化条目失败: {e}"))?;
+    let user = format!("任务：{task_name}\n候选条目：{payload}");
+
+    let content = post_chat(cfg, BRIEF_PROMPT, &user, true).await?;
+    serde_json::from_str(strip_fences(&content)).map_err(|e| format!("解析简报失败: {e}"))
 }
 
 /// 连通性测试：发一条极短请求，返回模型回复片段与耗时。

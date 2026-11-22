@@ -178,6 +178,49 @@ pub fn update(conn: &mut Connection, id: i64, draft: &TaskDraft) -> rusqlite::Re
     )
 }
 
+#[derive(Debug, Clone)]
+pub struct TaskConfig {
+    pub name: String,
+    pub keywords: Vec<String>,
+    pub blocks: Vec<String>,
+    pub sources: Vec<String>,
+    pub window_days: i64,
+    pub max_per_source: u32,
+}
+
+/// 执行任务所需的完整配置
+pub fn load_config(conn: &Connection, id: i64) -> rusqlite::Result<Option<TaskConfig>> {
+    let base = conn
+        .query_row(
+            "SELECT name, time_window_days, max_per_source FROM tasks WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((name, window_days, max_per_source)) = base else {
+        return Ok(None);
+    };
+    let Some(draft) = load_draft(conn, id)? else {
+        return Ok(None);
+    };
+
+    Ok(Some(TaskConfig {
+        name,
+        keywords: draft.keywords,
+        blocks: draft.blocks,
+        sources: draft.sources,
+        window_days,
+        max_per_source: max_per_source.max(1) as u32,
+    }))
+}
+
 pub fn briefs(conn: &Connection) -> rusqlite::Result<Vec<crate::llm::TaskBrief>> {
     let mut stmt = conn.prepare("SELECT id FROM tasks ORDER BY id")?;
     let ids: Vec<i64> = stmt

@@ -6,9 +6,11 @@ mod db;
 mod items;
 mod llm;
 mod logging;
+mod runner;
 mod settings;
 mod tasks;
 mod tray;
+mod zhihu;
 
 use std::sync::Mutex;
 
@@ -212,6 +214,30 @@ async fn plan_message(
 }
 
 #[tauri::command]
+async fn run_task_now(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<runner::RunSummary, String> {
+    let cfg = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        settings::load_llm(&conn)
+    };
+
+    let summary = runner::run_task(&state.db, &cfg, id).await?;
+    logging::info(&format!(
+        "任务 #{} 执行完成：抓取 {}，入选 {}，过滤 {}",
+        id, summary.fetched, summary.included, summary.filtered
+    ));
+    Ok(summary)
+}
+
+#[tauri::command]
+fn get_latest_brief(state: State<'_, AppState>) -> Result<Option<runner::BriefView>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    runner::latest_brief(&conn)
+}
+
+#[tauri::command]
 fn create_task(
     state: State<'_, AppState>,
     draft: llm::TaskDraft,
@@ -308,6 +334,8 @@ pub fn run() {
             parse_task_intent,
             refine_draft,
             plan_message,
+            run_task_now,
+            get_latest_brief,
             create_task,
             list_tasks,
             delete_task,

@@ -1,9 +1,10 @@
 // 情报条目的入库与查询
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 
 /// 待入库的规范化条目
+#[derive(Debug, Clone)]
 pub struct NewItem {
     pub source: String,
     pub external_id: String,
@@ -91,6 +92,39 @@ pub fn list(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<ItemRow>> {
 
 pub fn count(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+}
+
+pub fn id_by_url_norm(conn: &Connection, url_norm: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM items WHERE url_norm = ?1",
+        params![url_norm],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+pub fn get_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<ItemRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT id, source, title, url, author, published_at, snippet
+           FROM items WHERE id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(ids.iter()), |row| {
+        Ok(ItemRow {
+            id: row.get(0)?,
+            source: row.get(1)?,
+            title: row.get(2)?,
+            url: row.get(3)?,
+            author: row.get(4)?,
+            published_at: row.get(5)?,
+            snippet: row.get(6)?,
+        })
+    })?;
+    rows.collect()
 }
 
 #[cfg(test)]

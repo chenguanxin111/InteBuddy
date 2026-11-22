@@ -59,6 +59,40 @@ type PlanResult = {
   reply: string;
 };
 
+type BriefItem = {
+  id: number;
+  title: string;
+  url: string;
+  source: string;
+  publishedAt: string;
+  summary: string;
+  relation: string;
+};
+
+type BriefSection = {
+  topic: string;
+  items: BriefItem[];
+};
+
+type BriefView = {
+  id: number;
+  taskId: number | null;
+  taskName: string;
+  status: string;
+  createdAt: string;
+  keyPoints: string[];
+  sections: BriefSection[];
+  missingSources: string[];
+  degraded: boolean;
+};
+
+type RunSummary = {
+  brief: BriefView;
+  fetched: number;
+  included: number;
+  filtered: number;
+};
+
 type LlmSettings = {
   baseUrl: string;
   model: string;
@@ -196,7 +230,7 @@ export default function App() {
   const idRef = useRef(1);
   const nextId = () => idRef.current++;
 
-  const [tab, setTab] = useState<"chat" | "items">("chat");
+  const [tab, setTab] = useState<"chat" | "brief" | "items">("chat");
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 0,
@@ -217,6 +251,11 @@ export default function App() {
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
 
+  const [brief, setBrief] = useState<BriefView | null>(null);
+  const [briefError, setBriefError] = useState("");
+  const [runMsg, setRunMsg] = useState("");
+  const [running, setRunning] = useState(false);
+
   const [detailTask, setDetailTask] = useState<TaskRow | null>(null);
   const [detailDraft, setDetailDraft] = useState<Draft | null>(null);
   const [detailError, setDetailError] = useState("");
@@ -233,14 +272,16 @@ export default function App() {
 
   async function refresh() {
     try {
-      const [taskList, list, count] = await Promise.all([
+      const [taskList, list, count, latest] = await Promise.all([
         invoke<TaskRow[]>("list_tasks"),
         invoke<Item[]>("list_items", { limit: 100 }),
         invoke<number>("count_items"),
+        invoke<BriefView | null>("get_latest_brief"),
       ]);
       setTasks(taskList);
       setItems(list);
       setTotal(count);
+      setBrief(latest);
     } catch (e) {
       setError(String(e));
     }
@@ -359,6 +400,26 @@ export default function App() {
       setError(String(e));
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function runTaskNow(task: TaskRow) {
+    setRunning(true);
+    setBriefError("");
+    setRunMsg("");
+    try {
+      const summary = await invoke<RunSummary>("run_task_now", { id: task.id });
+      setBrief(summary.brief);
+      setDetailTask(null);
+      setTab("brief");
+      setRunMsg(
+        `抓取 ${summary.fetched} 条，入选 ${summary.included} 条，过滤 ${summary.filtered} 条`
+      );
+      await refresh();
+    } catch (e) {
+      setBriefError(String(e));
+    } finally {
+      setRunning(false);
     }
   }
 
@@ -483,6 +544,12 @@ export default function App() {
               onClick={() => setTab("chat")}
             >
               对话配置
+            </button>
+            <button
+              className={tab === "brief" ? "tab active" : "tab"}
+              onClick={() => setTab("brief")}
+            >
+              简报
             </button>
             <button
               className={tab === "items" ? "tab active" : "tab"}
@@ -612,6 +679,68 @@ export default function App() {
               </button>
             </div>
           </section>
+        ) : tab === "brief" ? (
+          <section className="brief-view">
+            {briefError ? <p className="err">{briefError}</p> : null}
+            {runMsg ? <p className="status">{runMsg}</p> : null}
+
+            {!brief ? (
+              <p className="empty">
+                还没有简报。点左侧任务，在详情里选择“立即执行”，就会抓取、过滤并生成一份简报。
+              </p>
+            ) : (
+              <>
+                <div className="brief-head">
+                  <h2>{brief.taskName}</h2>
+                  <p className="count">
+                    {brief.createdAt} · {brief.degraded ? "降级输出（模型摘要不可用）" : "已生成"}
+                  </p>
+                </div>
+
+                {brief.missingSources.length > 0 ? (
+                  <p className="warn">
+                    本期未覆盖：{brief.missingSources.map((s) => SOURCE_LABEL[s] ?? s).join("、")}
+                  </p>
+                ) : null}
+
+                {brief.keyPoints.length > 0 ? (
+                  <div className="keypoints">
+                    <h3>本期要点</h3>
+                    <ul>
+                      {brief.keyPoints.map((point, index) => (
+                        <li key={index}>{point}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+
+                {brief.sections.map((section) => (
+                  <div className="brief-section" key={section.topic}>
+                    <h3>{section.topic}</h3>
+                    {section.items.map((item) => (
+                      <article className="brief-item" key={item.id}>
+                        <button className="title" onClick={() => void openUrl(item.url)}>
+                          {item.title}
+                        </button>
+                        <div className="meta">
+                          <span className="badge">{SOURCE_LABEL[item.source] ?? item.source}</span>
+                          <span>{item.publishedAt.slice(0, 10)}</span>
+                        </div>
+                        {item.summary ? <p className="snippet">{item.summary}</p> : null}
+                        {item.relation ? (
+                          <p className="relation">与你关注点的关系：{item.relation}</p>
+                        ) : null}
+                      </article>
+                    ))}
+                  </div>
+                ))}
+
+                {brief.sections.length === 0 ? (
+                  <p className="empty">本期没有通过筛选的条目，可以放宽检索词或屏蔽词再试。</p>
+                ) : null}
+              </>
+            )}
+          </section>
         ) : (
           <section className="items-view">
             <section className="search">
@@ -687,6 +816,13 @@ export default function App() {
             )}
 
             <div className="row">
+              <button
+                className="primary"
+                onClick={() => void runTaskNow(detailTask)}
+                disabled={running}
+              >
+                {running ? "执行中…" : "立即执行"}
+              </button>
               <button className="danger" onClick={() => void removeTask(detailTask)}>
                 删除任务
               </button>
