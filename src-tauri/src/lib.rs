@@ -181,10 +181,11 @@ async fn refine_draft(
 }
 
 #[tauri::command]
-async fn plan_message(
+async fn chat_turn(
     state: State<'_, AppState>,
     text: String,
-) -> Result<llm::PlanResult, String> {
+    context: Vec<llm::ChatContext>,
+) -> Result<llm::ChatResult, String> {
     if text.trim().is_empty() {
         return Err("请先描述你的需求".to_string());
     }
@@ -195,24 +196,29 @@ async fn plan_message(
         (settings::load_llm(&conn), briefs)
     };
 
-    let mut plan = llm::plan_message(&cfg, text.trim(), &briefs).await?;
+    let mut result = llm::chat_turn(&cfg, text.trim(), &briefs, &context).await?;
 
     // 校验 update 指向的任务确实存在，否则按新建处理
-    if plan.action == "update" {
-        let valid = plan
-            .task_id
-            .map(|id| briefs.iter().any(|b| b.id == id))
-            .unwrap_or(false);
-        if !valid {
-            plan.action = "create".to_string();
-            plan.task_id = None;
-            if plan.reply.is_empty() {
-                plan.reply = "没有找到要修改的任务，先按新任务处理。".to_string();
+    if result.mode == "plan" {
+        let Some(plan) = result.plan.as_mut() else {
+            return Err("没有从这句话里提取到任务配置，请换个说法再试".to_string());
+        };
+        if plan.action == "update" {
+            let valid = plan
+                .task_id
+                .map(|id| briefs.iter().any(|b| b.id == id))
+                .unwrap_or(false);
+            if !valid {
+                plan.action = "create".to_string();
+                plan.task_id = None;
+                if plan.reply.is_empty() {
+                    plan.reply = "没有找到要修改的任务，先按新任务处理。".to_string();
+                }
             }
         }
     }
 
-    Ok(plan)
+    Ok(result)
 }
 
 #[tauri::command]
@@ -887,7 +893,7 @@ pub fn run() {
             test_llm,
             parse_task_intent,
             refine_draft,
-            plan_message,
+            chat_turn,
             run_task_now,
             get_latest_brief,
             get_brief,

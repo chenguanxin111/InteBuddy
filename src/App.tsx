@@ -53,6 +53,7 @@ type ChatMessage = {
   taskId?: number | null;
   confirmed?: boolean;
   failed?: boolean;
+  contexts?: string[];
 };
 
 type PlanResult = {
@@ -60,6 +61,26 @@ type PlanResult = {
   taskId: number | null;
   draft: Draft;
   reply: string;
+};
+
+type ChatContext = {
+  id: number;
+  kind: "task" | "item" | "quote" | "text";
+  title: string;
+  content: string;
+};
+
+type ChatResult = {
+  mode: "plan" | "answer";
+  plan: PlanResult | null;
+  answer: string;
+};
+
+const CONTEXT_LABEL: Record<string, string> = {
+  task: "任务",
+  item: "情报",
+  quote: "原句",
+  text: "文本",
 };
 
 type BriefItem = {
@@ -272,12 +293,23 @@ export default function App() {
   const idRef = useRef(1);
   const nextId = () => idRef.current++;
 
-  const [tab, setTab] = useState<"chat" | "brief" | "items">("chat");
+  const [workspace, setWorkspace] = useState<"brief" | "items">("brief");
+  const [taskbarOpen, setTaskbarOpen] = useState(
+    () => localStorage.getItem("ib.taskbar.v3") !== "0"
+  );
+  const [chatOpen, setChatOpen] = useState(() => {
+    const stored = localStorage.getItem("ib.chatbar.v3");
+    if (stored === "0") return false;
+    if (stored === "1") return true;
+    return window.innerWidth >= 1000;
+  });
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+  const [chatContext, setChatContext] = useState<ChatContext[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 0,
       role: "assistant",
-      text: "告诉我你关注什么，我会整理成监控任务。例如：我关注 AI 大模型动向，每天早上 8 点提醒我，别推营销号内容。",
+      text: "告诉我你关注什么，我会整理成监控任务；也可以把简报条目或选中的句子加进来，直接问我就行。",
     },
   ]);
   const [input, setInput] = useState("");
@@ -369,7 +401,7 @@ export default function App() {
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, sending]);
+  }, [messages, sending, chatOpen]);
 
   // 系统通知点击后跳转到对应简报
   useEffect(() => {
@@ -377,7 +409,7 @@ export default function App() {
     let unlisten: (() => void) | undefined;
 
     void listen<number | null>("brief://open", (event) => {
-      setTab("brief");
+      setWorkspace("brief");
       setBriefError("");
       void (async () => {
         try {
@@ -403,12 +435,58 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    localStorage.setItem("ib.taskbar.v3", taskbarOpen ? "1" : "0");
+  }, [taskbarOpen]);
+
+  useEffect(() => {
+    localStorage.setItem("ib.chatbar.v3", chatOpen ? "1" : "0");
+  }, [chatOpen]);
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (!event.ctrlKey || event.altKey || event.metaKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "j") {
+        event.preventDefault();
+        setChatOpen((current) => !current);
+      }
+      if (key === "b") {
+        event.preventDefault();
+        setTaskbarOpen((current) => !current);
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   async function send() {
-    const text = input.trim();
+    const raw = input.trim();
+    const text =
+      raw ||
+      (chatContext.length ? "请总结我加入的这些内容，并指出值得继续关注的线索。" : "");
     if (!text || sending) return;
 
+    const attached = chatContext.map((item) => ({
+      kind: item.kind,
+      title: item.title,
+      content: item.content,
+    }));
+    const contextLabels = chatContext.map(
+      (item) => `${CONTEXT_LABEL[item.kind] ?? "上下文"} · ${item.title}`
+    );
+
     setInput("");
-    setMessages((current) => [...current, { id: nextId(), role: "user", text }]);
+    setMessages((current) => [
+      ...current,
+      { id: nextId(), role: "user", text, contexts: contextLabels },
+    ]);
     setSending(true);
 
     const pending = [...messages]
@@ -427,20 +505,37 @@ export default function App() {
           )
         );
       } else {
-        const plan = await invoke<PlanResult>("plan_message", { text });
-        const reply = plan.reply.trim() || summarize(plan.draft);
-        setMessages((current) => [
-          ...current,
-          {
-            id: nextId(),
-            role: "assistant",
-            text: reply,
-            draft: plan.draft,
-            action: plan.action,
-            taskId: plan.taskId,
-          },
-        ]);
-        setExpandedId(null);
+        const result = await invoke<ChatResult>("chat_turn", {
+          text,
+          context: attached,
+        });
+
+        if (result.mode === "answer" || !result.plan) {
+          setMessages((current) => [
+            ...current,
+            {
+              id: nextId(),
+              role: "assistant",
+              text: result.answer || "这次没有拿到有效回答，可以换个问法再试。",
+            },
+          ]);
+        } else {
+          const plan = result.plan;
+          const reply = plan.reply.trim() || summarize(plan.draft);
+          setMessages((current) => [
+            ...current,
+            {
+              id: nextId(),
+              role: "assistant",
+              text: reply,
+              draft: plan.draft,
+              action: plan.action,
+              taskId: plan.taskId,
+            },
+          ]);
+          setExpandedId(null);
+        }
+        setChatContext([]);
       }
     } catch (e) {
       setMessages((current) => [
@@ -518,7 +613,7 @@ export default function App() {
       const summary = await invoke<RunSummary>("run_task_now", { id: task.id });
       setBrief(summary.brief);
       setDetailTask(null);
-      setTab("brief");
+      setWorkspace("brief");
       setRunMsg(
         `抓取 ${summary.fetched} 条，入选 ${summary.included} 条，过滤 ${summary.filtered} 条`
       );
@@ -649,6 +744,31 @@ export default function App() {
     }
   }
 
+  /** 把任务、条目或选中句子挂到对话上下文，而不是直接替换输入框 */
+  function addContext(kind: ChatContext["kind"], title: string, content: string) {
+    setChatOpen(true);
+    setChatContext((current) => {
+      if (current.some((item) => item.kind === kind && item.title === title)) {
+        return current;
+      }
+      const next = [...current, { id: nextId(), kind, title, content }];
+      return next.slice(-6);
+    });
+  }
+
+  function removeContext(id: number) {
+    setChatContext((current) => current.filter((item) => item.id !== id));
+  }
+
+  function addTaskContext(task: TaskRow) {
+    const sources = task.sources.map((s) => SOURCE_LABEL[s] ?? s).join(" / ");
+    addContext(
+      "task",
+      task.name,
+      `${taskFreqText(task)}${sources ? ` · 来源：${sources}` : ""}`
+    );
+  }
+
   async function decideSelection(action: "up" | "down" | "comment" | "to_chat") {
     const mark = selectionMark;
     if (!mark) return;
@@ -667,10 +787,7 @@ export default function App() {
 
     if (action === "to_chat") {
       clearSelectionMark();
-      setTab("chat");
-      setInput(
-        `关于「${item.title}」中的这段：\n> ${mark.text}\n${item.url}\n\n我想说：`
-      );
+      addContext("quote", item.title, `${mark.text}\n${item.url}`);
       void saveAnnotation(item, "to_chat", "", mark.text);
       requestAnimationFrame(() => composerRef.current?.focus());
       return;
@@ -773,7 +890,7 @@ export default function App() {
       },
     ]);
     setExpandedId(null);
-    setTab("chat");
+    setChatOpen(true);
   }
 
   async function openSettings() {
@@ -824,66 +941,123 @@ export default function App() {
   const showExamples = messages.length === 1;
 
   return (
-    <div className="app">
-      <aside className="sidebar">
-        <div className="brand">InteBuddy</div>
-        <div className="brand-sub">个人情报 Agent</div>
-
-        <button className="primary" onClick={startNewConversation}>
-          ＋ 新建对话
+    <div
+      className={"app" + (viewportWidth < 1000 ? " narrow" : "")}
+    >
+      <nav className="rail">
+        <div className="rail-logo">IB</div>
+        <button
+          className={workspace === "brief" ? "rail-btn on" : "rail-btn"}
+          title="情报简报"
+          aria-label="情报简报"
+          onClick={() => setWorkspace("brief")}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M6 3h9l4 4v14H6z" />
+            <path d="M15 3v4h4" />
+            <path d="M9 12h6M9 16h5" />
+          </svg>
         </button>
+        <button
+          className={workspace === "items" ? "rail-btn on" : "rail-btn"}
+          title="情报库"
+          aria-label="情报库"
+          onClick={() => setWorkspace("items")}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M12 3 3 8l9 5 9-5-9-5Z" />
+            <path d="m3 12 9 5 9-5" />
+            <path d="m3 16 9 5 9-5" />
+          </svg>
+        </button>
+        <div className="rail-spacer" />
+        <button className="rail-btn" title="记忆" aria-label="记忆" onClick={openMemory}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="8" />
+            <path d="M12 8v4l3 2" />
+          </svg>
+        </button>
+        <button className="rail-btn" title="模型设置" aria-label="模型设置" onClick={openSettings}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19 12a7 7 0 0 0-.1-1l2-1.5-2-3.5-2.4 1a7 7 0 0 0-1.7-1L14.5 3h-4l-.4 2.6a7 7 0 0 0-1.7 1L6 5.6l-2 3.5L6.1 11a7 7 0 0 0 0 2L4 14.5l2 3.5 2.4-1a7 7 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7 7 0 0 0 1.7-1l2.4 1 2-3.5-2-1.5c.1-.3.1-.7.1-1Z" />
+          </svg>
+        </button>
+        <button
+          className="rail-btn"
+          title="收起 / 展开任务栏（Ctrl+B）"
+          aria-label="收起或展开任务栏"
+          onClick={() => setTaskbarOpen((current) => !current)}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            {taskbarOpen ? <path d="m14 6-6 6 6 6" /> : <path d="m10 6 6 6-6 6" />}
+          </svg>
+        </button>
+      </nav>
 
-        <div className="group-title">生效中的任务</div>
-        {tasks.length === 0 ? (
-          <p className="hint">还没有任务</p>
-        ) : (
-          tasks.map((task) => (
-            <div className="task clickable" key={task.id} onClick={() => void openDetail(task)}>
-              <div className="task-name">{task.name}</div>
-              <div className="task-meta">
-                {taskFreqText(task)} · {task.sources.map((s) => SOURCE_LABEL[s] ?? s).join(" / ")}
-                {task.nextRunAt ? ` · 下次 ${task.nextRunAt.slice(0, 16)}` : ""}
+      {taskbarOpen ? (
+        <aside className="sidebar">
+          <div className="brand">InteBuddy</div>
+          <div className="brand-sub">个人情报 Agent</div>
+
+          <div className="group-title">关注任务</div>
+          {tasks.length === 0 ? (
+            <p className="hint">还没有任务</p>
+          ) : (
+            tasks.map((task) => (
+              <div className="task clickable" key={task.id} onClick={() => void openDetail(task)}>
+                <div className="task-row">
+                  <span className="task-name">{task.name}</span>
+                  <button
+                    className="task-add"
+                    title="把任务加入对话"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      addTaskContext(task);
+                    }}
+                  >
+                    ＋对话
+                  </button>
+                </div>
+                <div className="task-meta">
+                  {taskFreqText(task)} ·{" "}
+                  {task.sources.map((s) => SOURCE_LABEL[s] ?? s).join(" / ")}
+                  {task.nextRunAt ? ` · 下次 ${task.nextRunAt.slice(0, 16)}` : ""}
+                </div>
               </div>
-            </div>
-          ))
-        )}
+            ))
+          )}
 
-        <div className="sidebar-footer">
-          <button className="ghost" onClick={openMemory}>
-            记忆
-          </button>
-          <button className="ghost" onClick={openSettings}>
-            模型设置
-          </button>
-        </div>
-      </aside>
-
-      <main className="main">
-        <header className="main-head">
-          <div className="tabs">
-            <button
-              className={tab === "chat" ? "tab active" : "tab"}
-              onClick={() => setTab("chat")}
-            >
-              对话配置
+          <div className="sidebar-footer">
+            <button className="ghost" onClick={openMemory}>
+              记忆
             </button>
-            <button
-              className={tab === "brief" ? "tab active" : "tab"}
-              onClick={() => setTab("brief")}
-            >
-              简报
-            </button>
-            <button
-              className={tab === "items" ? "tab active" : "tab"}
-              onClick={() => setTab("items")}
-            >
-              情报条目
+            <button className="ghost" onClick={openSettings}>
+              模型设置
             </button>
           </div>
-        </header>
+        </aside>
+      ) : null}
 
-        {tab === "chat" ? (
-          <section className="chat">
+      <main className="main">
+
+        {chatOpen ? (
+          <aside className="chat-panel">
+            <div className="chat-panel-head">
+              <span className="chat-panel-title">对话</span>
+              <div className="chat-panel-tools">
+                <button className="link" onClick={startNewConversation}>
+                  新建
+                </button>
+                <button
+                  className="link"
+                  onClick={() => setChatOpen(false)}
+                  title="收起对话（Ctrl+J）"
+                >
+                  ›
+                </button>
+              </div>
+            </div>
             <div className="bubbles" ref={scrollRef}>
               {messages.map((message) => (
                 <div
@@ -900,6 +1074,16 @@ export default function App() {
                   >
                     {message.text}
                   </div>
+
+                  {message.contexts?.length ? (
+                    <div className="msg-ctx">
+                      {message.contexts.map((label) => (
+                        <span className="msg-ctx-chip" key={label}>
+                          {label}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
 
                   {message.draft ? (
                     <div className="taskcard">
@@ -983,6 +1167,23 @@ export default function App() {
               </div>
             ) : null}
 
+            {chatContext.length ? (
+              <div className="chat-context">
+                {chatContext.map((item) => (
+                  <span className="ctx-chip" key={item.id} title={item.content}>
+                    {CONTEXT_LABEL[item.kind] ?? "上下文"} · {item.title}
+                    <button
+                      className="ctx-x"
+                      title="移除"
+                      onClick={() => removeContext(item.id)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+
             <div className="composer">
               <textarea
                 ref={composerRef}
@@ -994,15 +1195,32 @@ export default function App() {
                     void send();
                   }
                 }}
-                placeholder="说说你关注什么，或者直接说怎么改…"
+                placeholder={
+                  chatContext.length
+                    ? "就这些内容提问，或直接发送让我总结…"
+                    : "说说你关注什么，或者直接说怎么改…"
+                }
                 rows={2}
               />
-              <button onClick={() => void send()} disabled={sending || !input.trim()}>
+              <button
+                onClick={() => void send()}
+                disabled={sending || (!input.trim() && chatContext.length === 0)}
+              >
                 {sending ? "处理中…" : "发送"}
               </button>
             </div>
-          </section>
-        ) : tab === "brief" ? (
+          </aside>
+        ) : (
+          <button
+            className="chat-strip"
+            onClick={() => setChatOpen(true)}
+            title="展开对话（Ctrl+J）"
+          >
+            对话
+          </button>
+        )}
+
+        {workspace === "brief" ? (
           <section
             className="brief-view"
             onMouseUp={handleTextSelection}
@@ -1066,6 +1284,25 @@ export default function App() {
                     </p>
                   </div>
                   <div className="row">
+                    <button
+                      className="chip-btn"
+                      onClick={() =>
+                        addContext(
+                          "task",
+                          brief.taskName,
+                          [
+                            `生成时间：${brief.createdAt}`,
+                            ...brief.keyPoints.map((point) => `· ${point}`),
+                            ...brief.sections
+                              .flatMap((section) => section.items)
+                              .slice(0, 3)
+                              .map((item) => `· ${item.title} ${item.url}`),
+                          ].join("\n")
+                        )
+                      }
+                    >
+                      加入对话
+                    </button>
                     <button
                       className="chip-btn"
                       onClick={() => void exportBrief("md")}
@@ -1155,6 +1392,20 @@ export default function App() {
                           </button>
                           <button className="chip-btn" onClick={() => openDive(item)}>
                             深挖
+                          </button>
+                          <button
+                            className="chip-btn"
+                            onClick={() =>
+                              addContext(
+                                "item",
+                                item.title,
+                                [item.summary, item.relation ? `关系：${item.relation}` : "", item.url]
+                                  .filter(Boolean)
+                                  .join("\n")
+                              )
+                            }
+                          >
+                            加入对话
                           </button>
                           {annotations.filter((mark) => mark.itemId === item.id).length > 0 ? (
                             <button
@@ -1257,6 +1508,15 @@ export default function App() {
                 disabled={running}
               >
                 {running ? "执行中…" : "立即执行"}
+              </button>
+              <button
+                className="ghost"
+                onClick={() => {
+                  addTaskContext(detailTask);
+                  setDetailTask(null);
+                }}
+              >
+                加入对话
               </button>
               <button className="danger" onClick={() => void removeTask(detailTask)}>
                 删除任务

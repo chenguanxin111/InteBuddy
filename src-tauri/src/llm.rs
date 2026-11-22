@@ -130,19 +130,23 @@ const REFINE_PROMPT: &str = r#"你是 InteBuddy 的任务配置修改器。用�
 3. 检索词保持在 5-8 个，可补充同义词。
 4. 只输出 JSON，不要解释或代码块标记。"#;
 
-const PLAN_PROMPT: &str = r#"你是 InteBuddy 的任务调度器。输入包含已生效任务列表（JSON）和用户最新一句话。
+const CHAT_PROMPT: &str = r#"你是 InteBuddy 的对话助手，同时负责监控任务的配置。输入包含已生效任务列表、用户附上的上下文（任务 / 情报条目 / 选中原句）、以及用户最新消息。
 
-判断用户意图：
-1. 如果在修改某个已生效任务（例如"把频率改成每周一 9 点""再加一个屏蔽词""以后别推广告"），action=update，taskId 填对应任务 id。
-2. 如果在描述新的关注点，action=create，taskId 为 null。
-3. 拿不准时优先 update，避免产生重复任务。
+先判断意图，再输出 JSON：
+A. 用户在新建或修改监控任务（关注什么、频率、屏蔽词、信源）→ mode=plan
+B. 用户在询问、分析、总结上下文内容，或普通提问 → mode=answer
 
-输出 JSON 结构：
-{"action":"create|update","taskId":number|null,"draft":{...},"reply":"一句给用户看的说明"}
+输出结构（二选一）：
+{"mode":"plan","plan":{"action":"create|update","taskId":number|null,"draft":{...},"reply":"一句给用户看的说明"},"answer":""}
+{"mode":"answer","plan":null,"answer":"回答正文"}
 
-draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、sources（zhihu_site/zhihu_global/arxiv）、freq{type,time}、missing、question。
-update 时 draft 必须是修改后的完整配置：只改用户明确提到的字段，其余保持原值。
-只输出 JSON，不要解释或代码块标记。"#;
+规则：
+1. answer 模式必须基于提供的上下文回答，不得编造上下文里没有的事实；涉及具体条目时在正文中写明来源标题。
+2. 回答控制在 300 字以内，先结论后依据。
+3. plan 模式的 draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、sources（zhihu_site/zhihu_global/arxiv）、freq{type,time}、missing、question。
+4. update 时 draft 必须是修改后的完整配置，只改用户明确提到的字段；taskId 必须来自任务列表。
+5. 拿不准时：话里出现"关注 / 提醒 / 频率 / 屏蔽 / 每天 / 每周"等任务意图用 plan，否则用 answer。
+6. 只输出 JSON，不要解释或代码块标记。"#;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,32 +171,87 @@ pub struct PlanResult {
     pub reply: String,
 }
 
-/// 判断这次输入是新建任务，还是修改已有任务。
-pub async fn plan_message(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatContext {
+    #[serde(default, deserialize_with = "de_string")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatResult {
+    pub mode: String,
+    pub plan: Option<PlanResult>,
+    pub answer: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChat {
+    #[serde(default, deserialize_with = "de_string")]
+    mode: String,
+    #[serde(default)]
+    plan: Option<PlanResult>,
+    #[serde(default, deserialize_with = "de_string")]
+    answer: String,
+}
+
+/// 统一对话入口：模型自己判断是配置任务，还是就上下文回答问题。
+pub async fn chat_turn(
     cfg: &LlmConfig,
     text: &str,
     tasks: &[TaskBrief],
-) -> Result<PlanResult, String> {
+    context: &[ChatContext],
+) -> Result<ChatResult, String> {
     let tasks_json =
         serde_json::to_string(tasks).map_err(|e| format!("序列化任务列表失败: {e}"))?;
-    let user = format!("已生效任务：{tasks_json}\n用户最新一句话：{text}");
+    let context_json =
+        serde_json::to_string(context).map_err(|e| format!("序列化上下文失败: {e}"))?;
+    let user = format!(
+        "已生效任务：{tasks_json}\n用户附上的上下文：{context_json}\n用户最新消息：{text}"
+    );
 
-    let content = post_chat(cfg, PLAN_PROMPT, &user, true).await?;
-    let mut plan: PlanResult = serde_json::from_str(strip_fences(&content))
-        .map_err(|e| format!("解析调度结果失败: {e}"))?;
+    let content = post_chat(cfg, CHAT_PROMPT, &user, true).await?;
+    let raw: RawChat = serde_json::from_str(strip_fences(&content))
+        .map_err(|e| format!("解析对话结果失败: {e}"))?;
 
-    if let Some(draft) = plan.draft.as_mut() {
+    if raw.mode.trim().to_lowercase() == "plan" {
+        let mut plan = raw
+            .plan
+            .ok_or_else(|| "没有从这句话里提取到任务配置，请换个说法再试".to_string())?;
+        let draft = plan
+            .draft
+            .as_mut()
+            .ok_or_else(|| "没有从这句话里提取到任务配置，请换个说法再试".to_string())?;
         normalize(draft);
-    } else {
-        return Err("没有从这句话里提取到任务配置，请换个说法再试".to_string());
+
+        if plan.action != "update" {
+            plan.action = "create".to_string();
+            plan.task_id = None;
+        }
+
+        return Ok(ChatResult {
+            mode: "plan".to_string(),
+            plan: Some(plan),
+            answer: String::new(),
+        });
     }
 
-    if plan.action != "update" {
-        plan.action = "create".to_string();
-        plan.task_id = None;
+    let answer = raw.answer.trim().to_string();
+    if answer.is_empty() {
+        return Err("模型没有给出有效回答，请换个问法再试".to_string());
     }
 
-    Ok(plan)
+    Ok(ChatResult {
+        mode: "answer".to_string(),
+        plan: None,
+        answer,
+    })
 }
 
 fn endpoint(cfg: &LlmConfig) -> String {
