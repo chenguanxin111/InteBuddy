@@ -1,0 +1,256 @@
+// 前端共享类型：与 Rust 命令的 camelCase 输出保持一致
+
+export type Workspace = "brief" | "items" | "memory" | "settings";
+
+export type Selection = { kind: "today" } | { kind: "task"; taskId: number };
+
+export type Item = {
+  id: number;
+  source: string;
+  title: string;
+  url: string;
+  author: string;
+  publishedAt: string;
+  snippet: string;
+};
+
+export type FetchResult = {
+  fetched: number;
+  inserted: number;
+  skipped: number;
+};
+
+export type TaskRow = {
+  id: number;
+  name: string;
+  status: string;
+  freqType: string;
+  freqTime: string;
+  freqDays: number[];
+  sources: string[];
+  nextRunAt: string | null;
+  createdAt: string;
+  timeWindowDays: number;
+  maxPerSource: number;
+};
+
+export type Draft = {
+  name: string;
+  topics: string[];
+  keywords: string[];
+  blocks: string[];
+  sources: string[];
+  freq: { type: string; time: string };
+  freqDays: number[];
+  timeWindowDays: number;
+  maxPerSource: number;
+  missing: string[];
+  question: string;
+};
+
+export type ChatMessage = {
+  id: number;
+  role: "user" | "assistant";
+  text: string;
+  draft?: Draft;
+  action?: "create" | "update";
+  taskId?: number | null;
+  confirmed?: boolean;
+  failed?: boolean;
+  superseded?: boolean;
+  contexts?: string[];
+};
+
+export type PlanResult = {
+  action: "create" | "update";
+  taskId: number | null;
+  draft: Draft;
+  reply: string;
+};
+
+export type ChatContext = {
+  id: number;
+  kind: "task" | "item" | "quote" | "text";
+  title: string;
+  content: string;
+};
+
+export type ChatResult = {
+  mode: "plan" | "answer";
+  plan: PlanResult | null;
+  answer: string;
+};
+
+export type BriefItem = {
+  id: number;
+  title: string;
+  url: string;
+  source: string;
+  publishedAt: string;
+  summary: string;
+  relation: string;
+  scoreDetail: Record<string, number | boolean | string> | Record<string, never>;
+};
+
+export type BriefSection = {
+  topic: string;
+  items: BriefItem[];
+};
+
+export type BriefView = {
+  id: number;
+  taskId: number | null;
+  taskName: string;
+  status: string;
+  createdAt: string;
+  keyPoints: string[];
+  sections: BriefSection[];
+  missingSources: string[];
+  degraded: boolean;
+};
+
+export type BriefSummary = {
+  id: number;
+  taskId: number | null;
+  taskName: string;
+  status: string;
+  createdAt: string;
+  itemCount: number;
+};
+
+export type FilteredItem = {
+  id: number;
+  title: string;
+  url: string;
+  source: string;
+  publishedAt: string;
+  reason: string;
+  scoreDetail: Record<string, number | boolean | string> | Record<string, never>;
+};
+
+export type RunSummary = {
+  brief: BriefView;
+  fetched: number;
+  included: number;
+  filtered: number;
+};
+
+export type PreferenceRow = {
+  id: number;
+  kind: string;
+  target: string;
+  delta: number;
+  status: string;
+  evidenceCount: number;
+  createdAt: string;
+};
+
+export type FeedbackOutcome = {
+  proposal: PreferenceRow | null;
+  message: string;
+};
+
+export type LlmSettings = {
+  baseUrl: string;
+  model: string;
+  keyHint: string;
+  supportsVision: boolean;
+};
+
+export type ZhihuSettings = {
+  keyHint: string;
+};
+
+export type SchedulerSettings = {
+  quietEnabled: boolean;
+  quietStart: number;
+  quietEnd: number;
+};
+
+export type AnnotationRow = {
+  id: number;
+  itemId: number;
+  action: string;
+  note: string;
+  quote: string;
+  snippet: string;
+  createdAt: string;
+};
+
+export type DeepDive = {
+  content: string;
+  model: string;
+  cached: boolean;
+  createdAt: string;
+};
+
+export const SOURCE_LABEL: Record<string, string> = {
+  arxiv: "arXiv",
+  zhihu_site: "知乎站内",
+  zhihu_global: "知乎全网",
+};
+
+export const ALL_SOURCES = ["zhihu_site", "zhihu_global", "arxiv"];
+
+export const CONTEXT_LABEL: Record<string, string> = {
+  task: "任务",
+  item: "情报",
+  quote: "原句",
+  text: "文本",
+};
+
+export const ACTION_LABEL: Record<string, string> = {
+  up: "赞",
+  down: "踩",
+  comment: "短评",
+  to_chat: "加入对话",
+};
+
+export function taskFreqText(task: TaskRow): string {
+  if (task.freqType === "manual") return "手动执行";
+  if (task.freqType === "weekly") {
+    const names = ["一", "二", "三", "四", "五", "六", "日"];
+    const days = task.freqDays?.length
+      ? task.freqDays.map((day) => `周${names[day - 1] ?? day}`).join("、")
+      : "周一";
+    return `每${days} ${task.freqTime}`;
+  }
+  return `每天 ${task.freqTime}`;
+}
+
+export function freqText(freq: Draft["freq"], freqDays: number[] = []): string {
+  if (freq.type === "manual") return "手动执行";
+  if (freq.type === "weekly") {
+    const names = ["一", "二", "三", "四", "五", "六", "日"];
+    const days = freqDays.length
+      ? freqDays.map((day) => `周${names[day - 1] ?? day}`).join("、")
+      : "周一";
+    return `每${days} ${freq.time}`;
+  }
+  return `每天 ${freq.time}`;
+}
+
+export function splitTerms(value: string): string[] {
+  return value
+    .split(/[,，、;；\s]+/)
+    .map((term) => term.trim())
+    .filter(Boolean);
+}
+
+/** 把结构化草稿翻译成人话，先给结论再挂细节 */
+export function summarize(draft: Draft): string {
+  const parts: string[] = [];
+  const topic = draft.topics.length ? draft.topics.join("、") : draft.name;
+  parts.push(`我理解你要关注「${topic}」。`);
+  if (draft.keywords.length) parts.push(`检索词：${draft.keywords.join("、")}。`);
+  if (draft.blocks.length) parts.push(`会排除：${draft.blocks.join("、")}。`);
+  const sources = draft.sources.map((s) => SOURCE_LABEL[s] ?? s).join("、");
+  parts.push(
+    `频率：${freqText(draft.freq, draft.freqDays)}${
+      sources ? `；来源：${sources}` : ""
+    }；时间窗 ${draft.timeWindowDays} 天。`
+  );
+  if (draft.question) parts.push(draft.question);
+  return parts.join("");
+}
+

@@ -40,6 +40,30 @@ pub struct BriefItemView {
     pub published_at: String,
     pub summary: String,
     pub relation: String,
+    pub score_detail: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefSummary {
+    pub id: i64,
+    pub task_id: Option<i64>,
+    pub task_name: String,
+    pub status: String,
+    pub created_at: String,
+    pub item_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilteredItemView {
+    pub id: i64,
+    pub title: String,
+    pub url: String,
+    pub source: String,
+    pub published_at: String,
+    pub reason: String,
+    pub score_detail: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,12 +101,15 @@ pub async fn run_task(
     cfg: &LlmConfig,
     task_id: i64,
 ) -> Result<RunSummary, String> {
-    let task = {
+    let (task, zhihu_secret) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        tasks::load_config(&conn, task_id)
+        let task = tasks::load_config(&conn, task_id)
             .map_err(|e| format!("读取任务失败: {e}"))?
-            .ok_or_else(|| format!("任务 #{task_id} 不存在"))?
+            .ok_or_else(|| format!("任务 #{task_id} 不存在"))?;
+        let secret = crate::settings::zhihu_secret(&conn);
+        (task, secret)
     };
+    let zhihu_secret = zhihu_secret.unwrap_or_default();
 
     let zhihu_query = task
         .keywords
@@ -103,6 +130,11 @@ pub async fn run_task(
             missing.push(source.clone());
             continue;
         }
+        if matches!(source.as_str(), "zhihu_site" | "zhihu_global") && zhihu_secret.is_empty() {
+            crate::logging::warn("未配置知乎密钥，跳过知乎检索");
+            missing.push(source.clone());
+            continue;
+        }
 
         let result = match source.as_str() {
             "arxiv" => {
@@ -112,9 +144,15 @@ pub async fn run_task(
                 )
                 .await
             }
-            "zhihu_site" => zhihu::search_site(&zhihu_query, task.max_per_source).await,
+            "zhihu_site" => zhihu::search_site(&zhihu_query, task.max_per_source, &zhihu_secret).await,
             "zhihu_global" => {
-                zhihu::search_global(&zhihu_query, task.max_per_source, Some(since)).await
+                zhihu::search_global(
+                    &zhihu_query,
+                    task.max_per_source,
+                    Some(since),
+                    &zhihu_secret,
+                )
+                .await
             }
             other => Err(format!("未知信源 {other}")),
         };
@@ -275,10 +313,11 @@ pub async fn run_task(
         let digest_json =
             serde_json::to_string(&digest).map_err(|e| format!("序列化简报失败: {e}"))?;
         conn.execute(
-            "INSERT INTO briefs (trigger, task_id, status, digest, missing_sources)
-             VALUES ('manual', ?1, ?2, ?3, ?4)",
+            "INSERT INTO briefs (trigger, task_id, run_id, status, digest, missing_sources)
+             VALUES ('manual', ?1, ?2, ?3, ?4, ?5)",
             params![
                 task_id,
+                run_id,
                 status,
                 digest_json,
                 serde_json::to_string(&missing).unwrap_or_else(|_| "[]".to_string())
@@ -309,6 +348,10 @@ pub async fn run_task(
         let rows = items::get_by_ids(&conn, &all_ids).map_err(|e| e.to_string())?;
         let by_id: HashMap<i64, items::ItemRow> =
             rows.into_iter().map(|row| (row.id, row)).collect();
+        let details: HashMap<i64, serde_json::Value> = selected
+            .iter()
+            .map(|(_, item_id, detail)| (*item_id, detail.clone()))
+            .collect();
 
         let sections = digest
             .sections
@@ -328,6 +371,10 @@ pub async fn run_task(
                             published_at: row.published_at.clone(),
                             summary: ref_item.summary.clone(),
                             relation: ref_item.relation.clone(),
+                            score_detail: details
+                                .get(&row.id)
+                                .cloned()
+                                .unwrap_or(serde_json::json!({})),
                         })
                     })
                     .collect(),
@@ -358,9 +405,9 @@ pub async fn run_task(
 }
 
 pub fn latest_brief(conn: &Connection) -> Result<Option<BriefView>, String> {
-    let row: Option<(i64, Option<i64>, String, String, Option<String>)> = conn
+    let row: Option<(i64, Option<i64>, Option<i64>, String, String, Option<String>)> = conn
         .query_row(
-            "SELECT b.id, b.task_id, b.status, b.digest, b.missing_sources
+            "SELECT b.id, b.task_id, b.run_id, b.status, b.digest, b.missing_sources
                FROM briefs b ORDER BY b.id DESC LIMIT 1",
             [],
             |row| {
@@ -370,46 +417,178 @@ pub fn latest_brief(conn: &Connection) -> Result<Option<BriefView>, String> {
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()
         .map_err(|e| e.to_string())?;
 
-    let Some((id, task_id, status, digest_text, missing_text)) = row else {
+    let Some((id, task_id, run_id, status, digest_text, missing_text)) = row else {
         return Ok(None);
     };
 
-    build_brief_view(conn, id, task_id, status, digest_text, missing_text).map(Some)
+    build_brief_view(conn, id, task_id, run_id, status, digest_text, missing_text).map(Some)
 }
 
-/// 按 ID 读取指定简报，用于通知点击后跳转到对应那一份
+/// 按 ID 读取指定简报，用于通知点击与历史期数切换
 pub fn get_brief(conn: &Connection, id: i64) -> Result<Option<BriefView>, String> {
-    let row: Option<(Option<i64>, String, String, Option<String>)> = conn
+    let row: Option<(Option<i64>, Option<i64>, String, String, Option<String>)> = conn
         .query_row(
-            "SELECT task_id, status, digest, missing_sources FROM briefs WHERE id = ?1",
+            "SELECT task_id, run_id, status, digest, missing_sources FROM briefs WHERE id = ?1",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
 
-    let Some((task_id, status, digest_text, missing_text)) = row else {
+    let Some((task_id, run_id, status, digest_text, missing_text)) = row else {
         return Ok(None);
     };
 
-    build_brief_view(conn, id, task_id, status, digest_text, missing_text).map(Some)
+    build_brief_view(conn, id, task_id, run_id, status, digest_text, missing_text).map(Some)
+}
+
+/// 简报历史期数
+pub fn list_briefs(
+    conn: &Connection,
+    task_id: Option<i64>,
+    limit: u32,
+) -> Result<Vec<BriefSummary>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT b.id, b.task_id, COALESCE(t.name, '情报简报'), b.status, b.created_at,
+                    (SELECT COUNT(*) FROM brief_items bi WHERE bi.brief_id = b.id)
+               FROM briefs b LEFT JOIN tasks t ON t.id = b.task_id
+              WHERE (?1 IS NULL OR b.task_id = ?1)
+              ORDER BY b.id DESC LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map(params![task_id, limit.clamp(1, 200) as i64], |row| {
+            Ok(BriefSummary {
+                id: row.get(0)?,
+                task_id: row.get(1)?,
+                task_name: row.get(2)?,
+                status: row.get(3)?,
+                created_at: row.get(4)?,
+                item_count: row.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// 今日所有任务的合并简报（id 用 0 表示虚拟视图）
+pub fn today_merged_brief(conn: &Connection) -> Result<Option<BriefView>, String> {
+    let rows: Vec<(i64, Option<i64>, Option<i64>, String, String, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, task_id, run_id, status, digest, missing_sources
+                   FROM briefs
+                  WHERE date(created_at, 'localtime') = date('now', 'localtime')
+                  ORDER BY id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    let multiple = rows.len() > 1;
+    let mut key_points: Vec<String> = Vec::new();
+    let mut sections: Vec<BriefSectionView> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut degraded = false;
+
+    for (id, task_id, run_id, status, digest_text, missing_text) in rows {
+        let view = build_brief_view(conn, id, task_id, run_id, status, digest_text, missing_text)?;
+        for point in view.key_points {
+            if !key_points.contains(&point) {
+                key_points.push(point);
+            }
+        }
+        for mut section in view.sections {
+            if multiple {
+                section.topic = format!("{} · {}", view.task_name, section.topic);
+            }
+            sections.push(section);
+        }
+        for source in view.missing_sources {
+            if !missing.contains(&source) {
+                missing.push(source);
+            }
+        }
+        degraded |= view.degraded;
+    }
+
+    key_points.truncate(8);
+
+    Ok(Some(BriefView {
+        id: 0,
+        task_id: None,
+        task_name: "今日总览".to_string(),
+        status: "ready".to_string(),
+        created_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        key_points,
+        sections,
+        missing_sources: missing,
+        degraded,
+    }))
+}
+
+fn load_score_details(
+    conn: &Connection,
+    run_id: Option<i64>,
+) -> Result<HashMap<i64, serde_json::Value>, String> {
+    let Some(run_id) = run_id else {
+        return Ok(HashMap::new());
+    };
+    let mut stmt = conn
+        .prepare("SELECT item_id, score_detail FROM run_items WHERE run_id = ?1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![run_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut details = HashMap::new();
+    for row in rows {
+        let (item_id, detail) = row.map_err(|e| e.to_string())?;
+        let value = detail
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        details.insert(item_id, value);
+    }
+    Ok(details)
 }
 
 fn build_brief_view(
     conn: &Connection,
     id: i64,
     task_id: Option<i64>,
+    run_id: Option<i64>,
     status: String,
     digest_text: String,
     missing_text: Option<String>,
 ) -> Result<BriefView, String> {
-
     let digest: BriefDigest = serde_json::from_str(&digest_text).unwrap_or(BriefDigest {
         key_points: Vec::new(),
         sections: Vec::new(),
@@ -429,6 +608,8 @@ fn build_brief_view(
         })
         .unwrap_or_else(|| "情报简报".to_string());
 
+    let details = load_score_details(conn, run_id)?;
+
     let mut all_ids = Vec::new();
     for section in &digest.sections {
         for item in &section.items {
@@ -438,7 +619,7 @@ fn build_brief_view(
     let rows = items::get_by_ids(conn, &all_ids).map_err(|e| e.to_string())?;
     let by_id: HashMap<i64, items::ItemRow> = rows.into_iter().map(|r| (r.id, r)).collect();
 
-    let sections = digest
+    let mut sections = digest
         .sections
         .iter()
         .map(|section| BriefSectionView {
@@ -456,12 +637,63 @@ fn build_brief_view(
                         published_at: row.published_at.clone(),
                         summary: ref_item.summary.clone(),
                         relation: ref_item.relation.clone(),
+                        score_detail: details
+                            .get(&row.id)
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({})),
                     })
                 })
                 .collect(),
         })
         .filter(|s| !s.items.is_empty())
         .collect::<Vec<_>>();
+
+    // 手动恢复到本期的条目单独置顶展示
+    let restored_ids: Vec<i64> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT item_id FROM brief_items
+                  WHERE brief_id = ?1 AND section = '手动恢复' ORDER BY item_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![id], |row| row.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    if !restored_ids.is_empty() {
+        let restored_rows = items::get_by_ids(conn, &restored_ids).map_err(|e| e.to_string())?;
+        let restored_map: HashMap<i64, items::ItemRow> =
+            restored_rows.into_iter().map(|row| (row.id, row)).collect();
+        let items = restored_ids
+            .iter()
+            .filter_map(|item_id| {
+                let row = restored_map.get(item_id)?;
+                Some(BriefItemView {
+                    id: row.id,
+                    title: row.title.clone(),
+                    url: row.url.clone(),
+                    source: row.source.clone(),
+                    published_at: row.published_at.clone(),
+                    summary: row.snippet.clone(),
+                    relation: "手动恢复到本期".to_string(),
+                    score_detail: details
+                        .get(&row.id)
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({})),
+                })
+            })
+            .collect::<Vec<_>>();
+        if !items.is_empty() {
+            sections.insert(
+                0,
+                BriefSectionView {
+                    topic: "手动恢复".to_string(),
+                    items,
+                },
+            );
+        }
+    }
 
     let created_at = conn
         .query_row(
@@ -482,6 +714,92 @@ fn build_brief_view(
         missing_sources: missing,
         degraded: status == "degraded",
     })
+}
+
+/// 本期被过滤的条目
+pub fn list_filtered_items(
+    conn: &Connection,
+    brief_id: i64,
+) -> Result<Vec<FilteredItemView>, String> {
+    let run_id: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT run_id FROM briefs WHERE id = ?1",
+            params![brief_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(Some(run_id)) = run_id else {
+        return Ok(Vec::new());
+    };
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT i.id, i.title, i.url, i.source, i.published_at,
+                    COALESCE(ri.filter_reason, ''), ri.score_detail
+               FROM run_items ri
+               JOIN items i ON i.id = ri.item_id
+              WHERE ri.run_id = ?1 AND ri.state = 'filtered'
+              ORDER BY ri.score DESC, i.id",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map(params![run_id], |row| {
+            let detail: Option<String> = row.get(6)?;
+            Ok(FilteredItemView {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                url: row.get(2)?,
+                source: row.get(3)?,
+                published_at: row.get(4)?,
+                reason: row.get(5)?,
+                score_detail: detail
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .unwrap_or_else(|| serde_json::json!({})),
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// 把被过滤条目恢复到本期简报，置顶展示
+pub fn restore_filtered_item(
+    conn: &Connection,
+    brief_id: i64,
+    item_id: i64,
+) -> Result<Option<BriefView>, String> {
+    let run_id: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT run_id FROM briefs WHERE id = ?1",
+            params![brief_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if run_id.is_none() {
+        return Err(format!("简报 #{brief_id} 不存在"));
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO brief_items (brief_id, item_id, section, rank)
+         VALUES (?1, ?2, '手动恢复', 0)",
+        params![brief_id, item_id],
+    )
+    .map_err(|e| format!("恢复条目失败: {e}"))?;
+
+    if let Some(Some(run_id)) = run_id {
+        let _ = conn.execute(
+            "UPDATE run_items SET state = 'included' WHERE run_id = ?1 AND item_id = ?2",
+            params![run_id, item_id],
+        );
+    }
+
+    crate::logging::info(&format!(
+        "手动恢复条目: brief={brief_id} item={item_id}"
+    ));
+    get_brief(conn, brief_id)
 }
 
 fn filter_reason(item: &NewItem, blocks: &[String]) -> Option<String> {
@@ -732,5 +1050,90 @@ mod tests {
         let keywords: Vec<String> = (1..=7).map(|index| format!("term{index}")).collect();
         let query = build_arxiv_query(&keywords).unwrap();
         assert_eq!(query.matches("all:").count(), 5);
+    }
+
+    fn memory_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        conn
+    }
+
+    fn seed_item(conn: &Connection, snippet: &str) -> i64 {
+        let item = sample("一条用于测试的行业新闻标题", snippet);
+        items::insert_many(conn, &[item.clone()]).unwrap();
+        let _ = item;
+        items::id_by_url_norm(conn, "https://www.zhihu.com/question/1")
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn restores_filtered_item_into_manual_section() {
+        let conn = memory_db();
+        let item_id = seed_item(&conn, "测试摘要内容足够长，用于通过基础过滤规则。");
+
+        conn.execute(
+            "INSERT INTO runs (task_id, trigger, status) VALUES (NULL, 'manual', 'success')",
+            [],
+        )
+        .unwrap();
+        let run_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO briefs (trigger, run_id, status, digest) VALUES ('manual', ?1, 'ready', ?2)",
+            params![run_id, r#"{"keyPoints":[],"sections":[]}"#],
+        )
+        .unwrap();
+        let brief_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
+             VALUES (?1, ?2, 0.3, '{}', 'filtered', '标题党特征')",
+            params![run_id, item_id],
+        )
+        .unwrap();
+
+        let filtered = list_filtered_items(&conn, brief_id).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].reason, "标题党特征");
+
+        let view = restore_filtered_item(&conn, brief_id, item_id)
+            .unwrap()
+            .expect("简报应存在");
+        assert_eq!(view.sections.len(), 1);
+        assert_eq!(view.sections[0].topic, "手动恢复");
+        assert_eq!(view.sections[0].items.len(), 1);
+        assert!(list_filtered_items(&conn, brief_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn today_overview_merges_generated_briefs() {
+        let conn = memory_db();
+        let item_id = seed_item(&conn, "测试摘要内容足够长，用于生成今日总览。");
+
+        conn.execute(
+            "INSERT INTO runs (task_id, trigger, status) VALUES (NULL, 'scheduled', 'success')",
+            [],
+        )
+        .unwrap();
+        let run_id = conn.last_insert_rowid();
+        let digest = format!(
+            r#"{{"keyPoints":["要点一"],"sections":[{{"topic":"行业动态","items":[{{"id":{item_id},"summary":"摘要","relation":"相关"}}]}}]}}"#
+        );
+        conn.execute(
+            "INSERT INTO briefs (trigger, run_id, status, digest) VALUES ('scheduled', ?1, 'ready', ?2)",
+            params![run_id, digest],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO run_items (run_id, item_id, score, score_detail, state)
+             VALUES (?1, ?2, 0.8, '{\"authority\":0.85}', 'included')",
+            params![run_id, item_id],
+        )
+        .unwrap();
+
+        let merged = today_merged_brief(&conn).unwrap().expect("今日应有简报");
+        assert_eq!(merged.task_name, "今日总览");
+        assert_eq!(merged.key_points, vec!["要点一".to_string()]);
+        assert_eq!(merged.sections[0].topic, "行业动态");
+        assert!(merged.sections[0].items[0].score_detail.get("authority").is_some());
     }
 }

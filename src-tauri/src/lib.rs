@@ -101,6 +101,7 @@ fn get_llm_settings(state: State<'_, AppState>) -> Result<serde_json::Value, Str
         "baseUrl": cfg.base_url,
         "model": cfg.model,
         "keyHint": key_hint,
+        "supportsVision": settings::llm_supports_vision(&conn),
     }))
 }
 
@@ -110,6 +111,7 @@ fn save_llm_settings(
     base_url: String,
     model: String,
     api_key: Option<String>,
+    supports_vision: bool,
 ) -> Result<(), String> {
     if base_url.trim().is_empty() {
         return Err("Base URL 不能为空".to_string());
@@ -121,6 +123,12 @@ fn save_llm_settings(
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     settings::set(&conn, "llm.baseUrl", base_url.trim()).map_err(|e| e.to_string())?;
     settings::set(&conn, "llm.model", model.trim()).map_err(|e| e.to_string())?;
+    settings::set(
+        &conn,
+        "llm.supportsVision",
+        if supports_vision { "true" } else { "false" },
+    )
+    .map_err(|e| e.to_string())?;
     if let Some(key) = api_key {
         let key = key.trim();
         if !key.is_empty() {
@@ -143,6 +151,73 @@ async fn test_llm(state: State<'_, AppState>) -> Result<serde_json::Value, Strin
         settings::load_llm(&conn)
     };
     llm::ping(&cfg).await
+}
+
+#[tauri::command]
+fn get_zhihu_settings(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let secret = settings::zhihu_secret(&conn).unwrap_or_default();
+    let key_hint = if secret.is_empty() {
+        String::new()
+    } else {
+        format!("****{}", last4(&secret))
+    };
+    Ok(serde_json::json!({ "keyHint": key_hint }))
+}
+
+#[tauri::command]
+fn save_zhihu_secret(state: State<'_, AppState>, secret: String) -> Result<(), String> {
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return Err("知乎 Access Secret 不能为空".to_string());
+    }
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    settings::set(&conn, "zhihu.accessSecret", secret).map_err(|e| e.to_string())?;
+    logging::info("知乎 Access Secret 已更新");
+    Ok(())
+}
+
+#[tauri::command]
+async fn test_zhihu(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let secret = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        settings::zhihu_secret(&conn)
+            .ok_or_else(|| "尚未配置知乎 Access Secret".to_string())?
+    };
+
+    let started = std::time::Instant::now();
+    let count = zhihu::ping(&secret).await?;
+    Ok(serde_json::json!({
+        "latencyMs": started.elapsed().as_millis() as u64,
+        "sampleCount": count,
+    }))
+}
+
+#[tauri::command]
+fn get_scheduler_settings(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let cfg = settings::scheduler_settings(&conn);
+    Ok(serde_json::json!({
+        "quietEnabled": cfg.quiet_enabled,
+        "quietStart": cfg.quiet_start,
+        "quietEnd": cfg.quiet_end,
+    }))
+}
+
+#[tauri::command]
+fn save_scheduler_settings(
+    state: State<'_, AppState>,
+    quiet_enabled: bool,
+    quiet_start: u32,
+    quiet_end: u32,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    settings::save_scheduler_settings(&conn, quiet_enabled, quiet_start, quiet_end)
+        .map_err(|e| format!("保存静默时段失败: {e}"))?;
+    logging::info(&format!(
+        "静默时段已更新: enabled={quiet_enabled} {quiet_start}:00-{quiet_end}:00"
+    ));
+    Ok(())
 }
 
 #[tauri::command]
@@ -249,6 +324,52 @@ fn get_latest_brief(state: State<'_, AppState>) -> Result<Option<runner::BriefVi
 fn get_brief(state: State<'_, AppState>, id: i64) -> Result<Option<runner::BriefView>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     runner::get_brief(&conn, id)
+}
+
+#[tauri::command]
+fn list_briefs(
+    state: State<'_, AppState>,
+    task_id: Option<i64>,
+    limit: Option<u32>,
+) -> Result<Vec<runner::BriefSummary>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    runner::list_briefs(&conn, task_id, limit.unwrap_or(30))
+}
+
+#[tauri::command]
+fn get_today_merged_brief(
+    state: State<'_, AppState>,
+) -> Result<Option<runner::BriefView>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    runner::today_merged_brief(&conn)
+}
+
+#[tauri::command]
+fn list_filtered_items(
+    state: State<'_, AppState>,
+    brief_id: i64,
+) -> Result<Vec<runner::FilteredItemView>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    runner::list_filtered_items(&conn, brief_id)
+}
+
+#[tauri::command]
+fn restore_filtered_item(
+    state: State<'_, AppState>,
+    brief_id: i64,
+    item_id: i64,
+) -> Result<Option<runner::BriefView>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    runner::restore_filtered_item(&conn, brief_id, item_id)
+}
+
+#[tauri::command]
+fn toggle_task_status(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<Option<tasks::TaskRow>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    tasks::toggle_status(&conn, id).map_err(|e| format!("切换任务状态失败: {e}"))
 }
 
 #[tauri::command]
@@ -546,7 +667,7 @@ async fn deep_dive_item(
         .filter(|q| !q.is_empty())
         .unwrap_or_else(|| DEFAULT_DIVE_QUESTION.to_string());
 
-    let (title, snippet, url, cached) = {
+    let (title, snippet, url, cached, secret) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
 
         let (title, snippet, url): (String, Option<String>, String) = conn
@@ -567,7 +688,9 @@ async fn deep_dive_item(
             .optional()
             .map_err(|e| e.to_string())?;
 
-        (title, snippet.unwrap_or_default(), url, cached)
+        let secret = settings::zhihu_secret(&conn).unwrap_or_default();
+
+        (title, snippet.unwrap_or_default(), url, cached, secret)
     };
 
     if let Some((content, model, created_at)) = cached {
@@ -580,7 +703,7 @@ async fn deep_dive_item(
     }
 
     logging::info(&format!("调用知乎直答深挖 item={item_id}"));
-    let (content, model) = zhihu::deep_dive(&title, &snippet, &url, &question).await?;
+    let (content, model) = zhihu::deep_dive(&title, &snippet, &url, &question, &secret).await?;
 
     let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
     {
@@ -897,6 +1020,16 @@ pub fn run() {
             run_task_now,
             get_latest_brief,
             get_brief,
+            list_briefs,
+            get_today_merged_brief,
+            list_filtered_items,
+            restore_filtered_item,
+            toggle_task_status,
+            get_zhihu_settings,
+            save_zhihu_secret,
+            test_zhihu,
+            get_scheduler_settings,
+            save_scheduler_settings,
             submit_feedback,
             list_preferences,
             confirm_preference,

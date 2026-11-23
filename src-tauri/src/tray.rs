@@ -2,14 +2,15 @@
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub fn create(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let open = MenuItem::with_id(app, "open", "打开主界面", true, None::<&str>)?;
     let run_all = MenuItem::with_id(app, "run_all", "立即执行全部", true, None::<&str>)?;
-    let pause_all = MenuItem::with_id(app, "pause_all", "暂停全部", false, None::<&str>)?;
+    let pause_all = MenuItem::with_id(app, "pause_all", "暂停全部任务", true, None::<&str>)?;
+    let resume_all = MenuItem::with_id(app, "resume_all", "恢复全部任务", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &run_all, &pause_all, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &run_all, &pause_all, &resume_all, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("InteBuddy")
@@ -43,7 +44,28 @@ pub fn create(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
             "pause_all" => {
-                crate::logging::info("暂停全部功能将在后续版本提供");
+                let state = app.state::<crate::AppState>();
+                if let Ok(conn) = state.db.lock() {
+                    match crate::tasks::set_all_status(&conn, "paused") {
+                        Ok(count) => {
+                            crate::logging::info(&format!("托盘：已暂停 {count} 个任务"));
+                            let _ = app.emit("tasks://changed", ());
+                        }
+                        Err(e) => crate::logging::warn(&format!("暂停全部任务失败: {e}")),
+                    }
+                }
+            }
+            "resume_all" => {
+                let state = app.state::<crate::AppState>();
+                if let Ok(conn) = state.db.lock() {
+                    match crate::tasks::set_all_status(&conn, "active") {
+                        Ok(count) => {
+                            crate::logging::info(&format!("托盘：已恢复 {count} 个任务"));
+                            let _ = app.emit("tasks://changed", ());
+                        }
+                        Err(e) => crate::logging::warn(&format!("恢复全部任务失败: {e}")),
+                    }
+                }
             }
             _ => {}
         })

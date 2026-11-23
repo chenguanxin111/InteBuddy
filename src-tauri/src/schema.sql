@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   status            TEXT NOT NULL DEFAULT 'active',   -- active / paused
   freq_type         TEXT NOT NULL DEFAULT 'daily',    -- manual / daily / weekly
   freq_time         TEXT NOT NULL DEFAULT '08:30',
+  freq_days         TEXT,                             -- JSON 数组：每周执行的星期（1=周一 … 7=周日）
   time_window_days  INTEGER NOT NULL DEFAULT 7,
   max_per_source    INTEGER NOT NULL DEFAULT 20,
   sources           TEXT,
@@ -81,6 +82,7 @@ CREATE TABLE IF NOT EXISTS briefs (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
   trigger         TEXT NOT NULL,                       -- scheduled / manual
   task_id         INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+  run_id          INTEGER,                             -- 关联 runs，用于读取过滤与评分明细
   status          TEXT NOT NULL DEFAULT 'ready',       -- generating / ready / degraded / failed
   digest          TEXT,
   missing_sources TEXT,

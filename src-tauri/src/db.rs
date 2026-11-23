@@ -23,6 +23,9 @@ pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
     let _ = conn.execute("ALTER TABLE feedbacks ADD COLUMN target TEXT", []);
     // M7：批注动作类型
     let _ = conn.execute("ALTER TABLE annotations ADD COLUMN action TEXT", []);
+    // M8：每周执行星期、简报关联执行记录
+    let _ = conn.execute("ALTER TABLE tasks ADD COLUMN freq_days TEXT", []);
+    let _ = conn.execute("ALTER TABLE briefs ADD COLUMN run_id INTEGER", []);
 
     crate::logging::info(&format!("数据库就绪: {}", path.display()));
     Ok(conn)

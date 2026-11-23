@@ -30,14 +30,15 @@ async fn run(app: AppHandle) {
 async fn tick(app: &AppHandle) {
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-    let (ids, cfg) = {
+    let (ids, cfg, scheduler) = {
         let state = app.state::<AppState>();
         let Ok(conn) = state.db.lock() else {
             return;
         };
         let ids = crate::tasks::due_ids(&conn, &now).unwrap_or_default();
         let cfg = crate::settings::load_llm(&conn);
-        (ids, cfg)
+        let scheduler = crate::settings::scheduler_settings(&conn);
+        (ids, cfg, scheduler)
     };
 
     if ids.is_empty() {
@@ -61,12 +62,23 @@ async fn tick(app: &AppHandle) {
         if let Ok(conn) = db.lock() {
             let next = conn
                 .query_row(
-                    "SELECT freq_type, freq_time FROM tasks WHERE id = ?1",
+                    "SELECT freq_type, freq_time, freq_days FROM tasks WHERE id = ?1",
                     params![id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
                 )
                 .ok()
-                .and_then(|(freq_type, freq_time)| crate::tasks::compute_next(&freq_type, &freq_time));
+                .and_then(|(freq_type, freq_time, freq_days_text)| {
+                    let days: Vec<i64> = freq_days_text
+                        .and_then(|text| serde_json::from_str(&text).ok())
+                        .unwrap_or_default();
+                    crate::tasks::compute_next(&freq_type, &freq_time, &days)
+                });
 
             let _ = conn.execute(
                 "UPDATE tasks SET last_run_at = datetime('now'), next_run_at = ?2 WHERE id = ?1",
@@ -76,18 +88,14 @@ async fn tick(app: &AppHandle) {
     }
 
     if ready > 0 {
-        if is_quiet_hours() {
+        use chrono::Timelike;
+        let hour = chrono::Local::now().hour();
+        if crate::settings::is_quiet_hour(&scheduler, hour) {
             crate::logging::info(&format!("静默时段，跳过系统通知（{ready} 份新简报）"));
         } else {
             notify(app, ready, last_brief);
         }
     }
-}
-
-fn is_quiet_hours() -> bool {
-    use chrono::Timelike;
-    let hour = chrono::Local::now().hour();
-    hour >= 22 || hour < 8
 }
 
 fn notify(app: &AppHandle, count: usize, brief_id: Option<i64>) {

@@ -12,15 +12,16 @@ const CHAT: &str = "https://developer.zhihu.com/v1/chat/completions";
 /// 直答模型固定使用快速版，额度 100 次/天，只在用户主动深挖时调用
 pub const DIVE_MODEL: &str = "zhida-fast-1p5";
 
-pub async fn search_site(query: &str, count: u32) -> Result<Vec<NewItem>, String> {
+pub async fn search_site(query: &str, count: u32, secret: &str) -> Result<Vec<NewItem>, String> {
     let mut params = vec![("Query", query.to_string()), ("Count", count.min(10).to_string())];
-    request(SITE, &mut params, "zhihu_site").await
+    request(SITE, &mut params, "zhihu_site", secret).await
 }
 
 pub async fn search_global(
     query: &str,
     count: u32,
     since_secs: Option<i64>,
+    secret: &str,
 ) -> Result<Vec<NewItem>, String> {
     let mut params = vec![
         ("Query", query.to_string()),
@@ -29,16 +30,24 @@ pub async fn search_global(
     if let Some(since) = since_secs {
         params.push(("Filter", format!("publish_time>={since}")));
     }
-    request(GLOBAL, &mut params, "zhihu_global").await
+    request(GLOBAL, &mut params, "zhihu_global", secret).await
+}
+
+/// 连通性测试：用最小查询确认密钥可用
+pub async fn ping(secret: &str) -> Result<usize, String> {
+    let items = search_site("大模型", 1, secret).await?;
+    Ok(items.len())
 }
 
 async fn request(
     url: &str,
     params: &mut Vec<(&str, String)>,
     source: &str,
+    secret: &str,
 ) -> Result<Vec<NewItem>, String> {
-    let secret = crate::config::secret("ZHIHU_ACCESS_SECRET")
-        .ok_or_else(|| "未配置知乎 Access Secret，请写入 .env.local".to_string())?;
+    if secret.trim().is_empty() {
+        return Err("未配置知乎 Access Secret，请在设置中填写".to_string());
+    }
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(25))
@@ -100,9 +109,11 @@ pub async fn deep_dive(
     snippet: &str,
     url: &str,
     question: &str,
+    secret: &str,
 ) -> Result<(String, String), String> {
-    let secret = crate::config::secret("ZHIHU_ACCESS_SECRET")
-        .ok_or_else(|| "未配置知乎 Access Secret，请写入 .env.local".to_string())?;
+    if secret.trim().is_empty() {
+        return Err("未配置知乎 Access Secret，请在设置中填写".to_string());
+    }
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
@@ -284,11 +295,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "调用真实知乎直答，消耗每日额度"]
     async fn deep_dive_returns_content() {
+        let secret = crate::config::secret("ZHIHU_ACCESS_SECRET")
+            .expect("测试需要 ZHIHU_ACCESS_SECRET");
         let (content, model) = deep_dive(
             "大模型推理成本持续下降",
             "近期多家厂商下调推理服务价格，行业竞争加剧。",
             "https://www.zhihu.com/question/000000",
             "这对开发者意味着什么？",
+            &secret,
         )
         .await
         .expect("直答调用失败");

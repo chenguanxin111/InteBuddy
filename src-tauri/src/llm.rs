@@ -55,6 +55,28 @@ where
     })
 }
 
+fn de_vec_i64<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                serde_json::Value::Number(n) => n.as_i64(),
+                serde_json::Value::String(s) => s.trim().parse().ok(),
+                _ => None,
+            })
+            .collect(),
+        serde_json::Value::String(s) => s
+            .split(',')
+            .filter_map(|part| part.trim().parse().ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftFrequency {
@@ -91,6 +113,12 @@ pub struct TaskDraft {
     pub sources: Vec<String>,
     #[serde(default = "default_freq", deserialize_with = "de_freq")]
     pub freq: DraftFrequency,
+    #[serde(default, deserialize_with = "de_i64")]
+    pub time_window_days: i64,
+    #[serde(default, deserialize_with = "de_i64")]
+    pub max_per_source: i64,
+    #[serde(default, deserialize_with = "de_vec_i64")]
+    pub freq_days: Vec<i64>,
     #[serde(default, deserialize_with = "de_vec_string")]
     pub missing: Vec<String>,
     #[serde(default, deserialize_with = "de_string")]
@@ -113,6 +141,9 @@ const SYSTEM_PROMPT: &str = r#"你是 InteBuddy 的任务配置解析器。把�
 - blocks：屏蔽词数组，用户没提就返回空数组
 - sources：数组，取值只能是 zhihu_site、zhihu_global、arxiv；论文科研类用 arxiv，行业动向解读类用 zhihu_global，赛事认证类用 zhihu_site 和 zhihu_global
 - freq：{ "type": "manual"|"daily"|"weekly", "time": "HH:MM" }
+- freqDays：仅 weekly 使用，1-7 的整数数组（1=周一），为空视为周一
+- timeWindowDays：检索时间窗天数，默认 7
+- maxPerSource：每个信源最多抓取条数，默认 20
 - missing：缺少但必要的信息名称数组
 - question：需要向用户追问的一句话，没有则为空字符串
 
@@ -143,7 +174,7 @@ B. 用户在询问、分析、总结上下文内容，或普通提问 → mode=a
 规则：
 1. answer 模式必须基于提供的上下文回答，不得编造上下文里没有的事实；涉及具体条目时在正文中写明来源标题。
 2. 回答控制在 300 字以内，先结论后依据。
-3. plan 模式的 draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、sources（zhihu_site/zhihu_global/arxiv）、freq{type,time}、missing、question。
+3. plan 模式的 draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、sources（zhihu_site/zhihu_global/arxiv）、freq{type,time}、freqDays（weekly 的星期数组，1-7）、timeWindowDays（默认 7）、maxPerSource（默认 20）、missing、question。
 4. update 时 draft 必须是修改后的完整配置，只改用户明确提到的字段；taskId 必须来自任务列表。
 5. 拿不准时：话里出现"关注 / 提醒 / 频率 / 屏蔽 / 每天 / 每周"等任务意图用 plan，否则用 answer。
 6. 只输出 JSON，不要解释或代码块标记。"#;
@@ -615,6 +646,24 @@ fn normalize(draft: &mut TaskDraft) {
     }
     if draft.freq.time.len() != 5 || !draft.freq.time.contains(':') {
         draft.freq.time = "08:30".to_string();
+    }
+    if draft.time_window_days <= 0 {
+        draft.time_window_days = 7;
+    }
+    draft.time_window_days = draft.time_window_days.clamp(1, 90);
+    if draft.max_per_source <= 0 {
+        draft.max_per_source = 20;
+    }
+    draft.max_per_source = draft.max_per_source.clamp(5, 50);
+    draft.freq_days.retain(|day| (1..=7).contains(day));
+    draft.freq_days.sort_unstable();
+    draft.freq_days.dedup();
+    if draft.freq.freq_type == "weekly" {
+        if draft.freq_days.is_empty() {
+            draft.freq_days.push(1);
+        }
+    } else {
+        draft.freq_days.clear();
     }
     if draft.sources.is_empty() && !draft.keywords.is_empty() {
         draft.sources.push("zhihu_global".to_string());

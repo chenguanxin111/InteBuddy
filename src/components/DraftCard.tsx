@@ -1,0 +1,76 @@
+import type { ChatMessage, Draft } from "../types";
+import { freqText, SOURCE_LABEL } from "../types";
+import DraftEditor from "./DraftEditor";
+
+type Props = {
+  message: ChatMessage;
+  expanded: boolean;
+  onToggle: () => void;
+  onPatch: (patch: Partial<Draft>) => void;
+  onConfirm: () => void;
+  onRefine: () => void;
+  onDiscard: () => void;
+};
+
+export default function DraftCard({
+  message,
+  expanded,
+  onToggle,
+  onPatch,
+  onConfirm,
+  onRefine,
+  onDiscard,
+}: Props) {
+  const draft = message.draft;
+  if (!draft) return null;
+
+  return (
+    <div className="taskcard">
+      <div className="taskcard-head">
+        <span className="badge">
+          {message.action === "update" ? "将修改已有任务" : "监控任务草稿"}
+        </span>
+        {message.confirmed ? <span className="badge ok">已生效</span> : null}
+        {message.superseded ? <span className="badge muted">已被后续草稿替代</span> : null}
+      </div>
+
+      <div className="taskcard-title">{draft.name}</div>
+      <div className="taskcard-meta">
+        {freqText(draft.freq, draft.freqDays)}
+        {draft.sources.length
+          ? ` · ${draft.sources.map((s) => SOURCE_LABEL[s] ?? s).join(" / ")}`
+          : ""}
+        {` · 时间窗 ${draft.timeWindowDays} 天 · 每源 ${draft.maxPerSource} 条`}
+      </div>
+
+      <button className="link" onClick={onToggle}>
+        {expanded ? "收起字段" : "查看 / 编辑字段"}
+      </button>
+
+      {expanded ? (
+        <div className="taskcard-body">
+          <DraftEditor draft={draft} onChange={onPatch} />
+        </div>
+      ) : null}
+
+      {!message.confirmed && !message.superseded ? (
+        <>
+          {draft.missing.length > 0 ? (
+            <p className="warn">还缺：{draft.missing.join("、")}</p>
+          ) : null}
+          <div className="row">
+            <button className="primary" onClick={onConfirm} disabled={draft.keywords.length === 0}>
+              确认启用
+            </button>
+            <button className="ghost" onClick={onRefine}>
+              微调此草稿
+            </button>
+            <button className="ghost" onClick={onDiscard}>
+              放弃
+            </button>
+          </div>
+        </>
+      ) : null}
+    </div>
+  );
+}
