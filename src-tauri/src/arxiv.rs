@@ -38,7 +38,32 @@ struct Link {
     rel: String,
 }
 
+/// 组装 arXiv 的 search_query：已经是字段语法（all:/ti:/abs: 等）就直接用，
+/// 否则再包一层 all:"..."，避免出现 all:"all:"kw"" 这种双重引号。
+pub fn search_query(query: &str) -> String {
+    let trimmed = query.trim();
+    let lower = trimmed.to_lowercase();
+    let has_field = lower
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+        .any(|token| {
+            ["all:", "ti:", "abs:", "au:", "cat:"]
+                .iter()
+                .any(|field| token.starts_with(field))
+        });
+
+    if has_field {
+        trimmed.to_string()
+    } else {
+        format!("all:\"{}\"", trimmed.replace('"', ""))
+    }
+}
+
 pub async fn search(query: &str, limit: u32) -> Result<Vec<NewItem>, String> {
+    let query = search_query(query);
+    if query == "all:\"\"" {
+        return Err("arXiv 检索词为空".to_string());
+    }
+
     let client = reqwest::Client::builder()
         .user_agent("InteBuddy/0.1 (local personal agent)")
         .timeout(std::time::Duration::from_secs(25))
@@ -48,7 +73,7 @@ pub async fn search(query: &str, limit: u32) -> Result<Vec<NewItem>, String> {
     let res = client
         .get(API)
         .query(&[
-            ("search_query", format!("all:\"{query}\"")),
+            ("search_query", query),
             ("start", "0".to_string()),
             ("max_results", limit.min(50).to_string()),
             ("sortBy", "submittedDate".to_string()),
@@ -161,6 +186,28 @@ mod tests {
             normalize_url("http://arxiv.org/abs/2411.001?utm_source=x#a"),
             "https://arxiv.org/abs/2411.001"
         );
+    }
+
+    #[test]
+    fn wraps_plain_query_once() {
+        assert_eq!(search_query("large language model"), "all:\"large language model\"");
+        assert_eq!(
+            search_query("  transformer  "),
+            "all:\"transformer\""
+        );
+    }
+
+    #[test]
+    fn keeps_existing_field_syntax() {
+        let built = "all:\"large language model\" OR all:\"LLM\"";
+        assert_eq!(search_query(built), built);
+        assert_eq!(search_query("ti:attention AND abs:sparse"), "ti:attention AND abs:sparse");
+        assert_eq!(search_query("cat:cs.CL"), "cat:cs.CL");
+    }
+
+    #[test]
+    fn unknown_colon_word_is_not_field_syntax() {
+        assert_eq!(search_query("call: graph"), "all:\"call: graph\"");
     }
 
     #[tokio::test]

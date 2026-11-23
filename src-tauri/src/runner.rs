@@ -11,20 +11,22 @@ use crate::llm::{self, BriefDigest};
 use crate::settings::LlmConfig;
 use crate::{arxiv, tasks, zhihu};
 
+/// 强导流话术：出现即判定为营销内容
 const MARKETING: &[&str] = &[
     "加微信",
     "加v",
-    "扫码",
-    "限时优惠",
-    "限时",
+    "扫码领",
     "免费领取",
-    "课程",
     "代写",
-    "推广",
-    "广告",
     "私信我",
     "点击领取",
+    "限时优惠",
 ];
+
+/// 弱营销词：可能是正常新闻（如"OpenAI 推出广告业务""高校 AI 课程"），只做质量扣分
+const SOFT_MARKETING: &[&str] = &["课程", "推广", "广告", "限时", "优惠"];
+
+const DEDUP_DAYS: i64 = 30;
 
 const CLICKBAIT: &[&str] = &["震惊", "必看", "速看", "惊了", "太可怕", "万万没想到"];
 
@@ -89,21 +91,27 @@ pub async fn run_task(
         .cloned()
         .collect::<Vec<_>>()
         .join(" ");
-    let arxiv_query = task
-        .keywords
-        .iter()
-        .take(3)
-        .map(|k| format!("all:\"{k}\""))
-        .collect::<Vec<_>>()
-        .join(" OR ");
+    let arxiv_query = build_arxiv_query(&task.keywords);
     let since = chrono::Utc::now().timestamp() - task.window_days.max(1) * 86400;
 
     let mut fetched: Vec<NewItem> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
 
     for source in &task.sources {
+        if source == "arxiv" && arxiv_query.is_none() {
+            crate::logging::warn("任务关键词不含英文，跳过 arXiv 检索");
+            missing.push(source.clone());
+            continue;
+        }
+
         let result = match source.as_str() {
-            "arxiv" => arxiv::search(&arxiv_query, task.max_per_source.min(20)).await,
+            "arxiv" => {
+                arxiv::search(
+                    arxiv_query.as_deref().unwrap_or_default(),
+                    task.max_per_source.min(20),
+                )
+                .await
+            }
             "zhihu_site" => zhihu::search_site(&zhihu_query, task.max_per_source).await,
             "zhihu_global" => {
                 zhihu::search_global(&zhihu_query, task.max_per_source, Some(since)).await
@@ -153,6 +161,20 @@ pub async fn run_task(
         let prefs = crate::preferences::active_weighted(&conn).unwrap_or_default();
         let mut scored: Vec<(NewItem, i64, f64, serde_json::Value)> = Vec::new();
         for (item, id) in with_ids {
+            // 跨期去重：近 30 天已经进过简报的内容，本轮不再推送
+            if items::pushed_within_days(&conn, &item.url_norm, &item.title_fp, DEDUP_DAYS)
+                .map_err(|e| format!("检查历史推送失败: {e}"))?
+            {
+                filtered_count += 1;
+                conn.execute(
+                    "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
+                     VALUES (?1, ?2, 0, '{}', 'filtered', ?3)",
+                    params![run_id, id, "近30天已推送，自动去重"],
+                )
+                .ok();
+                continue;
+            }
+
             if let Some(reason) = filter_reason(&item, &task.blocks) {
                 filtered_count += 1;
                 conn.execute(
@@ -506,6 +528,23 @@ fn is_homepage(url: &str) -> bool {
     path.trim_matches('/').is_empty()
 }
 
+/// arXiv 只接受英文检索词：挑出含 ASCII 字母的关键词，最多 5 个，用 OR 连接。
+fn build_arxiv_query(keywords: &[String]) -> Option<String> {
+    let terms: Vec<String> = keywords
+        .iter()
+        .map(|keyword| keyword.trim().to_string())
+        .filter(|keyword| keyword.chars().any(|c| c.is_ascii_alphabetic()))
+        .take(5)
+        .map(|keyword| format!("all:\"{}\"", keyword.replace('"', "")))
+        .collect();
+
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" OR "))
+    }
+}
+
 fn score_item(
     item: &NewItem,
     keywords: &[String],
@@ -546,6 +585,13 @@ fn score_item(
         0.0
     };
 
+    // 弱营销词不硬杀，只扣分，避免误杀"OpenAI 广告业务""高校 AI 课程"这类新闻
+    let soft_penalty = if SOFT_MARKETING.iter().any(|word| text_lower.contains(word)) {
+        -0.15
+    } else {
+        0.0
+    };
+
     let mut preference = 0.0;
     for pref in prefs {
         match pref.kind.as_str() {
@@ -563,8 +609,13 @@ fn score_item(
         }
     }
 
-    let score =
-        authority * 0.25 + freshness * 0.25 + relevance * 0.3 + title_bonus + quality + preference;
+    let score = authority * 0.25
+        + freshness * 0.25
+        + relevance * 0.3
+        + title_bonus
+        + quality
+        + soft_penalty
+        + preference;
 
     (
         score,
@@ -575,6 +626,7 @@ fn score_item(
             "titleBonus": title_bonus,
             "titleHits": title_hits,
             "quality": quality,
+            "softPenalty": soft_penalty,
             "preference": preference,
         }),
     )
@@ -599,5 +651,86 @@ fn fallback_digest(task_name: &str, selected: &[(NewItem, i64, serde_json::Value
             topic: task_name.to_string(),
             items,
         }],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(title: &str, snippet: &str) -> NewItem {
+        NewItem {
+            source: "zhihu_site".to_string(),
+            external_id: "test".to_string(),
+            title: title.to_string(),
+            url: "https://www.zhihu.com/question/1".to_string(),
+            url_norm: "https://www.zhihu.com/question/1".to_string(),
+            title_fp: crate::arxiv::fingerprint(title),
+            author: "tester".to_string(),
+            published_at: "2026-11-22T08:00:00Z".to_string(),
+            snippet: snippet.to_string(),
+        }
+    }
+
+    #[test]
+    fn marketing_words_do_not_hard_filter_normal_news() {
+        let news = sample(
+            "OpenAI 推出广告业务，高校 AI 课程受关注",
+            "广告与课程业务成为新的增长点，行业讨论持续升温，开发者关注后续开放节奏。",
+        );
+        assert!(
+            filter_reason(&news, &[]).is_none(),
+            "广告/课程属于正常新闻用词，不应被硬过滤"
+        );
+
+        let promo = sample(
+            "限时优惠：扫码领资料",
+            "加微信 免费领取 课程资料，名额有限，私信我。",
+        );
+        assert!(filter_reason(&promo, &[]).is_some(), "强导流话术应被过滤");
+    }
+
+    #[test]
+    fn soft_marketing_lowers_score_by_015() {
+        let plain = sample(
+            "OpenAI 推出新业务模式",
+            "多家公司公布新进展，行业讨论持续升温，开发者更关注成本与可用性变化，以及后续的开放节奏。",
+        );
+        let promo = sample(
+            "OpenAI 推出广告业务",
+            "多家公司公布新进展，行业讨论持续升温，开发者更关注广告推广与成本变化，以及后续的开放节奏。",
+        );
+
+        let (plain_score, _) = score_item(&plain, &[], &[]);
+        let (promo_score, _) = score_item(&promo, &[], &[]);
+        assert!(
+            (plain_score - promo_score - 0.15).abs() < 1e-9,
+            "弱营销词应只扣 0.15 分，实际差值 {}",
+            plain_score - promo_score
+        );
+    }
+
+    #[test]
+    fn arxiv_query_uses_english_keywords_only() {
+        let keywords = vec![
+            "人工智能".to_string(),
+            "large language model".to_string(),
+            "大模型".to_string(),
+            "LLM".to_string(),
+        ];
+        assert_eq!(
+            build_arxiv_query(&keywords).unwrap(),
+            "all:\"large language model\" OR all:\"LLM\""
+        );
+
+        let chinese_only = vec!["人工智能".to_string(), "大模型".to_string()];
+        assert!(build_arxiv_query(&chinese_only).is_none());
+    }
+
+    #[test]
+    fn arxiv_query_takes_at_most_five_terms() {
+        let keywords: Vec<String> = (1..=7).map(|index| format!("term{index}")).collect();
+        let query = build_arxiv_query(&keywords).unwrap();
+        assert_eq!(query.matches("all:").count(), 5);
     }
 }

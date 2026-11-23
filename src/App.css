@@ -451,6 +451,11 @@ body {
   color: #1f4b3a;
 }
 
+.badge.muted {
+  background: #f1ede4;
+  color: #8a8479;
+}
+
 .taskcard-title {
   font-size: 14px;
   font-weight: 600;

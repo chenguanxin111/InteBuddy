@@ -53,6 +53,7 @@ type ChatMessage = {
   taskId?: number | null;
   confirmed?: boolean;
   failed?: boolean;
+  superseded?: boolean;
   contexts?: string[];
 };
 
@@ -305,6 +306,7 @@ export default function App() {
   });
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [chatContext, setChatContext] = useState<ChatContext[]>([]);
+  const [refineTargetId, setRefineTargetId] = useState<number | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 0,
@@ -489,21 +491,34 @@ export default function App() {
     ]);
     setSending(true);
 
-    const pending = [...messages]
-      .reverse()
-      .find((m) => m.role === "assistant" && m.draft && !m.confirmed);
+    // 只有用户显式点了「微调此草稿」才走 refine；其余消息一律交给 chat_turn
+    const refineTarget =
+      refineTargetId != null
+        ? messages.find((message) => message.id === refineTargetId && message.draft)
+        : undefined;
 
     try {
-      if (pending && pending.draft) {
+      if (refineTarget && refineTarget.draft) {
         const updated = await invoke<Draft>("refine_draft", {
-          draft: pending.draft,
+          draft: refineTarget.draft,
           instruction: text,
         });
-        setMessages((current) =>
-          current.map((m) =>
-            m.id === pending.id ? { ...m, draft: updated, text: summarize(updated) } : m
-          )
-        );
+        setMessages((current) => [
+          ...current.map((message) =>
+            message.id === refineTarget.id ? { ...message, superseded: true } : message
+          ),
+          {
+            id: nextId(),
+            role: "assistant",
+            text: `已按你的要求调整草稿：${summarize(updated)}`,
+            draft: updated,
+            action: refineTarget.action,
+            taskId: refineTarget.taskId,
+          },
+        ]);
+        setRefineTargetId(null);
+        setExpandedId(null);
+        setChatContext([]);
       } else {
         const result = await invoke<ChatResult>("chat_turn", {
           text,
@@ -555,6 +570,7 @@ export default function App() {
 
   async function confirmMessage(message: ChatMessage) {
     if (!message.draft) return;
+    if (refineTargetId === message.id) setRefineTargetId(null);
     try {
       if (message.action === "update" && message.taskId != null) {
         await invoke("update_task", { id: message.taskId, draft: message.draft });
@@ -585,6 +601,7 @@ export default function App() {
   }
 
   function discardMessage(id: number) {
+    if (refineTargetId === id) setRefineTargetId(null);
     setMessages((current) => current.filter((m) => m.id !== id));
   }
 
@@ -890,6 +907,7 @@ export default function App() {
       },
     ]);
     setExpandedId(null);
+    setRefineTargetId(null);
     setChatOpen(true);
   }
 
@@ -1092,6 +1110,9 @@ export default function App() {
                           {message.action === "update" ? "将修改已有任务" : "监控任务草稿"}
                         </span>
                         {message.confirmed ? <span className="badge ok">已生效</span> : null}
+                        {message.superseded ? (
+                          <span className="badge muted">已被后续草稿替代</span>
+                        ) : null}
                       </div>
                       <div className="taskcard-title">{message.draft.name}</div>
                       <div className="taskcard-meta">
@@ -1123,23 +1144,36 @@ export default function App() {
                         </div>
                       ) : null}
 
-                      {!message.confirmed && message.draft.missing.length > 0 ? (
-                        <p className="warn">还缺：{message.draft.missing.join("、")}</p>
-                      ) : null}
+                      {!message.confirmed && !message.superseded ? (
+                        <>
+                          {message.draft.missing.length > 0 ? (
+                            <p className="warn">还缺：{message.draft.missing.join("、")}</p>
+                          ) : null}
 
-                      {!message.confirmed ? (
-                        <div className="row">
-                          <button
-                            className="primary"
-                            onClick={() => void confirmMessage(message)}
-                            disabled={message.draft.keywords.length === 0}
-                          >
-                            确认启用
-                          </button>
-                          <button className="ghost" onClick={() => discardMessage(message.id)}>
-                            放弃
-                          </button>
-                        </div>
+                          <div className="row">
+                            <button
+                              className="primary"
+                              onClick={() => void confirmMessage(message)}
+                              disabled={message.draft.keywords.length === 0}
+                            >
+                              确认启用
+                            </button>
+                            <button
+                              className="ghost"
+                              onClick={() => {
+                                setRefineTargetId(message.id);
+                                setChatContext([]);
+                                setChatOpen(true);
+                                requestAnimationFrame(() => composerRef.current?.focus());
+                              }}
+                            >
+                              微调此草稿
+                            </button>
+                            <button className="ghost" onClick={() => discardMessage(message.id)}>
+                              放弃
+                            </button>
+                          </div>
+                        </>
                       ) : null}
                     </div>
                   ) : null}
@@ -1164,6 +1198,22 @@ export default function App() {
                     {example}
                   </button>
                 ))}
+              </div>
+            ) : null}
+
+            {refineTargetId != null ? (
+              <div className="chat-context">
+                <span className="ctx-chip">
+                  正在微调：
+                  {messages.find((message) => message.id === refineTargetId)?.draft?.name ?? "草稿"}
+                  <button
+                    className="ctx-x"
+                    title="取消微调"
+                    onClick={() => setRefineTargetId(null)}
+                  >
+                    ×
+                  </button>
+                </span>
               </div>
             ) : null}
 
@@ -1196,15 +1246,20 @@ export default function App() {
                   }
                 }}
                 placeholder={
-                  chatContext.length
-                    ? "就这些内容提问，或直接发送让我总结…"
-                    : "说说你关注什么，或者直接说怎么改…"
+                  refineTargetId != null
+                    ? "描述要改什么，例如：把频率改成每周一 9 点…"
+                    : chatContext.length
+                      ? "就这些内容提问，或直接发送让我总结…"
+                      : "说说你关注什么，或者直接说怎么改…"
                 }
                 rows={2}
               />
               <button
                 onClick={() => void send()}
-                disabled={sending || (!input.trim() && chatContext.length === 0)}
+                disabled={
+                  sending ||
+                  (!input.trim() && (refineTargetId != null || chatContext.length === 0))
+                }
               >
                 {sending ? "处理中…" : "发送"}
               </button>

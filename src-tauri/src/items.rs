@@ -127,6 +127,28 @@ pub fn get_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<ItemRo
     rows.collect()
 }
 
+/// 该条目是否在最近 days 天内已经进入过任何一份简报。
+/// 跨期去重用：同一任务连续执行时，不让旧内容重复推送。
+pub fn pushed_within_days(
+    conn: &Connection,
+    url_norm: &str,
+    title_fp: &str,
+    days: i64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+              FROM brief_items bi
+              JOIN items i ON i.id = bi.item_id
+              JOIN briefs b ON b.id = bi.brief_id
+             WHERE (i.url_norm = ?1 OR i.title_fp = ?2)
+               AND b.created_at >= datetime('now', ?3)
+        )",
+        params![url_norm, title_fp, format!("-{} days", days.max(1))],
+        |row| row.get(0),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +191,49 @@ mod tests {
         // 全新内容
         assert_eq!(insert_many(&conn, &[sample("https://c.com/3", "Paper B")]).unwrap(), 1);
         assert_eq!(count(&conn).unwrap(), 2);
+    }
+
+    fn push_into_brief(conn: &Connection, item_id: i64, days_ago: i64) {
+        conn.execute(
+            "INSERT INTO briefs (trigger, status, created_at)
+             VALUES ('manual', 'ready', datetime('now', ?1))",
+            params![format!("-{days_ago} days")],
+        )
+        .unwrap();
+        let brief_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO brief_items (brief_id, item_id) VALUES (?1, ?2)",
+            params![brief_id, item_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn detects_items_pushed_within_window() {
+        let conn = memory_db();
+        insert_many(&conn, &[sample("https://a.com/1", "Paper A")]).unwrap();
+        let id = id_by_url_norm(&conn, "https://a.com/1").unwrap().unwrap();
+
+        push_into_brief(&conn, id, 3);
+        assert!(
+            pushed_within_days(&conn, "https://a.com/1", &crate::arxiv::fingerprint("Paper A"), 30)
+                .unwrap(),
+            "3 天前推送过，应判定为重复"
+        );
+        assert!(
+            !pushed_within_days(&conn, "https://b.com/2", &crate::arxiv::fingerprint("Other"), 30)
+                .unwrap(),
+            "未推送过的条目不应判定为重复"
+        );
+
+        let conn2 = memory_db();
+        insert_many(&conn2, &[sample("https://a.com/1", "Paper A")]).unwrap();
+        let id2 = id_by_url_norm(&conn2, "https://a.com/1").unwrap().unwrap();
+        push_into_brief(&conn2, id2, 40);
+        assert!(
+            !pushed_within_days(&conn2, "https://a.com/1", &crate::arxiv::fingerprint("Paper A"), 30)
+                .unwrap(),
+            "40 天前推送过，超出 30 天窗口，不应判定为重复"
+        );
     }
 }
