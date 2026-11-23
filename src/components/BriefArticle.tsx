@@ -124,7 +124,7 @@ export default function BriefArticle({
 
     if (action === "comment") {
       onComment(mark.item, mark.text);
-      window.getSelection()?.removeAllRanges();
+      clearSelection();
       return;
     }
 

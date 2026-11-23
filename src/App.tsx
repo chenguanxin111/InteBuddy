@@ -456,7 +456,6 @@ export default function App() {
       await deleteTask(selectedTask.id);
       await refreshAll();
       selectToday();
-      void loadBrief({ kind: "today" });
     } catch (e) {
       setBriefError(String(e));
     }
@@ -503,9 +502,9 @@ export default function App() {
     }
   }
 
-  async function saveMark(item: BriefItem, action: string, quote: string) {
+  async function saveMark(item: BriefItem, action: string, quote: string, note = "") {
     try {
-      await saveAnnotation(item.id, action, "", quote);
+      await saveAnnotation(item.id, action, note, quote);
       setAnnotations(await listAnnotations());
     } catch (e) {
       setBriefMessage(String(e));
@@ -522,7 +521,7 @@ export default function App() {
       setBriefMessage(String(e));
     }
     if (quote) {
-      await saveMark(item, "comment", quote);
+      await saveMark(item, "comment", quote, text);
     }
     setCommentTarget(null);
   }

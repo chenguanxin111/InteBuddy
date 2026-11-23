@@ -1304,6 +1304,15 @@ body {
   color: #1b1a17;
 }
 
+.history-hints {
+  margin-top: 14px;
+}
+
+.history-hints .row {
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
 .reason-list {
   margin: 2px 0 0;
   padding-left: 18px;

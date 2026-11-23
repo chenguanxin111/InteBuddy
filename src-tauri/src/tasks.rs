@@ -301,16 +301,25 @@ pub fn update(conn: &mut Connection, id: i64, draft: &TaskDraft) -> rusqlite::Re
 
     tx.commit()?;
 
-    if let Some(next) = compute_next(
-        &draft.freq.freq_type,
-        &draft.freq.time,
-        &draft.freq_days,
-    ) {
-        conn.execute(
-            "UPDATE tasks SET next_run_at = ?2 WHERE id = ?1",
-            params![id, next],
-        )?;
-    }
+    // 只有启用中的非手动任务才保留下次执行时间；否则显式清空，避免旧时间残留
+    let status: String = conn.query_row(
+        "SELECT status FROM tasks WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )?;
+    let next = if status == "active" && draft.freq.freq_type != "manual" {
+        compute_next(
+            &draft.freq.freq_type,
+            &draft.freq.time,
+            &draft.freq_days,
+        )
+    } else {
+        None
+    };
+    conn.execute(
+        "UPDATE tasks SET next_run_at = ?2 WHERE id = ?1",
+        params![id, next],
+    )?;
 
     conn.query_row(
         "SELECT id, name, status, freq_type, freq_time, freq_days, sources, next_run_at,
@@ -543,5 +552,56 @@ mod tests {
     #[test]
     fn manual_task_has_no_next_run() {
         assert!(compute_next("manual", "09:00", &[1]).is_none());
+    }
+
+    fn memory_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        conn
+    }
+
+    fn draft(freq_type: &str, time: &str) -> TaskDraft {
+        TaskDraft {
+            name: "测试任务".to_string(),
+            topics: vec!["测试".to_string()],
+            keywords: vec!["AI".to_string()],
+            blocks: Vec::new(),
+            sources: vec!["zhihu_global".to_string()],
+            freq: DraftFrequency {
+                freq_type: freq_type.to_string(),
+                time: time.to_string(),
+            },
+            time_window_days: 7,
+            max_per_source: 20,
+            freq_days: Vec::new(),
+            missing: Vec::new(),
+            question: String::new(),
+        }
+    }
+
+    #[test]
+    fn update_clears_next_run_for_manual_or_paused() {
+        let mut conn = memory_db();
+        let created = create(&mut conn, &draft("daily", "09:00")).unwrap();
+        assert!(created.next_run_at.is_some());
+
+        let manual = update(&mut conn, created.id, &draft("manual", "09:00")).unwrap();
+        assert!(manual.next_run_at.is_none(), "改为手动后必须清空旧的下次执行时间");
+
+        conn.execute(
+            "UPDATE tasks SET status = 'paused' WHERE id = ?1",
+            params![created.id],
+        )
+        .unwrap();
+        let paused = update(&mut conn, created.id, &draft("daily", "09:00")).unwrap();
+        assert!(paused.next_run_at.is_none(), "暂停中的任务不应保留执行时间");
+
+        conn.execute(
+            "UPDATE tasks SET status = 'active' WHERE id = ?1",
+            params![created.id],
+        )
+        .unwrap();
+        let resumed = update(&mut conn, created.id, &draft("daily", "09:00")).unwrap();
+        assert!(resumed.next_run_at.is_some(), "恢复后应重新计算下次执行时间");
     }
 }

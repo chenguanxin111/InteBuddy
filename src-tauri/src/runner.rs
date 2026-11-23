@@ -1,6 +1,6 @@
 // 单次任务执行：抓取 → 去重 → 过滤 → 排序 → 生成简报
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -177,8 +177,9 @@ pub async fn run_task(
         .map_err(|e| format!("创建执行记录失败: {e}"))?;
         let run_id = conn.last_insert_rowid();
 
-        // 入库并取得条目 id
+        // 入库并取得条目 id（同一批次内多源命中同一条目只保留一次）
         let mut with_ids: Vec<(NewItem, i64)> = Vec::new();
+        let mut seen_ids: HashSet<i64> = HashSet::new();
         for item in &fetched {
             if items::id_by_url_norm(&conn, &item.url_norm)
                 .map_err(|e| e.to_string())?
@@ -190,7 +191,9 @@ pub async fn run_task(
             if let Some(id) =
                 items::id_by_url_norm(&conn, &item.url_norm).map_err(|e| e.to_string())?
             {
-                with_ids.push(((*item).clone(), id));
+                if seen_ids.insert(id) {
+                    with_ids.push(((*item).clone(), id));
+                }
             }
         }
 
@@ -285,24 +288,37 @@ pub async fn run_task(
         (run_id, selected, filtered_count)
     };
 
-    let payload = serde_json::json!(
-        selected
-            .iter()
-            .map(|(item, id, _)| serde_json::json!({
-                "id": id,
-                "title": item.title,
-                "snippet": item.snippet,
-                "source": item.source,
-                "publishedAt": item.published_at,
-            }))
-            .collect::<Vec<_>>()
-    );
+    let (digest, degraded) = if selected.is_empty() {
+        // 全部被过滤或近 30 天去重时不调模型，避免空数组触发幻觉
+        (
+            BriefDigest {
+                key_points: vec![
+                    "本期无新增通过筛选的内容，可在下方「已过滤」查看原因或恢复。".to_string(),
+                ],
+                sections: Vec::new(),
+            },
+            false,
+        )
+    } else {
+        let payload = serde_json::json!(
+            selected
+                .iter()
+                .map(|(item, id, _)| serde_json::json!({
+                    "id": id,
+                    "title": item.title,
+                    "snippet": item.snippet,
+                    "source": item.source,
+                    "publishedAt": item.published_at,
+                }))
+                .collect::<Vec<_>>()
+        );
 
-    let (digest, degraded) = match llm::generate_brief(cfg, &task.name, &payload).await {
-        Ok(digest) => (digest, false),
-        Err(e) => {
-            crate::logging::warn(&format!("简报生成失败，降级为原始列表: {e}"));
-            (fallback_digest(&task.name, &selected), true)
+        match llm::generate_brief(cfg, &task.name, &payload).await {
+            Ok(digest) => (digest, false),
+            Err(e) => {
+                crate::logging::warn(&format!("简报生成失败，降级为原始列表: {e}"));
+                (fallback_digest(&task.name, &selected), true)
+            }
         }
     };
 

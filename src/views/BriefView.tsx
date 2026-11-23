@@ -133,6 +133,23 @@ export default function BriefView({
           <p className="empty">
             还没有简报。点「立即执行」抓取一次，或等待定时任务触发。
           </p>
+
+          {selectionKind === "today" && history.length > 0 ? (
+            <div className="history-hints">
+              <p className="hint">今天还没有新简报，可以看看最近的：</p>
+              <div className="row">
+                {history.slice(0, 5).map((entry) => (
+                  <button
+                    className="chip-btn"
+                    key={entry.id}
+                    onClick={() => onSelectHistory(entry.id)}
+                  >
+                    {entry.createdAt.slice(0, 16)} · {entry.taskName}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
         </>
       ) : (
         <>
