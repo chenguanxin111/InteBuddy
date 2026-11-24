@@ -140,6 +140,8 @@ function StepsBar({ steps, streaming }: { steps: ChatStepView[]; streaming?: boo
   );
 }
 
+type AttachmentMode = "chat" | "watchlist";
+
 type Props = {
   open: boolean;
   narrow: boolean;
@@ -147,7 +149,7 @@ type Props = {
   sessions: ChatSessionRow[];
   sessionId: number | null;
   sessionTitle: string;
-  viewLabel: string;
+  viewLabel: string | null;
   messages: ChatMessage[];
   providers: ProviderMeta[];
   input: string;
@@ -178,8 +180,8 @@ type Props = {
   onConfirmDraft: (message: ChatMessage) => void;
   onRefineDraft: (messageId: number) => void;
   onDiscardDraft: (messageId: number) => void;
-  /** 文件附件随发送一起解析；text 为伴随的用户输入（用作个人背景说明） */
-  onFilesAttached: (files: PreparedFile[], text: string) => void;
+  /** 附件随发送一起处理；mode 决定走普通对话还是解析为追踪清单 */
+  onFilesAttached: (files: PreparedFile[], text: string, mode: AttachmentMode) => void;
   /** 追踪计划草稿卡操作 */
   onPatchWatchlistItem: (messageId: number, index: number, patch: Partial<PreviewItem>) => void;
   onRemoveWatchlistItem: (messageId: number, index: number) => void;
@@ -203,6 +205,7 @@ export default function ChatPanel({
   onConfirmWatchlist, onDiscardWatchlist, onStartWatchlistRefine, onExitWatchlistRefine, onLocateDraft,
 }: Props) {
   const [attachments, setAttachments] = useState<PreparedFile[]>([]);
+  const [attachmentMode, setAttachmentMode] = useState<AttachmentMode>("chat");
   const [fileError, setFileError] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -271,6 +274,12 @@ export default function ChatPanel({
       }
     }
     if (prepared.length > 0) {
+      // 默认普通对话；只有表格文件且没有普通提问词时，才推荐导入为追踪清单
+      const spreadsheet = prepared.some((file) =>
+        ["xlsx", "xls", "csv"].includes(file.ext)
+      );
+      const asking = /[?？]|吗|怎么|为什么|什么|多少|是否|总结|解释|分析|看看/.test(input.trim());
+      setAttachmentMode(spreadsheet && !asking ? "watchlist" : "chat");
       setAttachments((current) => [...current, ...prepared]);
     }
   }
@@ -280,8 +289,12 @@ export default function ChatPanel({
       onSend();
       return;
     }
-    onFilesAttached(attachments, input);
+    // 文字里明确要求导入清单时，即使当前是普通对话也走清单解析
+    const explicitImport =
+      /(导入清单|导入为追踪清单|解析成追踪清单|提取赛事|做成时刻表|导入竞赛)/.test(input);
+    onFilesAttached(attachments, input, explicitImport ? "watchlist" : attachmentMode);
     setAttachments([]);
+    setAttachmentMode("chat");
     onInputChange("");
   }
 
@@ -345,7 +358,7 @@ export default function ChatPanel({
 
   const canSend =
     !sending && !streaming &&
-    (input.trim() !== "" || attachments.length > 0 || chatContext.length > 0 || watchlistRefineId != null) &&
+    (input.trim() !== "" || attachments.length > 0 || chatContext.length > 0) &&
     !(refineTargetId != null && input.trim() === "");
 
   const isWelcome = messages.length === 1 && messages[0].id === 0;
@@ -563,14 +576,14 @@ export default function ChatPanel({
         ) : null}
       </div>
 
-      {showJump ? (
-        <button className="jump-bottom" onClick={scrollToBottom} title="回到底部">
-          {icon("chevronDown")}
-          <span>回到底部</span>
-        </button>
-      ) : null}
-
       <div className="composer-wrap">
+        {showJump ? (
+          <button className="jump-bottom" onClick={scrollToBottom} title="回到底部">
+            {icon("chevronDown")}
+            <span>回到底部</span>
+          </button>
+        ) : null}
+
         <div className="composer-card">
           {watchlistRefineId != null && watchlistRefineName ? (
             <div className="composer-chips">
@@ -602,20 +615,47 @@ export default function ChatPanel({
           ) : null}
 
           {attachments.length > 0 ? (
-            <div className="composer-chips">
-              {attachments.map((file, i) => (
-                <span className="ctx-chip" key={`${file.fileName}-${i}`} title={file.fileName}>
-                  {icon("clip")} {file.fileName}
+            <>
+              <div className="composer-chips">
+                {attachments.map((file, i) => (
+                  <span className="ctx-chip" key={`${file.fileName}-${i}`} title={file.fileName}>
+                    {icon("clip")} {file.fileName}
+                    <button
+                      className="ctx-x"
+                      title="移除"
+                      onClick={() =>
+                        setAttachments((current) => {
+                          const next = current.filter((_, idx) => idx !== i);
+                          if (next.length === 0) setAttachmentMode("chat");
+                          return next;
+                        })
+                      }
+                    >
+                      {icon("close")}
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <div className="attachment-mode">
+                <span className="attachment-mode-label">附件用途</span>
+                <div className="mode-switch" role="group" aria-label="附件用途">
                   <button
-                    className="ctx-x"
-                    title="移除"
-                    onClick={() => setAttachments((current) => current.filter((_, idx) => idx !== i))}
+                    type="button"
+                    className={`mode-option ${attachmentMode === "chat" ? "active" : ""}`}
+                    onClick={() => setAttachmentMode("chat")}
                   >
-                    {icon("close")}
+                    普通对话
                   </button>
-                </span>
-              ))}
-            </div>
+                  <button
+                    type="button"
+                    className={`mode-option ${attachmentMode === "watchlist" ? "active" : ""}`}
+                    onClick={() => setAttachmentMode("watchlist")}
+                  >
+                    导入为追踪清单
+                  </button>
+                </div>
+              </div>
+            </>
           ) : null}
 
           {fileError ? <p className="composer-error">{fileError}</p> : null}
@@ -661,10 +701,12 @@ export default function ChatPanel({
             >
               {icon("clip")}
             </button>
-            <span className="view-chip" title="当前阅读视角会随对话一起提交">
-              {icon("eye")}
-              当前视角：{viewLabel}
-            </span>
+            {viewLabel ? (
+              <span className="view-chip" title="当前阅读视角会随对话一起提交">
+                {icon("eye")}
+                <span className="view-chip-text">当前视角：{viewLabel}</span>
+              </span>
+            ) : null}
             <span className="composer-tools-spacer" />
             {streaming ? (
               <button className="send-btn stop" title="停止生成" onClick={onStop}>

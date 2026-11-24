@@ -178,8 +178,11 @@ B. 用户在询问、分析、总结上下文内容，或普通提问 → mode=a
 2. 回答控制在 300 字以内，先结论后依据。需要横向对比或罗列多条数据时，使用标准 Markdown 表格（表头 + |---| 分隔行）。
 3. plan 模式的 draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、sources（zhihu_site/zhihu_global/arxiv/rss/tavily/exa）、freq{type,time}、freqDays（weekly 的星期数组，1-7）、timeWindowDays（默认 7）、maxPerSource（默认 20）、missing、question。
 4. update 时 draft 必须是修改后的完整配置，只改用户明确提到的字段；taskId 必须来自任务列表。
-5. 拿不准时：话里出现"关注 / 提醒 / 频率 / 屏蔽 / 每天 / 每周"等任务意图用 plan，否则用 answer。
-6. 只输出 JSON，不要解释或代码块标记。"#;
+5. 已生效的任务同样可以修改：用户要求改时间/频率/关键词/屏蔽词/信源时必须输出 action=update 的 plan，不要回答“无法修改/没有权限”。
+6. 结合“最近对话记录”和“当前阅读视角”理解省略表达：用户只说“把时间改成 0:15”“这次改成 0:30”时，根据上一轮提到的任务名、正在查看的任务 ID 和已生效任务列表定位 taskId，action 用 update。
+7. 只有在完全无法确定要改哪个任务（任务列表为空或存在多个同样可能的任务）时，才用 answer 追问任务名称；不要因为用户没重复任务名就放弃修改。
+8. 拿不准时：话里出现"关注 / 提醒 / 频率 / 屏蔽 / 每天 / 每周"等任务意图用 plan，否则用 answer。
+9. 只输出 JSON，不要解释或代码块标记。"#;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -241,14 +244,29 @@ pub async fn chat_turn(
     tasks: &[TaskBrief],
     context: &[ChatContext],
     providers: &[ProviderOption],
+    history: &[(String, String)],
 ) -> Result<ChatResult, String> {
     let tasks_json =
         serde_json::to_string(tasks).map_err(|e| format!("序列化任务列表失败: {e}"))?;
     let context_json =
         serde_json::to_string(context).map_err(|e| format!("序列化上下文失败: {e}"))?;
     let provider_text = providers_json(providers);
+    let history_text = if history.is_empty() {
+        "（无）".to_string()
+    } else {
+        history
+            .iter()
+            .map(|(role, content)| {
+                let who = if role == "assistant" { "助手" } else { "用户" };
+                format!("{who}：{}", truncate(content, 600))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let user = format!(
-        "当前可用情报源（sources 只能从这里选，不要选已停用或未配置密钥的源）：{provider_text}\n已生效任务：{tasks_json}\n用户附上的上下文：{context_json}\n用户最新消息：{text}"
+        "当前可用情报源（sources 只能从这里选，不要选已停用或未配置密钥的源）：{provider_text}\n\
+         最近对话记录（从旧到新）：\n{history_text}\n\
+         已生效任务：{tasks_json}\n用户附上的上下文：{context_json}\n用户最新消息：{text}"
     );
 
     let content = post_chat(cfg, CHAT_PROMPT, &user, true).await?;
@@ -444,6 +462,7 @@ pub async fn stream_chat<F>(
     system: &str,
     history: &[(String, String)],
     user: &str,
+    image_data_url: Option<&str>,
     mut on_delta: F,
     mut cancel: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<StreamOutcome, String>
@@ -458,7 +477,15 @@ where
     for (role, content) in history {
         messages.push(serde_json::json!({ "role": role, "content": content }));
     }
-    messages.push(serde_json::json!({ "role": "user", "content": user }));
+    // 有图片时按 OpenAI 兼容的多模态格式：user content 为 text + image_url 数组
+    let user_content = match image_data_url.map(str::trim).filter(|url| !url.is_empty()) {
+        Some(url) => serde_json::json!([
+            { "type": "text", "text": user },
+            { "type": "image_url", "image_url": { "url": url } }
+        ]),
+        None => serde_json::json!(user),
+    };
+    messages.push(serde_json::json!({ "role": "user", "content": user_content }));
 
     let body = serde_json::json!({
         "model": cfg.model,
@@ -881,6 +908,24 @@ fn strip_fences(s: &str) -> &str {
     trimmed.trim()
 }
 
+/// 把 0:15 / 8:30 这类单小时格式补齐为 00:15 / 08:30；非法时间返回 None
+fn normalize_time(value: &str) -> Option<String> {
+    let value = value.trim();
+    let (hour, minute) = value.split_once(':')?;
+    if hour.is_empty() || minute.is_empty() || hour.len() > 2 || minute.len() > 2 {
+        return None;
+    }
+    if !hour.chars().all(|c| c.is_ascii_digit()) || !minute.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let h: u32 = hour.parse().ok()?;
+    let m: u32 = minute.parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some(format!("{h:02}:{m:02}"))
+}
+
 fn normalize(draft: &mut TaskDraft, providers: &[ProviderOption]) {
     draft.name = draft.name.trim().to_string();
     draft.topics.retain(|t| !t.trim().is_empty());
@@ -907,9 +952,7 @@ fn normalize(draft: &mut TaskDraft, providers: &[ProviderOption]) {
     if !matches!(draft.freq.freq_type.as_str(), "manual" | "daily" | "weekly") {
         draft.freq.freq_type = "daily".to_string();
     }
-    if draft.freq.time.len() != 5 || !draft.freq.time.contains(':') {
-        draft.freq.time = "08:30".to_string();
-    }
+    draft.freq.time = normalize_time(&draft.freq.time).unwrap_or_else(|| "08:30".to_string());
     if draft.time_window_days <= 0 {
         draft.time_window_days = 7;
     }
@@ -1070,5 +1113,36 @@ mod tests {
         assert_eq!(deltas(&buffer.finish()), "尾字");
         // 冲刷后缓冲区清空，不会重复输出
         assert!(buffer.finish().is_empty());
+    }
+
+    #[test]
+    fn clock_time_is_zero_padded() {
+        assert_eq!(normalize_time("0:15").as_deref(), Some("00:15"));
+        assert_eq!(normalize_time("8:30").as_deref(), Some("08:30"));
+        assert_eq!(normalize_time("08:30").as_deref(), Some("08:30"));
+        assert_eq!(normalize_time("9:5").as_deref(), Some("09:05"));
+        assert_eq!(normalize_time("25:00"), None);
+        assert_eq!(normalize_time("08:70"), None);
+        assert_eq!(normalize_time("abc"), None);
+
+        // 草稿归一化时不再把 0:15 重置成默认的 08:30
+        let mut draft = TaskDraft {
+            name: "测试".to_string(),
+            topics: vec![],
+            keywords: vec![],
+            blocks: vec![],
+            sources: vec![],
+            freq: DraftFrequency {
+                freq_type: "daily".to_string(),
+                time: "0:15".to_string(),
+            },
+            time_window_days: 0,
+            max_per_source: 0,
+            freq_days: vec![],
+            missing: vec![],
+            question: String::new(),
+        };
+        normalize(&mut draft, &[]);
+        assert_eq!(draft.freq.time, "00:15");
     }
 }

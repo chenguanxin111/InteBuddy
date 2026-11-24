@@ -615,7 +615,7 @@ body.chat-resizing {
 .jump-bottom {
   position: absolute;
   left: 50%;
-  bottom: 138px;
+  bottom: calc(100% + 10px);
   transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
@@ -1225,6 +1225,46 @@ body.chat-resizing {
   gap: 6px;
 }
 
+.attachment-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #8a8377;
+}
+
+.attachment-mode-label {
+  flex: 0 0 auto;
+}
+
+.mode-switch {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  background: #f1ede4;
+}
+
+.mode-option {
+  padding: 3px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #6f6a60;
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.mode-option:hover {
+  color: #3f3b34;
+}
+
+.mode-option.active {
+  background: #fff;
+  color: #2f2b25;
+  box-shadow: 0 1px 3px rgba(60, 50, 36, 0.16);
+}
+
 .composer-error {
   margin: 0;
   font-size: 11.5px;
@@ -1298,6 +1338,14 @@ body.chat-resizing {
   width: 12px;
   height: 12px;
   flex: 0 0 12px;
+}
+
+/* inline-flex 下父级 text-overflow 不生效，需要给文字单独包一层可收缩的 span */
+.view-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .composer-tools-spacer {

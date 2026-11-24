@@ -251,6 +251,12 @@ export type StoredChatMessage = {
   createdAt: string;
 };
 
+/** 一轮流式对话的回执：sessionId 与 messageId 明确分开 */
+export type StreamTurnReceipt = {
+  sessionId: number;
+  messageId: number | null;
+};
+
 /** 流式对话挂载上下文，可携带完整条目元数据 */
 export type StreamChatContext = {
   id?: number;
@@ -258,6 +264,16 @@ export type StreamChatContext = {
   title: string;
   content: string;
   meta?: Record<string, unknown> | null;
+};
+
+/** 随一轮普通对话发送的附件；base64 只在内存中传递，不写库 */
+export type ChatAttachmentPayload = {
+  fileName: string;
+  ext: string;
+  isImage: boolean;
+  imageDataUrl?: string;
+  fileBase64?: string;
+  text?: string;
 };
 
 /** 执行步骤事件 */
@@ -490,6 +506,7 @@ export const CONTEXT_LABEL: Record<string, string> = {
   quote: "原句",
   text: "文本",
   view: "阅读视角",
+  file: "附件",
 };
 
 export const ACTION_LABEL: Record<string, string> = {

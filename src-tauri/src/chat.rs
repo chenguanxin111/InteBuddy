@@ -129,6 +129,36 @@ pub fn delete_session(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     Ok(affected > 0)
 }
 
+/// 重新生成前清理：删除最后一条用户消息之后的 assistant 回复（失败或旧回答）。
+/// 返回被删除的行数；当前轮没有落库回复时不动历史。
+pub fn delete_trailing_assistant(conn: &Connection, session_id: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM chat_messages
+         WHERE session_id = ?1
+           AND role = 'assistant'
+           AND id > COALESCE(
+                (SELECT MAX(id) FROM chat_messages WHERE session_id = ?1 AND role = 'user'),
+                0
+           )",
+        params![session_id],
+    )
+}
+
+/// 草稿确认后清空 draft_json，避免重载或切换会话后草稿卡复活成待确认
+pub fn clear_message_draft(conn: &Connection, message_id: i64) -> rusqlite::Result<bool> {
+    let affected = conn.execute(
+        "UPDATE chat_messages SET draft_json = NULL WHERE id = ?1",
+        params![message_id],
+    )?;
+    Ok(affected > 0)
+}
+
+/// 删除单条消息（放弃草稿时同步清理）
+pub fn delete_message(conn: &Connection, message_id: i64) -> rusqlite::Result<bool> {
+    let affected = conn.execute("DELETE FROM chat_messages WHERE id = ?1", params![message_id])?;
+    Ok(affected > 0)
+}
+
 /// 最近 N 条有效消息，供大模型作为多轮上下文（时间正序）
 pub fn recent_messages(
     conn: &Connection,
@@ -251,6 +281,53 @@ mod tests {
         assert_eq!(recent.len(), 12);
         assert_eq!(recent.first().unwrap().content, "消息3");
         assert_eq!(recent.last().unwrap().content, "消息14");
+    }
+
+    #[test]
+    fn delete_trailing_assistant_removes_last_reply_only() {
+        let conn = mem_db();
+        let id = create_session(&conn, None).unwrap();
+        append_message(&conn, id, "user", "第一问", None, None, None).unwrap();
+        let first_reply = append_message(&conn, id, "assistant", "第一答", None, None, None).unwrap();
+        append_message(&conn, id, "user", "第二问", None, None, None).unwrap();
+        let last_reply = append_message(&conn, id, "assistant", "第二答", None, None, None).unwrap();
+
+        let removed = delete_trailing_assistant(&conn, id).unwrap();
+        assert_eq!(removed, 1);
+        let rows = get_messages(&conn, id).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|row| row.id == first_reply));
+        assert!(!rows.iter().any(|row| row.id == last_reply));
+        assert_eq!(rows.last().unwrap().content, "第二问");
+
+        // 当前轮失败、没有落库回复时，不能误删上一轮的正常回答
+        assert_eq!(delete_trailing_assistant(&conn, id).unwrap(), 0);
+        let rows = get_messages(&conn, id).unwrap();
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn clear_and_delete_message_draft() {
+        let conn = mem_db();
+        let id = create_session(&conn, None).unwrap();
+        let message_id = append_message(
+            &conn,
+            id,
+            "assistant",
+            "草稿已生成",
+            None,
+            None,
+            Some("{\"action\":\"create\"}"),
+        )
+        .unwrap();
+
+        assert!(clear_message_draft(&conn, message_id).unwrap());
+        let rows = get_messages(&conn, id).unwrap();
+        assert!(rows[0].draft_json.is_none());
+
+        assert!(delete_message(&conn, message_id).unwrap());
+        assert!(get_messages(&conn, id).unwrap().is_empty());
+        assert!(!delete_message(&conn, message_id).unwrap());
     }
 
     #[test]

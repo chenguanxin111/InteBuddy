@@ -76,10 +76,10 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
       continue;
     }
 
-    // 链接：[文案](url)
+    // 链接：[文案](url) —— 只有 http/https 外链才渲染成可点击按钮，其它按纯文本
     if (ch === "[") {
       const match = /^\[([^\]]+)\]\(([^)\s]+)\)/.exec(text.slice(i));
-      if (match) {
+      if (match && /^https?:\/\//i.test(match[2])) {
         flush();
         const [, label, url] = match;
         nodes.push(

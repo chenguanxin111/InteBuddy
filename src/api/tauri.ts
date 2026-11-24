@@ -6,6 +6,7 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AnnotationRow,
   BriefSettings,
+  ChatAttachmentPayload,
   ChatDeltaEvent,
   ChatDoneEvent,
   ChatErrorEvent,
@@ -18,6 +19,7 @@ import type {
   RefineWatchlistResult,
   StoredChatMessage,
   StreamChatContext,
+  StreamTurnReceipt,
   Watchlist,
   WatchlistBatchResult,
   WatchlistItem,
@@ -276,10 +278,24 @@ export type StreamChatTurnArgs = {
   text: string;
   context: StreamChatContext[];
   activeViewContext: string | null;
+  /** 重新生成时跳过写库，避免重复用户消息 */
+  skipSaveUser?: boolean;
+  /** 普通对话附件：图片走多模态，文档提取文本后作为上下文 */
+  attachments?: ChatAttachmentPayload[];
 };
 
 export const streamChatTurn = (args: StreamChatTurnArgs) =>
-  invoke<number | null>("stream_chat_turn", args);
+  invoke<StreamTurnReceipt>("stream_chat_turn", args);
+
+/** 重新生成前：删除该会话最后一条 assistant 及其之后的旧回复 */
+export const deleteTrailingAssistant = (sessionId: number) =>
+  invoke<number>("delete_trailing_assistant", { sessionId });
+/** 草稿确认后清空库里的草稿，避免重载后复活 */
+export const clearChatMessageDraft = (messageId: number) =>
+  invoke<boolean>("clear_chat_message_draft", { messageId });
+/** 放弃草稿时同步删除该条消息 */
+export const deleteChatMessage = (messageId: number) =>
+  invoke<boolean>("delete_chat_message", { messageId });
 
 export const listenChatStep = (handler: (payload: ChatStepEvent) => void) =>
   listen<ChatStepEvent>("chat://step", (event) => handler(event.payload));

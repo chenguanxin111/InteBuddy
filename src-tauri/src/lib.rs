@@ -735,7 +735,7 @@ async fn chat_turn(
         )
     };
 
-    let mut result = llm::chat_turn(&cfg, text.trim(), &briefs, &context, &available).await?;
+    let mut result = llm::chat_turn(&cfg, text.trim(), &briefs, &context, &available, &[]).await?;
 
     // 校验 update 指向的任务确实存在，否则按新建处理
     if result.mode == "plan" {
@@ -789,6 +789,27 @@ fn delete_chat_session(state: State<'_, AppState>, session_id: i64) -> Result<bo
     chat::delete_session(&conn, session_id).map_err(|e| e.to_string())
 }
 
+/// 重新生成前调用：删除该会话最后一条 assistant 及其之后的消息，避免旧回答残留在库中
+#[tauri::command]
+fn delete_trailing_assistant(state: State<'_, AppState>, session_id: i64) -> Result<usize, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    chat::delete_trailing_assistant(&conn, session_id).map_err(|e| e.to_string())
+}
+
+/// 任务草稿确认后清空持久化草稿，避免重开软件或切换会话后草稿卡复活
+#[tauri::command]
+fn clear_chat_message_draft(state: State<'_, AppState>, message_id: i64) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    chat::clear_message_draft(&conn, message_id).map_err(|e| e.to_string())
+}
+
+/// 任务草稿被放弃时同步删除该条消息
+#[tauri::command]
+fn delete_chat_message(state: State<'_, AppState>, message_id: i64) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    chat::delete_message(&conn, message_id).map_err(|e| e.to_string())
+}
+
 /// 触发停止生成：向对应 requestId 发送取消信号
 #[tauri::command]
 fn stop_chat_stream(state: State<'_, AppState>, request_id: String) -> Result<bool, String> {
@@ -836,6 +857,112 @@ impl StreamContext {
     }
 }
 
+/// 对话附件：图片走多模态 data URL，文档/表格提取纯文本后作为普通上下文。
+/// base64 只在内存中使用，绝不写进数据库。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatAttachment {
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    ext: String,
+    #[serde(default)]
+    is_image: bool,
+    #[serde(default)]
+    image_data_url: Option<String>,
+    #[serde(default)]
+    file_base64: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// 单个文档挂进对话的最大字符数
+const MAX_ATTACHMENT_CHARS: usize = 6000;
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let total = text.chars().count();
+    let mut out: String = text.chars().take(max).collect();
+    if total > max {
+        out.push_str("\n…（内容已截断）");
+    }
+    out
+}
+
+fn extract_attachment_text(file: &ChatAttachment) -> String {
+    if let Some(text) = file.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        return text.to_string();
+    }
+    let Some(b64) = file.file_base64.as_deref() else {
+        return String::new();
+    };
+    use base64::Engine;
+    let bytes = match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+        Ok(bytes) => bytes,
+        Err(e) => return format!("（附件 base64 解码失败：{e}）"),
+    };
+    match tools::doc_reader::parse_document(&file.file_name, &bytes) {
+        Ok(doc) => doc.text,
+        Err(e) => format!("（附件解析失败：{e}）"),
+    }
+}
+
+/// 把附件拆成「文件文本上下文」与「图片 data URL」两条通道
+fn attachment_payloads(attachments: &[ChatAttachment]) -> (Vec<StreamContext>, Option<String>) {
+    let mut contexts = Vec::new();
+    let mut image_url = None;
+
+    for file in attachments {
+        let name = if file.file_name.trim().is_empty() {
+            "附件"
+        } else {
+            file.file_name.trim()
+        };
+        let is_image = file.is_image
+            || file.image_data_url.is_some()
+            || matches!(
+                file.ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png"
+            );
+
+        if is_image {
+            if image_url.is_none() {
+                image_url = file.image_data_url.clone();
+            }
+            // 只记文件名，不存 base64
+            contexts.push(StreamContext {
+                id: None,
+                kind: "file".to_string(),
+                title: name.to_string(),
+                content: "[图片附件] 用户随本条消息上传的图片，请结合图片内容回答。".to_string(),
+                meta: None,
+            });
+            continue;
+        }
+
+        let text = extract_attachment_text(file);
+        if text.trim().is_empty() {
+            continue;
+        }
+        contexts.push(StreamContext {
+            id: None,
+            kind: "file".to_string(),
+            title: name.to_string(),
+            content: truncate_chars(text.trim(), MAX_ATTACHMENT_CHARS),
+            meta: None,
+        });
+    }
+
+    (contexts, image_url)
+}
+
+/// 一轮流式对话的回执：明确区分会话 id 与新消息 id，避免前端把 messageId 当 sessionId
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTurnReceipt {
+    pub session_id: i64,
+    pub message_id: Option<i64>,
+}
+
 #[tauri::command]
 async fn stream_chat_turn(
     app: tauri::AppHandle,
@@ -845,7 +972,9 @@ async fn stream_chat_turn(
     text: String,
     context: Vec<StreamContext>,
     active_view_context: Option<String>,
-) -> Result<Option<i64>, String> {
+    skip_save_user: Option<bool>,
+    attachments: Option<Vec<ChatAttachment>>,
+) -> Result<StreamTurnReceipt, String> {
     let text = text.trim().to_string();
     if text.is_empty() {
         return Err("请先输入内容".to_string());
@@ -862,6 +991,8 @@ async fn stream_chat_turn(
         text,
         context,
         active_view_context,
+        skip_save_user.unwrap_or(false),
+        attachments.unwrap_or_default(),
     )
     .await;
 
@@ -880,9 +1011,25 @@ async fn run_stream_turn(
     session_id: Option<i64>,
     request_id: String,
     text: String,
-    context: Vec<StreamContext>,
+    mut context: Vec<StreamContext>,
     active_view_context: Option<String>,
-) -> Result<Option<i64>, String> {
+    skip_save_user: bool,
+    attachments: Vec<ChatAttachment>,
+) -> Result<StreamTurnReceipt, String> {
+    // 附件：文档正文并入显式上下文，图片 data URL 单独走多模态通道
+    let (mut file_contexts, image_data_url) = attachment_payloads(&attachments);
+    if !file_contexts.is_empty() {
+        context.append(&mut file_contexts);
+    }
+    if image_data_url.is_some() {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        if !settings::llm_supports_vision(&conn) {
+            return Err(
+                "当前模型未开启视觉识图，请到设置页开启视觉能力后再发图片提问".to_string()
+            );
+        }
+    }
+
     // 1) 会话、历史与配置（历史要在写入本轮用户消息之前取）
     let (session_id, history, cfg, briefs, available) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
@@ -891,21 +1038,24 @@ async fn run_stream_turn(
             _ => chat::create_session(&conn, None).map_err(|e| e.to_string())?,
         };
         let history = chat::recent_messages(&conn, sid, 12).map_err(|e| e.to_string())?;
-        let contexts_json = if context.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&context).map_err(|e| e.to_string())?)
-        };
-        chat::append_message(
-            &conn,
-            sid,
-            "user",
-            &text,
-            contexts_json.as_deref(),
-            None,
-            None,
-        )
-        .map_err(|e| e.to_string())?;
+        // 重新生成时用户消息已存在，跳过重复写库
+        if !skip_save_user {
+            let contexts_json = if context.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&context).map_err(|e| e.to_string())?)
+            };
+            chat::append_message(
+                &conn,
+                sid,
+                "user",
+                &text,
+                contexts_json.as_deref(),
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        }
         (
             sid,
             history,
@@ -956,7 +1106,8 @@ async fn run_stream_turn(
         "running",
     );
 
-    // 3) 意图判断：挂载了原句或单条情报（深挖/加入对话）时一律按普通问答处理
+    // 3) 意图判断：只有“引用原句/单条情报”才强制普通问答；
+    //    附件（截图、文档）不阻断任务修改，否则用户贴一张编辑页截图就没法让 Agent 改任务了
     let has_attached = context
         .iter()
         .any(|c| c.kind == "quote" || c.kind == "item");
@@ -986,8 +1137,26 @@ async fn run_stream_turn(
             "正在解析监控任务草稿",
             "running",
         );
-        let plan_context: Vec<llm::ChatContext> =
+        let mut plan_context: Vec<llm::ChatContext> =
             context.iter().map(StreamContext::to_chat_context).collect();
+        // 把当前阅读视角也带进规划：用户正开着某个任务简报说“改成 00:30”时可直接锁定 taskId
+        if let Some(view) = active_view_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|view| !view.is_empty())
+        {
+            plan_context.push(llm::ChatContext {
+                kind: "view".to_string(),
+                title: "当前阅读视角".to_string(),
+                content: view.to_string(),
+            });
+        }
+        // 带上最近 6 轮历史：用户只说“把时间改成 0:15”时也能认出上一轮聊的是哪个任务
+        let plan_history: Vec<(String, String)> = history
+            .iter()
+            .skip(history.len().saturating_sub(6))
+            .map(|turn| (turn.role.clone(), turn.content.clone()))
+            .collect();
 
         let plan_result = tokio::select! {
             _ = &mut rx => {
@@ -1012,9 +1181,12 @@ async fn run_stream_turn(
                         "plan": serde_json::Value::Null,
                     }),
                 );
-                return Ok(None);
+                return Ok(StreamTurnReceipt {
+                    session_id,
+                    message_id: None,
+                });
             }
-            res = llm::chat_turn(&cfg, &text, &briefs, &plan_context, &available) => res,
+            res = llm::chat_turn(&cfg, &text, &briefs, &plan_context, &available, &plan_history) => res,
         };
 
         match plan_result {
@@ -1099,7 +1271,10 @@ async fn run_stream_turn(
                         "plan": plan,
                     }),
                 );
-                return Ok(Some(message_id));
+                return Ok(StreamTurnReceipt {
+                    session_id,
+                    message_id: Some(message_id),
+                });
             }
             Ok(_) => {
                 // 模型判断并非建任务：退回普通回答，避免功能误判
@@ -1162,6 +1337,7 @@ async fn run_stream_turn(
         &system,
         &history_pairs,
         &text,
+        image_data_url.as_deref(),
         move |delta| {
             let _ = delta_app.emit(
                 "chat://delta",
@@ -1227,7 +1403,10 @@ async fn run_stream_turn(
                     "plan": serde_json::Value::Null,
                 }),
             );
-            Ok(message_id)
+            Ok(StreamTurnReceipt {
+                session_id,
+                message_id,
+            })
         }
         Err(e) => {
             logging::warn(&format!("chat 流式失败 request={request_id}: {e}"));
@@ -1277,7 +1456,7 @@ fn build_chat_system(active_view_context: &Option<String>, context: &[StreamCont
     let contexts_json = serde_json::to_string(context).unwrap_or_else(|_| "[]".to_string());
     let empty_hint = if context.is_empty() {
         "（本轮没有额外挂载条目上下文：请直接基于“当前阅读视角”和用户问题作答，\
-         不要回答“没有收到上下文/上下文为空”，也不要要求用户重新提供材料；\
+         绝对不要回答“没有收到上下文/没有读取到挂载的上下文/上下文为空”，也不要要求用户重新提供材料；\
          确实缺少关键信息时，只追问真正必要的那一项。）"
     } else {
         "（以上为用户显式挂载的条目上下文，引用时请写明标题与来源。）"
@@ -1288,7 +1467,15 @@ fn build_chat_system(active_view_context: &Option<String>, context: &[StreamCont
          1. 使用清晰的 Markdown 排版（小标题、要点列表、**加粗重点**）。\n\
          2. 严禁编造事实；上下文没有的信息要明确说明未提供。\n\
          3. 引用具体条目时写明来源标题。\n\
-         4. 涉及横向对比、多条目的数据罗列时，使用标准 Markdown 表格（表头 + |---| 分隔行）。\n\n\
+         4. 涉及横向对比、多条目的数据罗列时，使用标准 Markdown 表格（表头 + |---| 分隔行）。\n\
+         5. “当前阅读视角”仅用于回答用户问及“当前/今天/第几条/这个清单”等指代问题；\
+         如果用户提出的是一个全新话题或新要求，直接正常回答或引导，不要硬扯阅读视角，\
+         也绝不要声称“没有读取到挂载的上下文”。\n\
+         6. 当前处于纯文本对话模式，你没有直接修改数据库、修改任务时间/频率/配置或执行系统操作的权限。\
+         绝对禁止编造并声称“已为你修改、已改为 XX、已保存、已暂停”等未实际发生的操作。\
+         如果用户要求修改某个任务的时间、频率或配置，而本轮没有进入任务草稿卡片流程，\
+         必须如实说明本次回答不会直接改动配置，并提醒用户：在左侧任务上点编辑，\
+         或明确说出任务名称以生成修改草稿卡。\n\n\
          当前阅读视角：{}\n\
          用户挂载上下文（JSON）：{}\n{}",
         active_view_context.as_deref().unwrap_or("无"),
@@ -1310,7 +1497,7 @@ fn preview(text: &str, max: usize) -> String {
 /// 是否明确表达建/改监控任务意图（仅在没有原句或单条情报上下文时才会被调用）
 fn looks_like_task_intent(text: &str) -> bool {
     // 明确的任务动作词：命中即为任务意图
-    const ACTIONS: [&str; 10] = [
+    const ACTIONS: [&str; 16] = [
         "新建任务",
         "创建任务",
         "修改任务",
@@ -1321,20 +1508,48 @@ fn looks_like_task_intent(text: &str) -> bool {
         "改频率",
         "帮我盯",
         "帮我监控",
+        "帮我建",
+        "帮我创建",
+        "帮我追踪",
+        "帮我关注",
+        "建一个",
+        "创建一个",
+    ];
+    // 修改动作 + 修改对象：用户要求改时间/频率/配置时也应进入草稿流程
+    const EDIT_VERBS: [&str; 6] = ["改成", "改到", "改为", "调整为", "修改", "换到"];
+    const EDIT_TARGETS: [&str; 10] = [
+        "时间", "几点", "点钟", "分", "频率", "关键词", "屏蔽", "信源", "每天", "每周",
     ];
     // 宽泛词：必须与频率/规则词同时出现才算任务意图
-    const BROAD: [&str; 4] = ["关注", "追踪", "提醒", "推送"];
-    const RULES: [&str; 10] = [
-        "每天", "每周", "每日", "定时", "几点", "早上", "晚上", "频率", "别推", "不要推",
+    const BROAD: [&str; 8] = ["关注", "追踪", "提醒", "推送", "订阅", "日报", "周报", "监控"];
+    const RULES: [&str; 13] = [
+        "每天",
+        "每周",
+        "每日",
+        "定时",
+        "几点",
+        "早上",
+        "晚上",
+        "频率",
+        "别推",
+        "不要推",
+        "最新进展",
+        "动态",
+        "行业",
     ];
 
     let lower = text.to_lowercase();
     if ACTIONS.iter().any(|word| lower.contains(word)) {
         return true;
     }
-    // 明显提问语气（如“今天第几条有什么值得关注的”）不劫持为建任务
+    // 明显提问语气（如“还是9点啊，你刚才修改成功了吗”）不劫持为建任务
     if is_question_like(&lower) {
         return false;
+    }
+    let edit_verb = EDIT_VERBS.iter().any(|word| lower.contains(word));
+    let edit_target = EDIT_TARGETS.iter().any(|word| lower.contains(word)) || has_clock_time(&lower);
+    if edit_verb && edit_target {
+        return true;
     }
     let broad = BROAD.iter().any(|word| lower.contains(word));
     let rule = RULES.iter().any(|word| lower.contains(word));
@@ -1345,6 +1560,17 @@ fn looks_like_task_intent(text: &str) -> bool {
 fn is_question_like(lower: &str) -> bool {
     const MARKERS: [&str; 7] = ["?", "？", "什么", "怎么", "为什么", "哪", "吗"];
     MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// 检测 0:15 / 8:30 / 08:30 这类冒号时间格式，用于识别“把时间改成 0:15”
+fn has_clock_time(lower: &str) -> bool {
+    let chars: Vec<char> = lower.chars().collect();
+    chars.windows(4).any(|window| {
+        window[0].is_ascii_digit()
+            && window[1] == ':'
+            && window[2].is_ascii_digit()
+            && window[3].is_ascii_digit()
+    })
 }
 
 #[tauri::command]
@@ -2225,6 +2451,9 @@ pub fn run() {
             create_chat_session,
             get_chat_messages,
             delete_chat_session,
+            delete_trailing_assistant,
+            clear_chat_message_draft,
+            delete_chat_message,
             stop_chat_stream,
             stream_chat_turn,
             run_task_now,
@@ -2320,5 +2549,31 @@ mod tests {
         assert!(!looks_like_task_intent("为什么每天都有这么多推送？"));
         // 纯频率词没有任务动作也不触发
         assert!(!looks_like_task_intent("我每天早上八点起床"));
+    }
+
+    #[test]
+    fn natural_task_requests_are_detected() {
+        // 自然语言的新任务要求：应进入任务草稿规划
+        assert!(looks_like_task_intent("我想关注固态电池最新进展"));
+        assert!(looks_like_task_intent("帮我建一个看游戏行业动态的日报"));
+        assert!(looks_like_task_intent("帮我追踪一下 AI 芯片动态"));
+        assert!(looks_like_task_intent("创建一个每周推送的行业周报"));
+        // 疑问句仍然不被劫持
+        assert!(!looks_like_task_intent("今天第 2 条有什么值得关注的"));
+        assert!(!looks_like_task_intent("这个清单里有哪些 P0？"));
+        assert!(!looks_like_task_intent("你的日报是怎么生成的？"));
+    }
+
+    #[test]
+    fn task_edit_requests_are_detected() {
+        // 修改时间/频率/配置 → 应进入任务草稿卡
+        assert!(looks_like_task_intent("你把时间改成0:15分，我测试一下"));
+        assert!(looks_like_task_intent("把存储芯片动向的推送时间改为 00:15"));
+        assert!(looks_like_task_intent("频率调整为每周"));
+        assert!(looks_like_task_intent("把关键词换到固态电池"));
+        // 纯疑问句不劫持
+        assert!(!looks_like_task_intent("还是9点啊，你刚才修改成功了吗"));
+        assert!(!looks_like_task_intent("还是9点啊，你刚才修改成功了吗？"));
+        assert!(!looks_like_task_intent("为什么时间还是 9 点？"));
     }
 }

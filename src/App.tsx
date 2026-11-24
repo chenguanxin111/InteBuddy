@@ -34,6 +34,9 @@ import {
   listChatSessions,
   getChatMessages,
   deleteChatSession,
+  deleteTrailingAssistant,
+  clearChatMessageDraft,
+  deleteChatMessage,
   streamChatTurn,
   stopChatStream,
   listenChatStep,
@@ -46,6 +49,7 @@ import type {
   BriefItem,
   BriefSummary,
   BriefView,
+  ChatAttachmentPayload,
   ChatContext,
   ChatMessage,
   ChatSessionRow,
@@ -100,7 +104,9 @@ function truncateText(text: string, max: number): string {
 
 /** 把后端持久化消息还原成界面消息 */
 function messageFromRow(row: StoredChatMessage): ChatMessage {
-  const contextsRaw = parseJson<{ kind: string; title: string }[]>(row.contextsJson);
+  const contextsRaw = parseJson<StreamChatContext[]>(row.contextsJson);
+  // 兼容旧数据：历史版本曾把“当前阅读视角”塞进显式上下文，重载后不应再显示成假胶囊
+  const explicitContexts = contextsRaw?.filter((item) => item.kind !== "view");
   const plan = parseJson<PlanResult>(row.draftJson);
   const message: ChatMessage = {
     // 负数 id 避免与本轮临时自增 id 冲突
@@ -108,9 +114,11 @@ function messageFromRow(row: StoredChatMessage): ChatMessage {
     messageId: row.id,
     role: row.role,
     text: row.content,
-    contexts: contextsRaw?.map(
+    contexts: explicitContexts?.map(
       (item) => `${CONTEXT_LABEL[item.kind] ?? "上下文"} · ${item.title}`
     ),
+    // 完整 StreamChatContext 一并还原，历史会话里点重新生成不会丢上下文
+    contextPayload: explicitContexts?.length ? explicitContexts : undefined,
     steps: parseJson<ChatStepView[]>(row.stepsJson) ?? undefined,
   };
   if (plan && row.role === "assistant") {
@@ -144,7 +152,11 @@ export default function App() {
   const [sessions, setSessions] = useState<ChatSessionRow[]>([]);
   const [sessionId, setSessionId] = useState<number | null>(null);
   const [streaming, setStreaming] = useState(false);
-  const streamRef = useRef<{ requestId: string; assistantId: number } | null>(null);
+  const streamRef = useRef<{
+    requestId: string;
+    assistantId: number;
+    stopped?: boolean;
+  } | null>(null);
 
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [watchlists, setWatchlists] = useState<Watchlist[]>([]);
@@ -259,7 +271,19 @@ export default function App() {
     }
   }
 
+  /** 切会话/新建前中止旧流，避免旧流事件串写进新会话 */
+  function abortActiveStream() {
+    const active = streamRef.current;
+    if (!active) return;
+    console.info(`[chat] 中止旧流 request=${active.requestId}`);
+    void stopChatStream(active.requestId);
+    streamRef.current = null;
+    setStreaming(false);
+    setSending(false);
+  }
+
   async function loadSession(id: number) {
+    abortActiveStream();
     try {
       const rows = await getChatMessages(id);
       const restored = rows.map(messageFromRow);
@@ -580,40 +604,63 @@ export default function App() {
   }
 
   /**
-   * 当前阅读视角的紧凑上下文。
-   * 没有显式挂载条目时自动带上，保证“当前视角：今日简报”不是空标签。
+   * 当前阅读视角：只作为 activeViewContext 专用参数提交，绝不混入显式挂载的 context。
+   * 没有可读内容时返回 null，底部也不再显示视角标签。
    */
-  function buildViewContext(): StreamChatContext | null {
+  function buildActiveViewContext(): { label: string; content: string } | null {
     if (workspace === "brief" && brief) {
+      const items = brief.sections.flatMap((section) => section.items);
       const lines = [
-        `简报：${brief.taskName || "今日简报"}（${brief.createdAt}）`,
-        ...brief.keyPoints.slice(0, 8).map((point) => `· ${point}`),
-        ...brief.sections.flatMap((section) =>
-          section.items
-            .slice(0, 5)
-            .map((item) => `· [${section.topic}] ${item.title} | ${item.source} | ${item.url}`)
-        ),
+        `简报：${brief.taskName || "今日简报"}`,
+        // 当前正开着某个任务简报时明确任务 ID，便于 Agent 直接生成 update 草稿
+        ...(selection.kind === "task" && brief.taskId != null
+          ? [`任务 ID：${brief.taskId}`]
+          : []),
+        `生成时间：${brief.createdAt}`,
+        ...(brief.keyPoints.length
+          ? ["要点：", ...brief.keyPoints.map((point) => `· ${point}`)]
+          : []),
+        ...(items.length
+          ? [
+              "条目：",
+              ...items.map((item, index) => {
+                const summary = truncateText(item.summary.replace(/\s+/g, " ").trim(), 100);
+                return `第 ${index + 1} 条：${item.title}｜来源：${item.source}${
+                  summary ? `｜${summary}` : ""
+                }`;
+              }),
+            ]
+          : []),
       ];
       return {
-        kind: "view",
-        title: brief.taskName || "今日简报",
-        content: truncateText(lines.join("\n"), 2400),
+        label:
+          selection.kind === "task"
+            ? selectedTask?.name ?? brief.taskName ?? "任务简报"
+            : "今日简报",
+        content: truncateText(lines.join("\n"), 4000),
       };
     }
     if (workspace === "watchlist" && selectedWatchlist) {
-      const p0 = watchlistItems.filter((item) => item.priority === "P0").slice(0, 20);
+      const count = (priority: WatchlistItem["priority"]) =>
+        watchlistItems.filter((item) => item.priority === priority).length;
+      const rank: Record<WatchlistItem["priority"], number> = { P0: 0, P1: 1, P2: 2 };
+      const top = [...watchlistItems]
+        .sort((a, b) => rank[a.priority] - rank[b.priority])
+        .slice(0, 20);
       const lines = [
-        `清单：${selectedWatchlist.name}`,
-        `共 ${watchlistItems.length} 项，P0 ${watchlistItems.filter((i) => i.priority === "P0").length} 项`,
-        ...p0.map(
-          (item) =>
-            `· [P0] ${item.name}${item.level ? `（${item.level}）` : ""}${item.estimatedWindow ? ` · ${item.estimatedWindow}` : ""}`
-        ),
+        `追踪清单：${selectedWatchlist.name}`,
+        `共 ${watchlistItems.length} 项（P0 ${count("P0")} / P1 ${count("P1")} / P2 ${count("P2")}）`,
+        ...top.map((item, index) => {
+          const eta =
+            item.exactDeadline ??
+            item.estimatedWindow ??
+            (item.estimatedMonth ? `预计 ${item.estimatedMonth} 月` : "待定");
+          return `第 ${index + 1} 条：${item.name}｜${item.priority}｜${item.state || "待核验"}｜${eta}`;
+        }),
       ];
       return {
-        kind: "view",
-        title: `追踪清单 · ${selectedWatchlist.name}`,
-        content: truncateText(lines.join("\n"), 2000),
+        label: selectedWatchlist.name,
+        content: truncateText(lines.join("\n"), 3600),
       };
     }
     return null;
@@ -630,9 +677,29 @@ export default function App() {
     addContext("task", `追踪清单 · ${selectedWatchlist.name}`, content);
   }
 
-  /** 对话栏：文件随一句话发送 → 解析并生成追踪计划草稿卡 */
-  async function handleFilesAttached(files: import("./api/fileReader").PreparedFile[], text: string) {
+  /** 对话栏：附件默认按普通对话处理；只有明确选择导入或说出导入指令才解析竞赛清单 */
+  async function handleFilesAttached(
+    files: import("./api/fileReader").PreparedFile[],
+    text: string,
+    mode: "chat" | "watchlist"
+  ) {
     if (sending) return;
+    if (mode === "chat") {
+      setChatOpen(true);
+      await runStreamTurn(text.trim() || "请看看我上传的附件，并结合提问回答。", [], {
+        labels: files.map((file) => `📎 ${file.fileName}`),
+        attachments: files.map((file) => ({
+          fileName: file.fileName,
+          ext: file.ext,
+          isImage: file.isImage,
+          imageDataUrl: file.imageDataUrl,
+          fileBase64: file.fileBase64,
+          text: file.text,
+        })),
+      });
+      return;
+    }
+
     const background = text.trim();
     const labels = files.map((f) => `📎 ${f.fileName}`);
     // 每次只解析一个清单文件：多传时明确告知，避免静默丢弃后面的文件
@@ -816,11 +883,17 @@ export default function App() {
   async function runStreamTurn(
     text: string,
     context: StreamChatContext[],
-    options?: { addUser?: boolean; labels?: string[] }
+    options?: {
+      addUser?: boolean;
+      labels?: string[];
+      skipSaveUser?: boolean;
+      attachments?: ChatAttachmentPayload[];
+    }
   ) {
     if (sending || streaming) return;
     const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const assistantId = nextId();
+    const activeView = buildActiveViewContext();
     if (options?.addUser !== false) {
       setMessages((current) => [
         ...current,
@@ -835,18 +908,23 @@ export default function App() {
     setStreaming(true);
     setSending(true);
     console.info(
-      `[chat] 流式开始 request=${requestId} session=${sessionId ?? "新会话"} 上下文=${context.length}`,
+      `[chat] 流式开始 request=${requestId} session=${sessionId ?? "新会话"} 上下文=${
+        context.length
+      } 视角=${activeView?.label ?? "无"} 跳过写用户消息=${options?.skipSaveUser === true}`,
       context.map((item) => `${item.kind}/${item.title}/${item.content.length}字`)
     );
     try {
-      const createdSessionId = await streamChatTurn({
+      const receipt = await streamChatTurn({
         sessionId,
         requestId,
         text,
         context,
-        activeViewContext: viewLabel,
+        activeViewContext: activeView?.content ?? null,
+        skipSaveUser: options?.skipSaveUser ?? false,
+        attachments: options?.attachments,
       });
-      if (createdSessionId != null) setSessionId(createdSessionId);
+      // 只认回执里的 sessionId，绝不能把 messageId 当成会话 id
+      if (receipt?.sessionId != null) setSessionId(receipt.sessionId);
     } catch (e) {
       console.error(`[chat] 流式失败 request=${requestId}`, e);
       setMessages((current) =>
@@ -862,37 +940,60 @@ export default function App() {
           message.id === assistantId ? { ...message, streaming: false } : message
         )
       );
-      if (streamRef.current?.requestId === requestId) streamRef.current = null;
-      setStreaming(false);
-      setSending(false);
+      // 只有仍是当前流时才复位全局状态，避免旧流收尾把新流的状态清掉
+      if (streamRef.current?.requestId === requestId) {
+        streamRef.current = null;
+        setStreaming(false);
+        setSending(false);
+      }
       void refreshSessions();
     }
   }
 
-  /** 停止生成：立即恢复输入，后端随后中断流 */
+  /** 停止生成：立即恢复输入，保留 streamRef 等后端收尾事件回来 */
   function stopGenerating() {
     const active = streamRef.current;
-    if (!active) return;
+    if (!active || active.stopped) return;
+    streamRef.current = { ...active, stopped: true };
     void stopChatStream(active.requestId);
-    setMessages((current) =>
-      current.map((message) =>
+    setMessages((current) => {
+      const target = current.find((message) => message.id === active.assistantId);
+      if (!target) return current;
+      // 停止时还没产出任何内容：立刻删掉空占位，避免留下空白“情报官”行
+      if (!target.text.trim()) {
+        return current.filter((message) => message.id !== active.assistantId);
+      }
+      return current.map((message) =>
         message.id === active.assistantId ? { ...message, streaming: false } : message
-      )
-    );
-    streamRef.current = null;
+      );
+    });
     setStreaming(false);
     setSending(false);
-    void refreshSessions();
   }
-  function regenerate() {
+
+  async function regenerate() {
     if (sending || streaming) return;
     const lastUser = [...messages].reverse().find((m) => m.role === "user" && m.text.trim());
     if (!lastUser) return;
+
+    // 先清掉库里上一轮失败或旧的 assistant 回复，避免界面与库中出现重复
+    if (sessionId != null) {
+      try {
+        await deleteTrailingAssistant(sessionId);
+      } catch (e) {
+        console.warn("[chat] 清理旧回复失败", e);
+      }
+    }
     setMessages((current) => {
       const index = current.findIndex((m) => m.id === lastUser.id);
       return index >= 0 ? current.slice(0, index + 1) : current;
     });
-    void runStreamTurn(lastUser.text, lastUser.contextPayload ?? []);
+    // 用户气泡已在界面上保留，库里也不再重复写用户消息
+    await runStreamTurn(lastUser.text, lastUser.contextPayload ?? [], {
+      addUser: false,
+      labels: lastUser.contexts,
+      skipSaveUser: true,
+    });
   }
 
   async function send() {
@@ -911,16 +1012,10 @@ export default function App() {
       content,
     }));
 
-    // 没有显式挂载条目时，把当前阅读视角的紧凑内容一并带上，
-    // 避免出现“底部显示当前视角：今日简报”但模型收到空上下文的割裂感。
-    const autoView = contextPayload.length === 0 ? buildViewContext() : null;
-    const outgoingContext = autoView ? [autoView] : contextPayload;
-    const outgoingLabels = autoView
-      ? [...contextLabels, `阅读视角 · ${autoView.title}`]
-      : contextLabels;
+    // 显式挂载只包含用户主动加入的条目；当前阅读视角走 activeViewContext 专用通道
     console.info(
-      `[chat] 发送 session=${sessionId ?? "新会话"} 文本=${text.length}字 上下文=${outgoingContext.length}`,
-      outgoingContext.map((item) => `${item.kind}/${item.title}/${item.content.length}字`)
+      `[chat] 发送 session=${sessionId ?? "新会话"} 文本=${text.length}字 显式上下文=${contextPayload.length}`,
+      contextPayload.map((item) => `${item.kind}/${item.title}/${item.content.length}字`)
     );
 
     const refineTarget =
@@ -1038,7 +1133,7 @@ export default function App() {
 
     // 普通问答：统一走 SSE 流式
     setChatContext([]);
-    await runStreamTurn(text, outgoingContext, { labels: outgoingLabels });
+    await runStreamTurn(text, contextPayload, { labels: contextLabels });
   }
 
   function patchDraft(messageId: number, patch: Partial<Draft>) {
@@ -1073,6 +1168,12 @@ export default function App() {
         setWorkspace("brief");
         void loadBrief({ kind: "task", taskId: task.id });
       }
+      // 已确认的草稿同步落库，避免重开软件或切换会话后草稿卡复活成待确认
+      if (message.messageId != null) {
+        await clearChatMessageDraft(message.messageId).catch((e) =>
+          console.warn("[chat] 清理已确认草稿失败", e)
+        );
+      }
       await refreshAll();
     } catch (e) {
       setMessages((current) => [
@@ -1083,11 +1184,19 @@ export default function App() {
   }
 
   function discardDraft(messageId: number) {
+    const target = messages.find((message) => message.id === messageId);
     if (refineTargetId === messageId) setRefineTargetId(null);
     setMessages((current) => current.filter((message) => message.id !== messageId));
+    // 放弃草稿：库里同步删掉这条消息，避免重载后复活
+    if (target?.messageId != null) {
+      void deleteChatMessage(target.messageId).catch((e) =>
+        console.warn("[chat] 删除已放弃草稿失败", e)
+      );
+    }
   }
 
   function startNewConversation() {
+    abortActiveStream();
     setMessages([welcomeMessage()]);
     setSessionId(null);
     setExpandedId(null);
@@ -1233,20 +1342,8 @@ export default function App() {
     ? Math.min(420, Math.round(viewportWidth * 0.92))
     : chatWidth;
   const sessionTitle = sessions.find((session) => session.id === sessionId)?.title ?? "新对话";
-  const viewLabel =
-    workspace === "brief"
-      ? selection.kind === "task"
-        ? selectedTask?.name ?? "任务简报"
-        : "今日简报"
-      : workspace === "watchlist"
-        ? selectedWatchlist
-          ? `追踪清单 · ${selectedWatchlist.name}`
-          : "追踪清单"
-        : workspace === "items"
-          ? "情报库"
-          : workspace === "memory"
-            ? "偏好记忆"
-            : "设置";
+  // 没有可提交的阅读视角（无简报、情报库、记忆、设置页）时传 null，底部隐藏视角标签
+  const viewLabel = buildActiveViewContext()?.label ?? null;
 
   return (
     <div className={`app${viewportWidth < 1000 ? " narrow" : ""}`}>
@@ -1383,7 +1480,7 @@ export default function App() {
             requestAnimationFrame(() => composerRef.current?.focus());
           }}
           onDiscardDraft={discardDraft}
-          onFilesAttached={(files, text) => void handleFilesAttached(files, text)}
+          onFilesAttached={(files, text, mode) => void handleFilesAttached(files, text, mode)}
           onPatchWatchlistItem={patchWatchlistItem}
           onRemoveWatchlistItem={removeWatchlistItem}
           onRenameWatchlistDraft={renameWatchlistDraft}

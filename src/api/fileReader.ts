@@ -7,7 +7,7 @@ export const MAX_FILE_SIZE = 10 * 1024 * 1024;
 export const SUPPORTED_EXTENSIONS = ["xlsx", "xls", "csv", "md", "txt", "docx", "pdf", "jpg", "jpeg", "png"];
 
 export const VISION_DISABLED_MESSAGE =
-  "当前配置的模型未开启视觉输入，暂不支持直接读取图片；请在设置中的模型服务里切换支持视觉的模型并勾选支持视觉输入，或改传 Excel、CSV、PDF、Word 或文本文件。";
+  "当前模型未开启视觉识图，请到设置页开启视觉能力后再发图片提问（也可以在设置里切换支持视觉的模型，或改传 Excel、CSV、PDF、Word、文本文件）。";
 
 export type PreparedFile = {
   fileName: string;
