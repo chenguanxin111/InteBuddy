@@ -52,6 +52,7 @@ import type {
   ChatAttachmentPayload,
   ChatContext,
   ChatMessage,
+  ChatParentItem,
   ChatSessionRow,
   ChatStepView,
   Draft,
@@ -72,7 +73,6 @@ import type {
 import { CONTEXT_LABEL, SOURCE_LABEL } from "./types";
 import Sidebar from "./components/Sidebar";
 import ChatPanel from "./components/ChatPanel";
-import DeepDiveDrawer from "./components/DeepDiveDrawer";
 import CommentModal from "./components/CommentModal";
 import TaskEditorModal from "./components/TaskEditorModal";
 import BriefWorkspace from "./views/BriefView";
@@ -190,7 +190,6 @@ export default function App() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
 
-  const [diveItem, setDiveItem] = useState<BriefItem | null>(null);
   const [commentTarget, setCommentTarget] = useState<{
     item: BriefItem;
     quote: string;
@@ -565,13 +564,39 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  function addContext(kind: ChatContext["kind"], title: string, content: string) {
+  function addContext(
+    kind: ChatContext["kind"],
+    title: string,
+    content: string,
+    extra?: { parentItem?: ChatParentItem; selectedQuote?: string }
+  ) {
     setChatOpen(true);
     console.info(`[chat] 挂载上下文 kind=${kind} title=${title} 长度=${content.length}字`);
     setChatContext((current) => {
-      if (current.some((item) => item.kind === kind && item.title === title)) return current;
-      return [...current, { id: nextId(), kind, title, content }].slice(-6);
+      const duplicated = current.some(
+        (item) =>
+          item.kind === kind &&
+          item.title === title &&
+          (item.selectedQuote ?? "") === (extra?.selectedQuote ?? "")
+      );
+      if (duplicated) return current;
+      return [...current, { id: nextId(), kind, title, content, ...extra }].slice(-6);
     });
+    // 自动展开后聚焦右侧输入框，用户可直接接着提问
+    window.setTimeout(() => composerRef.current?.focus(), 80);
+  }
+
+  /** 条目所属的完整情报背景，供划词与深挖共用 */
+  function itemParentContext(item: BriefItem): ChatParentItem {
+    return {
+      itemId: item.id,
+      title: item.title,
+      summary: item.summary,
+      source: SOURCE_LABEL[item.source] ?? item.source,
+      publishedAt: item.publishedAt,
+      url: item.url,
+      taskName: brief?.taskName || selectedTask?.name || "",
+    };
   }
 
   function addTaskContext(task: TaskRow) {
@@ -586,8 +611,28 @@ export default function App() {
   }
 
   function addItemContext(item: BriefItem, quote?: string) {
-    const content = [quote ?? "", item.summary, item.url].filter(Boolean).join("\n");
-    addContext(quote ? "quote" : "item", item.title, content);
+    const parentItem = itemParentContext(item);
+    if (quote) {
+      addContext("quote", item.title, quote, { parentItem, selectedQuote: quote });
+      return;
+    }
+    addContext("item", item.title, `${item.summary}\n原文：${item.url}`, { parentItem });
+  }
+
+  /** 深挖：不再打开独立抽屉，直接把完整条目挂进右侧对话并发起流式解读 */
+  async function diveItemIntoChat(item: BriefItem) {
+    if (sending || streaming) return;
+    setChatOpen(true);
+    const context: StreamChatContext = {
+      kind: "item",
+      title: item.title,
+      content:
+        "请从核心结论、潜在影响、关键细节、后续值得追踪的线索四个角度，深度拆解这条情报。",
+      parentItem: itemParentContext(item),
+    };
+    await runStreamTurn(`深度解读：《${item.title}》`, [context], {
+      labels: [`深挖 · ${item.title}`],
+    });
   }
 
   function addBriefContext() {
@@ -623,20 +668,24 @@ export default function App() {
         ...(items.length
           ? [
               "条目：",
-              ...items.map((item, index) => {
-                const summary = truncateText(item.summary.replace(/\s+/g, " ").trim(), 100);
-                return `第 ${index + 1} 条：${item.title}｜来源：${item.source}${
-                  summary ? `｜${summary}` : ""
-                }`;
+              // 最多 15 条，摘要前 120 字，控制 token 同时保证能对上“第 N 条”
+              ...items.slice(0, 15).map((item, index) => {
+                const summary = truncateText(item.summary.replace(/\s+/g, " ").trim(), 120);
+                return `${index + 1}. ${item.title}｜来源：${
+                  SOURCE_LABEL[item.source] ?? item.source
+                }${summary ? `｜${summary}` : ""}`;
               }),
             ]
           : []),
       ];
+      const taskName = selectedTask?.name ?? brief.taskName ?? "任务";
       return {
         label:
           selection.kind === "task"
-            ? selectedTask?.name ?? brief.taskName ?? "任务简报"
-            : "今日简报",
+            ? taskName.endsWith("简报")
+              ? taskName
+              : `${taskName}简报`
+            : `今日总览 · ${items.length} 条情报`,
         content: truncateText(lines.join("\n"), 4000),
       };
     }
@@ -655,7 +704,10 @@ export default function App() {
             item.exactDeadline ??
             item.estimatedWindow ??
             (item.estimatedMonth ? `预计 ${item.estimatedMonth} 月` : "待定");
-          return `第 ${index + 1} 条：${item.name}｜${item.priority}｜${item.state || "待核验"}｜${eta}`;
+          const update = item.latestUpdate
+            ? `｜最新：${truncateText(item.latestUpdate.replace(/\s+/g, " ").trim(), 80)}`
+            : "";
+          return `${index + 1}. ${item.name}｜${item.priority}｜${item.state || "待核验"}｜${eta}${update}`;
         }),
       ];
       return {
@@ -1005,12 +1057,16 @@ export default function App() {
     const contextLabels = chatContext.map(
       (item) => `${item.kind === "task" ? "任务" : item.kind === "item" ? "情报" : "原句"} · ${item.title}`
     );
-    const contextPayload: StreamChatContext[] = chatContext.map(({ id, kind, title, content }) => ({
-      id,
-      kind,
-      title,
-      content,
-    }));
+    const contextPayload: StreamChatContext[] = chatContext.map(
+      ({ id, kind, title, content, parentItem, selectedQuote }) => ({
+        id,
+        kind,
+        title,
+        content,
+        parentItem,
+        selectedQuote,
+      })
+    );
 
     // 显式挂载只包含用户主动加入的条目；当前阅读视角走 activeViewContext 专用通道
     console.info(
@@ -1395,7 +1451,7 @@ export default function App() {
             onRestoreFiltered={(item) => void restoreFiltered(item)}
             onFeedback={(item, kind) => void feedback(item, kind)}
             onComment={(item, quote) => setCommentTarget({ item, quote: quote ?? "" })}
-            onDive={setDiveItem}
+            onDive={(item) => void diveItemIntoChat(item)}
             onAddContext={(item, quote) => addItemContext(item, quote)}
             onSaveAnnotation={(item, action, quote) => void saveMark(item, action, quote)}
             onAnnotationsChanged={() => void refreshAll()}
@@ -1493,8 +1549,6 @@ export default function App() {
           onLocateDraft={locateDraft}
         />
       </main>
-
-      {diveItem ? <DeepDiveDrawer item={diveItem} onClose={() => setDiveItem(null)} /> : null}
 
       {commentTarget ? (
         <CommentModal

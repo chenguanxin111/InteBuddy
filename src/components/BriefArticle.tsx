@@ -1,5 +1,5 @@
-import { useState } from "react";
-import type { MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useState } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { openExternal } from "../api/tauri";
 import type { AnnotationRow, BriefItem, BriefView } from "../types";
 import { SOURCE_LABEL } from "../types";
@@ -77,6 +77,88 @@ export default function BriefArticle({
     x: number;
     y: number;
   } | null>(null);
+
+  // 划词浮条：点空白处、按 Esc 或滚动正文时自动收起，避免悬空留在屏幕上
+  useEffect(() => {
+    if (!selectionMark) return;
+    const dismiss = () => setSelectionMark(null);
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest(".selection-actions")) return;
+      dismiss();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      window.getSelection()?.removeAllRanges();
+      dismiss();
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", dismiss, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", dismiss, true);
+    };
+  }, [selectionMark]);
+
+  /**
+   * 纯 React 节点高亮：把该条目下非空 quote 在正文中定位并包裹 <mark>。
+   * 多处重叠时合并区间，找不到精确子串时安全跳过，绝不丢字。
+   */
+  function renderHighlighted(text: string, item: BriefItem): ReactNode {
+    const quotes = Array.from(
+      new Set(
+        annotations
+          .filter((mark) => mark.itemId === item.id && mark.quote && mark.quote.trim())
+          .map((mark) => mark.quote.trim())
+      )
+    ).filter((quote) => text.includes(quote));
+    if (quotes.length === 0) return text;
+
+    const ranges: Array<{ start: number; end: number }> = [];
+    for (const quote of quotes) {
+      let from = 0;
+      while (ranges.length < 100) {
+        const index = text.indexOf(quote, from);
+        if (index < 0) break;
+        ranges.push({ start: index, end: index + quote.length });
+        from = index + quote.length;
+      }
+    }
+    ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+    const merged: Array<{ start: number; end: number }> = [];
+    for (const range of ranges) {
+      const last = merged[merged.length - 1];
+      if (last && range.start <= last.end) {
+        if (range.end > last.end) last.end = range.end;
+      } else {
+        merged.push({ ...range });
+      }
+    }
+
+    const nodes: ReactNode[] = [];
+    let cursor = 0;
+    merged.forEach((range, index) => {
+      if (range.start > cursor) nodes.push(text.slice(cursor, range.start));
+      nodes.push(
+        <mark
+          key={`quote-${item.id}-${range.start}-${index}`}
+          className="quote-highlight"
+          title="已批注：点击查看或删除"
+          onClick={(event) => {
+            event.stopPropagation();
+            onShowAnnotations(item);
+          }}
+        >
+          {text.slice(range.start, range.end)}
+        </mark>
+      );
+      cursor = range.end;
+    });
+    if (cursor < text.length) nodes.push(text.slice(cursor));
+    return nodes;
+  }
 
   function toggleReasons(itemId: number) {
     setExpandedReasons((current) =>
@@ -159,21 +241,20 @@ export default function BriefArticle({
           className="selection-actions"
           style={{ left: selectionMark.x, top: selectionMark.y }}
         >
-          <span className="selection-actions-title">这段怎么处理？</span>
-          <button className="chip-btn" onClick={() => decideSelection("up")}>
-            赞
-          </button>
-          <button className="chip-btn" onClick={() => decideSelection("down")}>
-            踩
-          </button>
-          <button className="chip-btn" onClick={() => decideSelection("comment")}>
-            短评
-          </button>
-          <button className="chip-btn" onClick={() => decideSelection("to_chat")}>
+          <button className="selection-btn primary" onClick={() => decideSelection("to_chat")}>
             加入对话
           </button>
-          <button className="link" onClick={clearSelection}>
-            取消
+          <button className="selection-btn" onClick={() => decideSelection("up")}>
+            赞
+          </button>
+          <button className="selection-btn" onClick={() => decideSelection("down")}>
+            踩
+          </button>
+          <button className="selection-btn" onClick={() => decideSelection("comment")}>
+            短评
+          </button>
+          <button className="selection-close" title="关闭" onClick={clearSelection}>
+            ×
           </button>
         </div>
       ) : null}
@@ -204,9 +285,13 @@ export default function BriefArticle({
                   <span className="explore-tag">探索发现</span>
                 ) : null}
               </div>
-              {item.summary ? <p className="snippet">{item.summary}</p> : null}
+              {item.summary ? (
+                <p className="snippet">{renderHighlighted(item.summary, item)}</p>
+              ) : null}
               {item.relation ? (
-                <p className="relation">与你关注点的关系：{item.relation}</p>
+                <p className="relation">
+                  与你关注点的关系：{renderHighlighted(item.relation, item)}
+                </p>
               ) : null}
 
               <button className="link" onClick={() => toggleReasons(item.id)}>

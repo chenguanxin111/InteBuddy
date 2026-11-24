@@ -1616,31 +1616,68 @@ body.chat-resizing {
 /* ---------- 划词批注 ---------- */
 .selection-actions {
   position: fixed;
-  z-index: 30;
+  z-index: 40;
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  max-width: 300px;
-  padding: 8px 10px;
-  background: #fff;
-  border: 1px solid #cbdcd4;
-  border-radius: 12px;
-  box-shadow: 0 10px 30px rgba(27, 26, 23, 0.18);
+  gap: 2px;
+  padding: 5px 6px;
+  background: #252420;
+  border-radius: 999px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
 }
 
-.selection-actions-title {
-  font-size: 11.5px;
-  color: #6f6a61;
+.selection-actions .selection-btn {
+  padding: 5px 11px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #f3efe6;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 0.15s ease;
 }
 
-.selection-actions .chip-btn {
-  padding: 4px 10px;
-  font-size: 11.5px;
+.selection-actions .selection-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
 }
 
-.selection-actions .link {
-  padding: 4px 2px;
+.selection-actions .selection-btn.primary {
+  color: #fff;
+  font-weight: 600;
+}
+
+.selection-actions .selection-close {
+  width: 24px;
+  height: 24px;
+  margin-left: 2px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #cfc9bd;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.selection-actions .selection-close:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+/* 已批注原句：柔和暖琥珀底纹 + 虚线，点击可回看/删除 */
+.quote-highlight {
+  padding: 0 2px;
+  color: inherit;
+  background: #fdf0cf;
+  border-radius: 3px;
+  border-bottom: 1.5px dashed #d7ae54;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.quote-highlight:hover {
+  background: #fbe5b2;
 }
 
 .select-hint {
@@ -1954,124 +1991,6 @@ body.chat-resizing {
   margin: 0 6px;
   color: #6f6a61;
   word-break: break-all;
-}
-
-/* ---------- 深挖抽屉 ---------- */
-.drawer-mask {
-  position: fixed;
-  inset: 0;
-  background: rgba(27, 26, 23, 0.28);
-  display: flex;
-  justify-content: flex-end;
-  z-index: 60;
-}
-
-.drawer {
-  width: min(440px, 92vw);
-  height: 100%;
-  background: #fff;
-  border-left: 1px solid #e4dfd4;
-  box-shadow: -18px 0 40px rgba(27, 26, 23, 0.14);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.drawer-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 18px 20px 12px;
-  border-bottom: 1px solid #f0ece3;
-}
-
-.drawer-head h2 {
-  margin: 0 0 4px;
-  font-size: 16px;
-}
-
-.drawer-head .modal-sub {
-  margin: 0;
-}
-
-.drawer-head .ghost {
-  padding: 5px 12px;
-  font-size: 12px;
-  flex: 0 0 auto;
-}
-
-.drawer-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 16px 20px 24px;
-}
-
-.dive-note {
-  margin: 0 0 10px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  background: #f6f4ef;
-  font-size: 11.5px;
-  color: #6f6a61;
-  line-height: 1.6;
-}
-
-.dive-question {
-  margin: 0 0 8px;
-  font-size: 12.5px;
-  color: #2d5c4d;
-}
-
-.dive-text {
-  margin: 0;
-  font-size: 13.5px;
-  line-height: 1.85;
-  color: #1b1a17;
-  white-space: pre-wrap;
-}
-
-.dive-meta {
-  margin: 10px 0 0;
-  font-size: 11px;
-  color: #9c968b;
-}
-
-.dive-ask {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px dashed #e4dfd4;
-}
-
-.dive-ask textarea {
-  flex: 1;
-  resize: none;
-  padding: 8px 11px;
-  border: 1px solid #e4dfd4;
-  border-radius: 9px;
-  font-size: 12.5px;
-  font-family: inherit;
-  line-height: 1.6;
-  color: #1b1a17;
-}
-
-.dive-ask textarea:focus {
-  outline: 2px solid #cdded6;
-  border-color: #2d5c4d;
-}
-
-.dive-ask .primary {
-  padding: 8px 16px;
-  font-size: 12.5px;
-  white-space: nowrap;
-}
-
-.dive-ask .primary:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 
 @media (max-width: 900px) {

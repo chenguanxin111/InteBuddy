@@ -30,7 +30,6 @@ import type {
   ChatContext,
   ChatResult,
   ChatTurn,
-  DeepDive,
   Draft,
   FeedbackOutcome,
   FetchResult,
@@ -106,9 +105,6 @@ export const saveAnnotation = (
   });
 export const deleteAnnotation = (id: number) =>
   invoke<boolean>("delete_annotation", { id });
-
-export const deepDiveItem = (itemId: number, question: string | null) =>
-  invoke<DeepDive>("deep_dive_item", { itemId, question });
 
 export const saveExport = (fileStem: string, kind: "md" | "png", data: string) =>
   invoke<string>("save_export", { fileStem, kind, data });

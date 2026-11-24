@@ -215,11 +215,24 @@ export type PlanResult = {
   reply: string;
 };
 
+/** 划词/条目所属的完整情报背景 */
+export type ChatParentItem = {
+  itemId: number;
+  title: string;
+  summary: string;
+  source: string;
+  publishedAt: string;
+  url: string;
+  taskName: string;
+};
+
 export type ChatContext = {
   id: number;
   kind: "task" | "item" | "quote" | "text";
   title: string;
   content: string;
+  parentItem?: ChatParentItem;
+  selectedQuote?: string;
 };
 
 export type ChatResult = {
@@ -264,6 +277,10 @@ export type StreamChatContext = {
   title: string;
   content: string;
   meta?: Record<string, unknown> | null;
+  /** 划词所属条目完整背景（向下兼容旧字段，可缺省） */
+  parentItem?: ChatParentItem | null;
+  /** 用户划选的原句（向下兼容旧字段，可缺省） */
+  selectedQuote?: string | null;
 };
 
 /** 随一轮普通对话发送的附件；base64 只在内存中传递，不写库 */
@@ -436,13 +453,6 @@ export type AnnotationRow = {
   note: string;
   quote: string;
   snippet: string;
-  createdAt: string;
-};
-
-export type DeepDive = {
-  content: string;
-  model: string;
-  cached: boolean;
   createdAt: string;
 };
 

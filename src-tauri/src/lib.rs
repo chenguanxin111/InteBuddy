@@ -825,6 +825,26 @@ fn stop_chat_stream(state: State<'_, AppState>, request_id: String) -> Result<bo
 
 // ---------- 2.1A 伴随对话：流式编排 ----------
 
+/// 划词所属条目的完整情报背景
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatParentItem {
+    #[serde(default)]
+    item_id: i64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    published_at: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    task_name: String,
+}
+
 /// 前端挂载的上下文（兼容任务 / 情报条目 / 原句，可携带完整元数据）
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -839,20 +859,49 @@ struct StreamContext {
     content: String,
     #[serde(default)]
     meta: Option<serde_json::Value>,
+    /// 划词所属条目的完整背景（向下兼容旧数据，可缺省）
+    #[serde(default)]
+    parent_item: Option<ChatParentItem>,
+    /// 用户划选的原句（向下兼容旧数据，可缺省）
+    #[serde(default)]
+    selected_quote: Option<String>,
 }
 
 impl StreamContext {
-    /// 折叠成给模型的纯文本上下文
+    /// 折叠成给模型的纯文本上下文：划选原句与所属完整情报分层呈现，避免断章取义
     fn to_chat_context(&self) -> llm::ChatContext {
-        let mut content = self.content.clone();
+        let mut sections: Vec<String> = Vec::new();
+        let quote = self
+            .selected_quote
+            .as_deref()
+            .map(str::trim)
+            .filter(|quote| !quote.is_empty());
+        if let Some(quote) = quote {
+            sections.push(format!("【用户划选原句】\n{quote}"));
+        }
+        if let Some(parent) = &self.parent_item {
+            sections.push(format!(
+                "【该句所属完整情报背景】\n标题：{}\n摘要：{}\n来源：{}\n发布时间：{}\n原文链接：{}\n所属任务：{}",
+                parent.title,
+                parent.summary,
+                parent.source,
+                parent.published_at,
+                parent.url,
+                parent.task_name
+            ));
+        }
+        if !self.content.trim().is_empty()
+            && quote.map(|quote| quote != self.content.trim()).unwrap_or(true)
+        {
+            sections.push(self.content.clone());
+        }
         if let Some(meta) = &self.meta {
-            content.push_str("\n元数据：");
-            content.push_str(&meta.to_string());
+            sections.push(format!("元数据：{}", meta));
         }
         llm::ChatContext {
             kind: self.kind.clone(),
             title: self.title.clone(),
-            content,
+            content: sections.join("\n\n"),
         }
     }
 }
@@ -935,6 +984,8 @@ fn attachment_payloads(attachments: &[ChatAttachment]) -> (Vec<StreamContext>, O
                 title: name.to_string(),
                 content: "[图片附件] 用户随本条消息上传的图片，请结合图片内容回答。".to_string(),
                 meta: None,
+                parent_item: None,
+                selected_quote: None,
             });
             continue;
         }
@@ -949,6 +1000,8 @@ fn attachment_payloads(attachments: &[ChatAttachment]) -> (Vec<StreamContext>, O
             title: name.to_string(),
             content: truncate_chars(text.trim(), MAX_ATTACHMENT_CHARS),
             meta: None,
+            parent_item: None,
+            selected_quote: None,
         });
     }
 
@@ -1453,7 +1506,31 @@ fn emit_chat_step(
 
 /// 普通问答的系统提示词：结合多轮历史、阅读视角与挂载上下文
 fn build_chat_system(active_view_context: &Option<String>, context: &[StreamContext]) -> String {
-    let contexts_json = serde_json::to_string(context).unwrap_or_else(|_| "[]".to_string());
+    // 按类型分层渲染上下文：划选原句与所属完整情报背景清晰分开，避免模型断章取义
+    let context_text = if context.is_empty() {
+        String::new()
+    } else {
+        context
+            .iter()
+            .map(|item| {
+                let kind_label = match item.kind.as_str() {
+                    "task" => "任务",
+                    "item" => "情报条目",
+                    "quote" => "原句",
+                    "file" => "附件",
+                    "view" => "阅读视角",
+                    other => other,
+                };
+                format!(
+                    "### [{}] {}\n{}",
+                    kind_label,
+                    item.title,
+                    item.to_chat_context().content
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n---\n\n")
+    };
     let empty_hint = if context.is_empty() {
         "（本轮没有额外挂载条目上下文：请直接基于“当前阅读视角”和用户问题作答，\
          绝对不要回答“没有收到上下文/没有读取到挂载的上下文/上下文为空”，也不要要求用户重新提供材料；\
@@ -1476,10 +1553,10 @@ fn build_chat_system(active_view_context: &Option<String>, context: &[StreamCont
          如果用户要求修改某个任务的时间、频率或配置，而本轮没有进入任务草稿卡片流程，\
          必须如实说明本次回答不会直接改动配置，并提醒用户：在左侧任务上点编辑，\
          或明确说出任务名称以生成修改草稿卡。\n\n\
-         当前阅读视角：{}\n\
-         用户挂载上下文（JSON）：{}\n{}",
+         用户当前屏幕正在查看的内容（当前阅读视角，仅在用户问及“当前/今天/第几条/这个清单”等指代问题时参考）：{}\n\
+         用户挂载上下文：\n{}\n{}",
         active_view_context.as_deref().unwrap_or("无"),
-        contexts_json,
+        context_text,
         empty_hint
     )
 }
