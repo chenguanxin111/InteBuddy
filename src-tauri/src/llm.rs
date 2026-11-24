@@ -174,7 +174,8 @@ B. 用户在询问、分析、总结上下文内容，或普通提问 → mode=a
 
 规则：
 1. answer 模式必须基于提供的上下文回答，不得编造上下文里没有的事实；涉及具体条目时在正文中写明来源标题。
-2. 回答控制在 300 字以内，先结论后依据。
+   若上下文为空数组，说明本轮没有额外挂载条目：直接基于用户消息作答或追问必要信息，不要回答"没有收到上下文/上下文为空"。
+2. 回答控制在 300 字以内，先结论后依据。需要横向对比或罗列多条数据时，使用标准 Markdown 表格（表头 + |---| 分隔行）。
 3. plan 模式的 draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、sources（zhihu_site/zhihu_global/arxiv/rss/tavily/exa）、freq{type,time}、freqDays（weekly 的星期数组，1-7）、timeWindowDays（默认 7）、maxPerSource（默认 20）、missing、question。
 4. update 时 draft 必须是修改后的完整配置，只改用户明确提到的字段；taskId 必须来自任务列表。
 5. 拿不准时：话里出现"关注 / 提醒 / 频率 / 屏蔽 / 每天 / 每周"等任务意图用 plan，否则用 answer。
@@ -472,6 +473,13 @@ where
         .map_err(|e| format!("创建请求客户端失败: {e}"))?;
 
     // 建立连接 / 等待首字节期间也要能被停止：否则模型思考时点停止会毫无反应
+    crate::logging::info(&format!(
+        "LLM 流式请求 model={} system={}字 历史={}条 用户={}字",
+        cfg.model,
+        system.chars().count(),
+        history.len(),
+        user.chars().count()
+    ));
     let mut res = tokio::select! {
         _ = &mut cancel => {
             return Ok(StreamOutcome { text: String::new(), stopped: true });
@@ -486,6 +494,11 @@ where
     let status = res.status();
     if !status.is_success() {
         let payload = res.text().await.unwrap_or_default();
+        crate::logging::warn(&format!(
+            "LLM 流式响应非 200：{} {}",
+            status,
+            truncate(&payload, 240)
+        ));
         return Err(format!(
             "模型服务返回 {}：{}",
             status,

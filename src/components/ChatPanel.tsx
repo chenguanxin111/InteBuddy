@@ -1,9 +1,18 @@
-import type { ReactNode, RefObject } from "react";
-import { useRef as reactUseRef, useState } from "react";
-import type { ChatContext, ChatMessage, Draft, PreviewItem, ProviderMeta } from "../types";
+import type { PointerEvent as ReactPointerEvent, ReactNode, RefObject } from "react";
+import { useEffect, useRef, useState } from "react";
+import type {
+  ChatContext,
+  ChatMessage,
+  ChatSessionRow,
+  ChatStepView,
+  Draft,
+  PreviewItem,
+  ProviderMeta,
+} from "../types";
 import { CONTEXT_LABEL } from "../types";
 import DraftCard from "./DraftCard";
 import WatchlistDraftCard from "./WatchlistDraftCard";
+import MarkdownText from "./MarkdownText";
 import { prepareFile, type PreparedFile, validateFile } from "../api/fileReader";
 
 const EXAMPLES = [
@@ -12,27 +21,138 @@ const EXAMPLES = [
   "我想跟进大语言模型的科研论文，每天一篇简报",
 ];
 
-function icon(name: "clip" | "chat" | "close" | "check" | "locate"): ReactNode {
-  const paths: Record<string, ReactNode> = {
-    clip: <><path d="M20 11.5 12 19a5 5 0 0 1-7-7l8.5-8.5a3.5 3.5 0 0 1 5 5L10 17a2 2 0 0 1-3-3l8-8" /></>,
-    chat: <path d="M20 15a3 3 0 0 1-3 3H9l-5 3v-5a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Z" />,
-    close: <path d="M6 6l12 12M18 6 6 18" />,
-    check: <path d="m5 12 4 4L19 6" />,
-    locate: <><circle cx="12" cy="12" r="3" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3" /></>,
-  };
+const ICON_PATHS: Record<string, ReactNode> = {
+  clip: <path d="M20 11.5 12 19a5 5 0 0 1-7-7l8.5-8.5a3.5 3.5 0 0 1 5 5L10 17a2 2 0 0 1-3-3l8-8" />,
+  chat: <path d="M20 15a3 3 0 0 1-3 3H9l-5 3v-5a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Z" />,
+  close: <path d="M6 6l12 12M18 6 6 18" />,
+  check: <path d="m5 12 4 4L19 6" />,
+  locate: (
+    <>
+      <circle cx="12" cy="12" r="3" />
+      <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+    </>
+  ),
+  clock: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 7.5V12l3 2" />
+    </>
+  ),
+  chevronDown: <path d="m6 9 6 6 6-6" />,
+  plus: <path d="M12 5v14M5 12h14" />,
+  collapse: (
+    <>
+      <path d="M4 5v14" />
+      <path d="m10 8 4 4-4 4" />
+    </>
+  ),
+  arrowUp: <path d="M12 19V5M6 11l6-6 6 6" />,
+  stop: <rect x="8" y="8" width="8" height="8" rx="1.5" />,
+  eye: (
+    <>
+      <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" />
+      <circle cx="12" cy="12" r="2.6" />
+    </>
+  ),
+  copy: (
+    <>
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15V6a2 2 0 0 1 2-2h9" />
+    </>
+  ),
+  refresh: (
+    <>
+      <path d="M20 12a8 8 0 1 1-2.3-5.7" />
+      <path d="M20 4v5h-5" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13" />
+      <path d="M10 11v5M14 11v5" />
+    </>
+  ),
+};
+
+function icon(name: keyof typeof ICON_PATHS, className = "icon"): ReactNode {
   return (
-    <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-      {paths[name]}
+    <svg
+      className={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {ICON_PATHS[name]}
     </svg>
+  );
+}
+
+/** 历史会话时间：刚刚 / N 分钟前 / N 小时前 / 昨天 / MM-DD */
+function formatSessionTime(value: string): string {
+  const iso = value.includes("T") ? value : `${value.replace(" ", "T")}Z`;
+  const time = new Date(iso).getTime();
+  if (Number.isNaN(time)) return value.slice(0, 10);
+  const diff = Date.now() - time;
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  if (diff < 172_800_000) return "昨天";
+  const date = new Date(iso);
+  return `${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+/** 执行步骤条：流式中单行展示最新步骤，完成后折叠为“已完成 N 个步骤” */
+function StepsBar({ steps, streaming }: { steps: ChatStepView[]; streaming?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const latest = steps[steps.length - 1];
+  const doneCount = steps.filter((step) => step.status !== "running").length;
+
+  return (
+    <div className={`steps ${open ? "open" : ""}`}>
+      <button className="steps-head" onClick={() => setOpen((value) => !value)}>
+        {streaming ? (
+          <span className="steps-spinner" aria-hidden="true" />
+        ) : (
+          <span className="steps-check">{icon("check")}</span>
+        )}
+        <span className="steps-label">
+          {streaming ? latest?.label ?? "正在准备…" : `已完成 ${doneCount} 个步骤`}
+        </span>
+        <span className="steps-chevron">{icon("chevronDown")}</span>
+      </button>
+      {open ? (
+        <ul className="steps-list">
+          {steps.map((step) => (
+            <li key={step.stepId} className={`step-item ${step.status}`}>
+              <span className={`step-mark ${step.status}`}>
+                {step.status === "running" ? <span className="steps-spinner" /> : step.status === "warn" ? "!" : icon("check")}
+              </span>
+              <span className="step-text">{step.label}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
   );
 }
 
 type Props = {
   open: boolean;
+  narrow: boolean;
+  width: number;
+  sessions: ChatSessionRow[];
+  sessionId: number | null;
+  sessionTitle: string;
+  viewLabel: string;
   messages: ChatMessage[];
   providers: ProviderMeta[];
   input: string;
   sending: boolean;
+  streaming: boolean;
   chatContext: ChatContext[];
   refineTargetId: number | null;
   refineName: string;
@@ -43,9 +163,14 @@ type Props = {
   composerRef: RefObject<HTMLTextAreaElement | null>;
   onOpen: () => void;
   onClose: () => void;
+  onWidthChange: (width: number) => void;
   onInputChange: (value: string) => void;
   onSend: () => void;
+  onStop: () => void;
+  onRegenerate: () => void;
   onNewConversation: () => void;
+  onSelectSession: (sessionId: number) => void;
+  onDeleteSession: (sessionId: number) => void;
   onRemoveContext: (id: number) => void;
   onCancelRefine: () => void;
   onToggleExpand: (messageId: number) => void;
@@ -67,10 +192,12 @@ type Props = {
 };
 
 export default function ChatPanel({
-  open, messages, providers, input, sending, chatContext,
+  open, narrow, width, sessions, sessionId, sessionTitle, viewLabel,
+  messages, providers, input, sending, streaming, chatContext,
   refineTargetId, refineName, watchlistRefineId, watchlistRefineName,
   expandedId, scrollRef, composerRef,
-  onOpen, onClose, onInputChange, onSend, onNewConversation, onRemoveContext,
+  onOpen, onClose, onWidthChange, onInputChange, onSend, onStop, onRegenerate,
+  onNewConversation, onSelectSession, onDeleteSession, onRemoveContext,
   onCancelRefine, onToggleExpand, onPatchDraft, onConfirmDraft, onRefineDraft, onDiscardDraft,
   onFilesAttached, onPatchWatchlistItem, onRemoveWatchlistItem, onRenameWatchlistDraft,
   onConfirmWatchlist, onDiscardWatchlist, onStartWatchlistRefine, onExitWatchlistRefine, onLocateDraft,
@@ -78,7 +205,51 @@ export default function ChatPanel({
   const [attachments, setAttachments] = useState<PreparedFile[]>([]);
   const [fileError, setFileError] = useState("");
   const [dragOver, setDragOver] = useState(false);
-  const fileInputRef = reactUseRef<HTMLInputElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [showJump, setShowJump] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
+  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
+
+  // 文本域随内容自动撑高，最多约 5 行
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(120, Math.max(52, el.scrollHeight))}px`;
+  }, [input, composerRef]);
+
+  // 智能贴底：仅在用户停留在底部附近时才跟随新内容
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !open) return;
+    if (stickRef.current) el.scrollTop = el.scrollHeight;
+  }, [messages, open, scrollRef]);
+
+  useEffect(() => {
+    if (!open) return;
+    stickRef.current = true;
+    setShowJump(false);
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [open, sessionId, scrollRef]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    function onDocDown(event: MouseEvent) {
+      if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
+    }
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (copiedId == null) return;
+    const timer = window.setTimeout(() => setCopiedId(null), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copiedId]);
 
   async function addFiles(files: FileList | File[]) {
     setFileError("");
@@ -114,20 +285,78 @@ export default function ChatPanel({
     onInputChange("");
   }
 
+  async function copyMessage(message: ChatMessage) {
+    try {
+      await navigator.clipboard.writeText(message.text);
+      setCopiedId(message.id);
+    } catch {
+      // 剪贴板不可用时静默
+    }
+  }
+
+  function onScroll() {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickRef.current = distance < 60;
+    setShowJump(distance >= 60);
+  }
+
+  function scrollToBottom() {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickRef.current = true;
+    setShowJump(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }
+
+  function startResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (narrow) return;
+    event.preventDefault();
+    dragRef.current = { startX: event.clientX, startWidth: width };
+    document.body.classList.add("chat-resizing");
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function onResizeMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const next = Math.min(640, Math.max(320, drag.startWidth + (drag.startX - event.clientX)));
+    onWidthChange(next);
+  }
+
+  function endResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!dragRef.current) return;
+    dragRef.current = null;
+    document.body.classList.remove("chat-resizing");
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  }
+
   if (!open) {
     return (
       <button className="chat-strip" onClick={onOpen} title="展开对话（Ctrl+J）">
-        对话
+        {icon("chat")}
+        <span className="chat-strip-label">对话</span>
       </button>
     );
   }
 
-  const cannotSend =
-    sending || (!input.trim() && attachments.length === 0 && (refineTargetId != null || chatContext.length === 0));
+  const canSend =
+    !sending && !streaming &&
+    (input.trim() !== "" || attachments.length > 0 || chatContext.length > 0 || watchlistRefineId != null) &&
+    !(refineTargetId != null && input.trim() === "");
+
+  const isWelcome = messages.length === 1 && messages[0].id === 0;
+  const lastAssistantId = [...messages]
+    .reverse()
+    .find((m) => m.role === "assistant" && m.id !== 0 && m.text && !m.failed)?.id;
 
   return (
     <aside
       className={`chat-panel ${dragOver ? "drag-over" : ""}`}
+      style={narrow ? undefined : { width, flexBasis: width }}
       onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
       onDragLeave={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false);
@@ -138,185 +367,316 @@ export default function ChatPanel({
         if (e.dataTransfer.files.length) void addFiles(e.dataTransfer.files);
       }}
     >
-      <div className="chat-panel-head">
-        <span className="chat-panel-title">对话</span>
-        <div className="chat-panel-tools">
-          <button className="link" onClick={onNewConversation}>新建</button>
-          <button className="link" onClick={onClose} title="收起对话（Ctrl+J）">›</button>
-        </div>
-      </div>
+      {!narrow ? (
+        <div
+          className="chat-resizer"
+          title="拖拽调整对话栏宽度"
+          onPointerDown={startResize}
+          onPointerMove={onResizeMove}
+          onPointerUp={endResize}
+          onPointerCancel={endResize}
+        />
+      ) : null}
 
-      <div className="bubbles" ref={scrollRef}>
-        {messages.map((message) => (
-          <div key={message.id} className={message.role === "user" ? "msg-row user" : "msg-row"}>
-            <div
-              className={
-                "bubble " + message.role +
-                (message.failed ? " failed" : "") +
-                (message.confirmed ? " confirmed" : "")
-              }
-            >
-              {message.text}
+      <header className="chat-head">
+        <div className="chat-head-left" ref={menuRef}>
+          <button
+            className="session-switch"
+            onClick={() => setMenuOpen((value) => !value)}
+            title="切换历史会话"
+          >
+            {icon("clock", "icon session-clock")}
+            <span className="session-switch-title">{sessionTitle}</span>
+            <span className={`session-chevron ${menuOpen ? "up" : ""}`}>{icon("chevronDown")}</span>
+          </button>
+
+          {menuOpen ? (
+            <div className="session-menu">
+              <div className="session-menu-head">历史会话</div>
+              {sessions.length === 0 ? (
+                <p className="session-empty">还没有历史会话</p>
+              ) : (
+                <div className="session-list">
+                  {sessions.map((session) => (
+                    <div
+                      key={session.id}
+                      className={`session-item ${session.id === sessionId ? "active" : ""}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onSelectSession(session.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          setMenuOpen(false);
+                          onSelectSession(session.id);
+                        }
+                      }}
+                    >
+                      <span className="session-dot" />
+                      <span className="session-item-main">
+                        <span className="session-item-title">{session.title}</span>
+                        <span className="session-item-meta">
+                          {formatSessionTime(session.updatedAt)} · {session.messageCount} 条
+                        </span>
+                      </span>
+                      <button
+                        className="session-delete"
+                        title="删除会话"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteSession(session.id);
+                        }}
+                      >
+                        {icon("trash")}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
+          ) : null}
+        </div>
 
-            {message.watchlistChange ? (
-              <div className="wl-change-tag">
-                {icon("check")}
-                <span>
-                  {message.watchlistChange.updated > 0 ? `已调整 ${message.watchlistChange.updated} 项` : ""}
-                  {message.watchlistChange.updated > 0 && message.watchlistChange.removed > 0 ? "，" : ""}
-                  {message.watchlistChange.removed > 0 ? `移除 ${message.watchlistChange.removed} 项` : ""}
-                </span>
-                <button className="wl-locate" onClick={() => onLocateDraft(message.watchlistChange!.draftId)} title="滚回草稿卡">
-                  {icon("locate")} 定位草稿卡
+        <div className="chat-head-actions">
+          <button className="icon-btn" title="新建对话" onClick={onNewConversation}>
+            {icon("plus")}
+          </button>
+          <button className="icon-btn" title="收起对话 Ctrl+J" onClick={onClose}>
+            {icon("collapse")}
+          </button>
+        </div>
+      </header>
+
+      <div className="chat-scroll" ref={scrollRef} onScroll={onScroll}>
+        {messages.map((message) =>
+          message.role === "user" ? (
+            <div className="msg-row user" key={message.id}>
+              {message.contexts?.length ? (
+                <div className="msg-ctx">
+                  {message.contexts.map((label) => (
+                    <span className="msg-ctx-chip" key={label}>{label}</span>
+                  ))}
+                </div>
+              ) : null}
+              <div className="user-bubble">{message.text}</div>
+            </div>
+          ) : (
+            <div className={`msg-row assistant ${message.failed ? "failed" : ""}`} key={message.id}>
+              <div className="ai-head">
+                <span className="ai-dot" />
+                <span className="ai-name">情报官</span>
+              </div>
+
+              {message.steps?.length ? (
+                <StepsBar steps={message.steps} streaming={message.streaming} />
+              ) : null}
+
+              <div className={`ai-text ${message.streaming ? "streaming" : ""}`}>
+                {message.text ? (
+                  <MarkdownText text={message.text} />
+                ) : message.streaming ? (
+                  <span className="ai-thinking">
+                    正在思考<span className="thinking-dots" />
+                  </span>
+                ) : null}
+              </div>
+
+              {message.watchlistChange ? (
+                <div className="wl-change-tag">
+                  {icon("check")}
+                  <span>
+                    {message.watchlistChange.updated > 0 ? `已调整 ${message.watchlistChange.updated} 项` : ""}
+                    {message.watchlistChange.updated > 0 && message.watchlistChange.removed > 0 ? "，" : ""}
+                    {message.watchlistChange.removed > 0 ? `移除 ${message.watchlistChange.removed} 项` : ""}
+                  </span>
+                  <button className="wl-locate" onClick={() => onLocateDraft(message.watchlistChange!.draftId)} title="滚回草稿卡">
+                    {icon("locate")} 定位草稿卡
+                  </button>
+                </div>
+              ) : null}
+
+              {message.draft ? (
+                <div className="ai-card">
+                  <DraftCard
+                    message={message}
+                    providers={providers}
+                    expanded={expandedId === message.id}
+                    onToggle={() => onToggleExpand(message.id)}
+                    onPatch={(patch) => onPatchDraft(message.id, patch)}
+                    onConfirm={() => onConfirmDraft(message)}
+                    onRefine={() => onRefineDraft(message.id)}
+                    onDiscard={() => onDiscardDraft(message.id)}
+                  />
+                </div>
+              ) : null}
+
+              {message.watchlistDraft ? (
+                <div className="ai-card">
+                  <WatchlistDraftCard
+                    message={message}
+                    expanded={expandedId === message.id}
+                    refining={watchlistRefineId === message.id}
+                    onToggle={() => onToggleExpand(message.id)}
+                    onPatchItem={(index, patch) => onPatchWatchlistItem(message.id, index, patch)}
+                    onRemoveItem={(index) => onRemoveWatchlistItem(message.id, index)}
+                    onRename={(name) => onRenameWatchlistDraft(message.id, name)}
+                    onConfirm={(m) => onConfirmWatchlist(m)}
+                    onDiscard={(m) => onDiscardWatchlist(m)}
+                    onContinueRefine={() => onStartWatchlistRefine(message.id)}
+                    onExitRefine={onExitWatchlistRefine}
+                  />
+                </div>
+              ) : null}
+
+              {!message.streaming && message.text && message.id !== 0 ? (
+                <div className="msg-actions">
+                  <button onClick={() => void copyMessage(message)}>
+                    {icon("copy")}
+                    {copiedId === message.id ? "已复制" : "复制全文"}
+                  </button>
+                  {message.id === lastAssistantId && !sending ? (
+                    <button onClick={onRegenerate}>
+                      {icon("refresh")}
+                      重新生成
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          )
+        )}
+
+        {isWelcome ? (
+          <div className="chat-welcome">
+            <p className="chat-welcome-title">从一个问题开始</p>
+            <p className="chat-welcome-hint">也可以把简报条目、选中的句子或追踪清单加进对话再问。</p>
+            <div className="chat-welcome-cards">
+              {EXAMPLES.map((example) => (
+                <button key={example} className="example-card" onClick={() => onInputChange(example)}>
+                  {example}
                 </button>
-              </div>
-            ) : null}
-
-            {message.contexts?.length ? (
-              <div className="msg-ctx">
-                {message.contexts.map((label) => (
-                  <span className="msg-ctx-chip" key={label}>{label}</span>
-                ))}
-              </div>
-            ) : null}
-
-            {message.draft ? (
-              <DraftCard
-                message={message}
-                providers={providers}
-                expanded={expandedId === message.id}
-                onToggle={() => onToggleExpand(message.id)}
-                onPatch={(patch) => onPatchDraft(message.id, patch)}
-                onConfirm={() => onConfirmDraft(message)}
-                onRefine={() => onRefineDraft(message.id)}
-                onDiscard={() => onDiscardDraft(message.id)}
-              />
-            ) : null}
-
-            {message.watchlistDraft ? (
-              <WatchlistDraftCard
-                message={message}
-                expanded={expandedId === message.id}
-                refining={watchlistRefineId === message.id}
-                onToggle={() => onToggleExpand(message.id)}
-                onPatchItem={(index, patch) => onPatchWatchlistItem(message.id, index, patch)}
-                onRemoveItem={(index) => onRemoveWatchlistItem(message.id, index)}
-                onRename={(name) => onRenameWatchlistDraft(message.id, name)}
-                onConfirm={(m) => onConfirmWatchlist(m)}
-                onDiscard={(m) => onDiscardWatchlist(m)}
-                onContinueRefine={() => onStartWatchlistRefine(message.id)}
-                onExitRefine={onExitWatchlistRefine}
-              />
-            ) : null}
-          </div>
-        ))}
-
-        {sending ? (
-          <div className="msg-row">
-            <div className="bubble assistant typing">正在理解你的需求…</div>
+              ))}
+            </div>
           </div>
         ) : null}
       </div>
 
-      {messages.length === 1 ? (
-        <div className="examples">
-          {EXAMPLES.map((example) => (
-            <button key={example} className="chip-btn" onClick={() => onInputChange(example)}>{example}</button>
-          ))}
-        </div>
-      ) : null}
-
-      {watchlistRefineId != null && watchlistRefineName ? (
-        <div className="chat-context">
-          <span className="ctx-chip ctx-refine">
-            {icon("chat")} 正在探讨追踪计划：{watchlistRefineName}
-            <button className="ctx-x" title="退出探讨" onClick={onExitWatchlistRefine}>{icon("close")}</button>
-          </span>
-        </div>
-      ) : null}
-
-      {refineTargetId != null ? (
-        <div className="chat-context">
-          <span className="ctx-chip">
-            正在微调：{refineName || "草稿"}
-            <button className="ctx-x" title="取消微调" onClick={onCancelRefine}>{icon("close")}</button>
-          </span>
-        </div>
-      ) : null}
-
-      {chatContext.length ? (
-        <div className="chat-context">
-          {chatContext.map((item) => (
-            <span className="ctx-chip" key={item.id} title={item.content}>
-              {CONTEXT_LABEL[item.kind] ?? "上下文"} · {item.title}
-              <button className="ctx-x" title="移除" onClick={() => onRemoveContext(item.id)}>{icon("close")}</button>
-            </span>
-          ))}
-        </div>
-      ) : null}
-
-      {fileError ? <p className="err chat-file-err">{fileError}</p> : null}
-
-      {attachments.length > 0 ? (
-        <div className="chat-context">
-          {attachments.map((file, i) => (
-            <span className="ctx-chip" key={`${file.fileName}-${i}`} title={file.fileName}>
-              {icon("clip")} {file.fileName}
-              <button
-                className="ctx-x"
-                title="移除"
-                onClick={() => setAttachments((current) => current.filter((_, idx) => idx !== i))}
-              >
-                {icon("close")}
-              </button>
-            </span>
-          ))}
-        </div>
-      ) : null}
-
-      <div className="composer">
-        <input
-          ref={fileInputRef}
-          type="file"
-          hidden
-          accept=".xlsx,.xls,.csv,.md,.txt,.docx,.pdf,.jpg,.jpeg,.png"
-          onChange={(e) => {
-            if (e.target.files?.length) void addFiles(e.target.files);
-            e.target.value = "";
-          }}
-        />
-        <button
-          className="composer-attach"
-          title="附加文件（或拖拽到对话区）"
-          onClick={() => fileInputRef.current?.click()}
-        >
-          {icon("clip")}
+      {showJump ? (
+        <button className="jump-bottom" onClick={scrollToBottom} title="回到底部">
+          {icon("chevronDown")}
+          <span>回到底部</span>
         </button>
-        <textarea
-          ref={composerRef}
-          value={input}
-          onChange={(e) => onInputChange(e.currentTarget.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              sendWithAttachments();
+      ) : null}
+
+      <div className="composer-wrap">
+        <div className="composer-card">
+          {watchlistRefineId != null && watchlistRefineName ? (
+            <div className="composer-chips">
+              <span className="ctx-chip ctx-refine">
+                {icon("chat")} 正在探讨追踪计划：{watchlistRefineName}
+                <button className="ctx-x" title="退出探讨" onClick={onExitWatchlistRefine}>{icon("close")}</button>
+              </span>
+            </div>
+          ) : null}
+
+          {refineTargetId != null ? (
+            <div className="composer-chips">
+              <span className="ctx-chip">
+                正在微调：{refineName || "草稿"}
+                <button className="ctx-x" title="取消微调" onClick={onCancelRefine}>{icon("close")}</button>
+              </span>
+            </div>
+          ) : null}
+
+          {chatContext.length ? (
+            <div className="composer-chips">
+              {chatContext.map((item) => (
+                <span className="ctx-chip" key={item.id} title={item.content}>
+                  {CONTEXT_LABEL[item.kind] ?? "上下文"} · {item.title}
+                  <button className="ctx-x" title="移除" onClick={() => onRemoveContext(item.id)}>{icon("close")}</button>
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {attachments.length > 0 ? (
+            <div className="composer-chips">
+              {attachments.map((file, i) => (
+                <span className="ctx-chip" key={`${file.fileName}-${i}`} title={file.fileName}>
+                  {icon("clip")} {file.fileName}
+                  <button
+                    className="ctx-x"
+                    title="移除"
+                    onClick={() => setAttachments((current) => current.filter((_, idx) => idx !== i))}
+                  >
+                    {icon("close")}
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {fileError ? <p className="composer-error">{fileError}</p> : null}
+
+          <textarea
+            ref={composerRef}
+            className="composer-input"
+            value={input}
+            onChange={(e) => onInputChange(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                if (canSend) sendWithAttachments();
+              }
+            }}
+            placeholder={
+              refineTargetId != null
+                ? "描述要改什么，例如：把频率改成每周一 9 点…"
+                : watchlistRefineId != null
+                  ? "直接问或下达调整，例如：把大创提到 P0，为什么标 P1…"
+                  : chatContext.length
+                    ? "就这些内容提问，或直接发送让我总结…"
+                    : "说说你关注什么，或直接拖文件进来…"
             }
-          }}
-          placeholder={
-            refineTargetId != null
-              ? "描述要改什么，例如：把频率改成每周一 9 点…"
-              : watchlistRefineId != null
-                ? "直接问或下达调整，例如：把大创提到 P0，为什么标 P1…"
-                : chatContext.length
-                  ? "就这些内容提问，或直接发送让我总结…"
-                  : "说说你关注什么，或直接拖文件进来…"
-          }
-          rows={2}
-        />
-        <button onClick={sendWithAttachments} disabled={cannotSend}>
-          {sending ? "处理中…" : "发送"}
-        </button>
+            rows={2}
+          />
+
+          <div className="composer-tools">
+            <input
+              ref={fileInputRef}
+              type="file"
+              hidden
+              accept=".xlsx,.xls,.csv,.md,.txt,.docx,.pdf,.jpg,.jpeg,.png"
+              onChange={(e) => {
+                if (e.target.files?.length) void addFiles(e.target.files);
+                e.target.value = "";
+              }}
+            />
+            <button
+              className="tool-icon"
+              title="附加文件（或拖拽到对话区）"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              {icon("clip")}
+            </button>
+            <span className="view-chip" title="当前阅读视角会随对话一起提交">
+              {icon("eye")}
+              当前视角：{viewLabel}
+            </span>
+            <span className="composer-tools-spacer" />
+            {streaming ? (
+              <button className="send-btn stop" title="停止生成" onClick={onStop}>
+                {icon("stop")}
+              </button>
+            ) : (
+              <button className="send-btn" title="发送（Enter）" disabled={!canSend} onClick={sendWithAttachments}>
+                {icon("arrowUp")}
+              </button>
+            )}
+          </div>
+        </div>
       </div>
     </aside>
   );

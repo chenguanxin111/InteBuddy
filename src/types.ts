@@ -180,6 +180,14 @@ export type ChatMessage = {
   failed?: boolean;
   superseded?: boolean;
   contexts?: string[];
+  /** 流式状态：正文仍在追加 */
+  streaming?: boolean;
+  /** 后端持久化后的消息 id（会话历史用） */
+  messageId?: number | null;
+  /** 执行步骤（chat://step 累积） */
+  steps?: ChatStepView[];
+  /** 本轮发送时挂载的上下文，供“重新生成”复用 */
+  contextPayload?: StreamChatContext[];
   /** 追踪计划草稿卡（对话里上传文件解析后生成） */
   watchlistDraft?: {
     name: string;
@@ -191,6 +199,13 @@ export type ChatMessage = {
   };
   /** 微调后的变更小标签（挂在助手回复气泡下） */
   watchlistChange?: { updated: number; removed: number; draftId: number };
+};
+
+/** 对话执行步骤（前端展示用） */
+export type ChatStepView = {
+  stepId: string;
+  label: string;
+  status: "running" | "done" | "warn";
 };
 
 export type PlanResult = {
@@ -474,6 +489,7 @@ export const CONTEXT_LABEL: Record<string, string> = {
   item: "情报",
   quote: "原句",
   text: "文本",
+  view: "阅读视角",
 };
 
 export const ACTION_LABEL: Record<string, string> = {

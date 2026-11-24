@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  chatTurn,
   createWatchlistWithItems,
   createTask,
   addWatchlistItem,
@@ -32,6 +31,15 @@ import {
   listenWatchlistOpen,
   listUpcomingDeadlines,
   refineDraft,
+  listChatSessions,
+  getChatMessages,
+  deleteChatSession,
+  streamChatTurn,
+  stopChatStream,
+  listenChatStep,
+  listenChatDelta,
+  listenChatDone,
+  listenChatError,
 } from "./api/tauri";
 import type {
   AnnotationRow,
@@ -40,19 +48,24 @@ import type {
   BriefView,
   ChatContext,
   ChatMessage,
+  ChatSessionRow,
+  ChatStepView,
   Draft,
   FilteredItem,
   Item,
+  PlanResult,
   PreviewItem,
   ProviderMeta,
   RunProgressEvent,
   Selection,
+  StoredChatMessage,
+  StreamChatContext,
   TaskRow,
   Watchlist,
   WatchlistItem,
   Workspace,
 } from "./types";
-import { SOURCE_LABEL } from "./types";
+import { CONTEXT_LABEL, SOURCE_LABEL } from "./types";
 import Sidebar from "./components/Sidebar";
 import ChatPanel from "./components/ChatPanel";
 import DeepDiveDrawer from "./components/DeepDiveDrawer";
@@ -65,6 +78,48 @@ import SettingsView from "./views/SettingsView";
 import WatchlistView from "./views/WatchlistView";
 import WatchlistImportModal from "./components/WatchlistImportModal";
 import "./App.css";
+
+const WELCOME_TEXT =
+  "告诉我你关注什么，我会整理成监控任务；也可以把简报条目或选中的句子加进来，直接问我就行。";
+
+const welcomeMessage = (): ChatMessage => ({ id: 0, role: "assistant", text: WELCOME_TEXT });
+
+function parseJson<T>(raw: string | null): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+/** 视角上下文只保留关键信息，避免把整份简报塞进提示词 */
+function truncateText(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max)}…（内容过长已截断）`;
+}
+
+/** 把后端持久化消息还原成界面消息 */
+function messageFromRow(row: StoredChatMessage): ChatMessage {
+  const contextsRaw = parseJson<{ kind: string; title: string }[]>(row.contextsJson);
+  const plan = parseJson<PlanResult>(row.draftJson);
+  const message: ChatMessage = {
+    // 负数 id 避免与本轮临时自增 id 冲突
+    id: -row.id,
+    messageId: row.id,
+    role: row.role,
+    text: row.content,
+    contexts: contextsRaw?.map(
+      (item) => `${CONTEXT_LABEL[item.kind] ?? "上下文"} · ${item.title}`
+    ),
+    steps: parseJson<ChatStepView[]>(row.stepsJson) ?? undefined,
+  };
+  if (plan && row.role === "assistant") {
+    message.draft = plan.draft;
+    message.action = plan.action;
+    message.taskId = plan.taskId;
+  }
+  return message;
+}
 
 export default function App() {
   const idRef = useRef(1);
@@ -82,6 +137,14 @@ export default function App() {
     return window.innerWidth >= 1000;
   });
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+  const [chatWidth, setChatWidth] = useState(() => {
+    const stored = Number(localStorage.getItem("ib.chatwidth.v1"));
+    return Number.isFinite(stored) && stored >= 320 && stored <= 640 ? stored : 380;
+  });
+  const [sessions, setSessions] = useState<ChatSessionRow[]>([]);
+  const [sessionId, setSessionId] = useState<number | null>(null);
+  const [streaming, setStreaming] = useState(false);
+  const streamRef = useRef<{ requestId: string; assistantId: number } | null>(null);
 
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [watchlists, setWatchlists] = useState<Watchlist[]>([]);
@@ -104,13 +167,7 @@ export default function App() {
   const activeRunTaskRef = useRef<number | null>(null);
   const [restoringId, setRestoringId] = useState<number | null>(null);
 
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: 0,
-      role: "assistant",
-      text: "告诉我你关注什么，我会整理成监控任务；也可以把简报条目或选中的句子加进来，直接问我就行。",
-    },
-  ]);
+  const [messages, setMessages] = useState<ChatMessage[]>(() => [welcomeMessage()]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [expandedId, setExpandedId] = useState<number | null>(null);
@@ -189,6 +246,41 @@ export default function App() {
   async function refreshProviders() {
     try {
       setProviders(await listProviders());
+    } catch (e) {
+      setBriefError(String(e));
+    }
+  }
+
+  async function refreshSessions() {
+    try {
+      setSessions(await listChatSessions());
+    } catch {
+      // 会话列表失败不打扰主流程
+    }
+  }
+
+  async function loadSession(id: number) {
+    try {
+      const rows = await getChatMessages(id);
+      const restored = rows.map(messageFromRow);
+      setMessages(restored.length > 0 ? restored : [welcomeMessage()]);
+      setSessionId(id);
+      setExpandedId(null);
+      setRefineTargetId(null);
+      setWatchlistRefineId(null);
+      setChatContext([]);
+    } catch (e) {
+      setBriefError(String(e));
+    }
+  }
+
+  async function removeSession(id: number) {
+    try {
+      await deleteChatSession(id);
+      setSessions(await listChatSessions());
+      if (id === sessionId) {
+        startNewConversation();
+      }
     } catch (e) {
       setBriefError(String(e));
     }
@@ -316,10 +408,121 @@ export default function App() {
     localStorage.setItem("ib.chatbar.v3", chatOpen ? "1" : "0");
   }, [chatOpen]);
 
+  // 启动时加载历史会话，默认打开最近一次
   useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, sending, chatOpen]);
+    void listChatSessions()
+      .then((list) => {
+        setSessions(list);
+        if (list.length > 0) void loadSession(list[0].id);
+      })
+      .catch(() => {
+        // 会话列表加载失败时保持欢迎页
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 流式事件：step / delta / done / error
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const keep = (promise: Promise<() => void>) =>
+      void promise.then((fn) => (disposed ? fn() : unlisteners.push(fn)));
+
+    keep(
+      listenChatStep((event) => {
+        const active = streamRef.current;
+        if (!active || event.requestId !== active.requestId) return;
+        if (event.sessionId) setSessionId(event.sessionId);
+        setMessages((current) =>
+          current.map((message) => {
+            if (message.id !== active.assistantId) return message;
+            const steps = message.steps ? [...message.steps] : [];
+            const index = steps.findIndex((step) => step.stepId === event.stepId);
+            const step: ChatStepView = {
+              stepId: event.stepId,
+              label: event.label,
+              status: event.status,
+            };
+            if (index >= 0) steps[index] = step;
+            else steps.push(step);
+            return { ...message, steps };
+          })
+        );
+      })
+    );
+
+    keep(
+      listenChatDelta((event) => {
+        const active = streamRef.current;
+        if (!active || event.requestId !== active.requestId) return;
+        if (event.sessionId) setSessionId(event.sessionId);
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === active.assistantId
+              ? { ...message, text: message.text + event.content }
+              : message
+          )
+        );
+      })
+    );
+
+    keep(
+      listenChatDone((event) => {
+        const active = streamRef.current;
+        if (!active || event.requestId !== active.requestId) return;
+        setMessages((current) => {
+          let next = current.map((message) =>
+            message.id === active.assistantId
+              ? {
+                  ...message,
+                  text: event.fullText || message.text,
+                  streaming: false,
+                  messageId: event.messageId,
+                  ...(event.plan
+                    ? {
+                        draft: event.plan.draft,
+                        action: event.plan.action,
+                        taskId: event.plan.taskId,
+                      }
+                    : {}),
+                }
+              : message
+          );
+          // 停止时还没产出任何内容：删掉空占位，避免留下空回复
+          if (!event.fullText.trim() && !event.plan) {
+            next = next.filter((message) => message.id !== active.assistantId);
+          }
+          return next;
+        });
+        if (event.sessionId) setSessionId(event.sessionId);
+        void refreshSessions();
+      })
+    );
+
+    keep(
+      listenChatError((event) => {
+        const active = streamRef.current;
+        if (!active || event.requestId !== active.requestId) return;
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === active.assistantId
+              ? { ...message, streaming: false, failed: true, text: message.text || event.message }
+              : message
+          )
+        );
+      })
+    );
+
+    return () => {
+      disposed = true;
+      unlisteners.forEach((fn) => fn());
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem("ib.chatwidth.v1", String(chatWidth));
+  }, [chatWidth]);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -340,6 +543,7 @@ export default function App() {
 
   function addContext(kind: ChatContext["kind"], title: string, content: string) {
     setChatOpen(true);
+    console.info(`[chat] 挂载上下文 kind=${kind} title=${title} 长度=${content.length}字`);
     setChatContext((current) => {
       if (current.some((item) => item.kind === kind && item.title === title)) return current;
       return [...current, { id: nextId(), kind, title, content }].slice(-6);
@@ -375,9 +579,48 @@ export default function App() {
     addContext("task", brief.taskName, content);
   }
 
+  /**
+   * 当前阅读视角的紧凑上下文。
+   * 没有显式挂载条目时自动带上，保证“当前视角：今日简报”不是空标签。
+   */
+  function buildViewContext(): StreamChatContext | null {
+    if (workspace === "brief" && brief) {
+      const lines = [
+        `简报：${brief.taskName || "今日简报"}（${brief.createdAt}）`,
+        ...brief.keyPoints.slice(0, 8).map((point) => `· ${point}`),
+        ...brief.sections.flatMap((section) =>
+          section.items
+            .slice(0, 5)
+            .map((item) => `· [${section.topic}] ${item.title} | ${item.source} | ${item.url}`)
+        ),
+      ];
+      return {
+        kind: "view",
+        title: brief.taskName || "今日简报",
+        content: truncateText(lines.join("\n"), 2400),
+      };
+    }
+    if (workspace === "watchlist" && selectedWatchlist) {
+      const p0 = watchlistItems.filter((item) => item.priority === "P0").slice(0, 20);
+      const lines = [
+        `清单：${selectedWatchlist.name}`,
+        `共 ${watchlistItems.length} 项，P0 ${watchlistItems.filter((i) => i.priority === "P0").length} 项`,
+        ...p0.map(
+          (item) =>
+            `· [P0] ${item.name}${item.level ? `（${item.level}）` : ""}${item.estimatedWindow ? ` · ${item.estimatedWindow}` : ""}`
+        ),
+      ];
+      return {
+        kind: "view",
+        title: `追踪清单 · ${selectedWatchlist.name}`,
+        content: truncateText(lines.join("\n"), 2000),
+      };
+    }
+    return null;
+  }
+
   /** 把当前追踪清单带进对话继续问 AI */
-  function addWatchlistContext() {
-    if (!selectedWatchlist) return;
+  function addWatchlistContext() {    if (!selectedWatchlist) return;
     const p0 = watchlistItems.filter((item) => item.priority === "P0").slice(0, 20);
     const content = [
       `清单：${selectedWatchlist.name}`,
@@ -569,22 +812,116 @@ export default function App() {
     el?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
+  /** 普通对话：走后端 SSE 流式接口，逐字追加 */
+  async function runStreamTurn(
+    text: string,
+    context: StreamChatContext[],
+    options?: { addUser?: boolean; labels?: string[] }
+  ) {
+    if (sending || streaming) return;
+    const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const assistantId = nextId();
+    if (options?.addUser !== false) {
+      setMessages((current) => [
+        ...current,
+        { id: nextId(), role: "user", text, contexts: options?.labels, contextPayload: context },
+      ]);
+    }
+    setMessages((current) => [
+      ...current,
+      { id: assistantId, role: "assistant", text: "", streaming: true, steps: [] },
+    ]);
+    streamRef.current = { requestId, assistantId };
+    setStreaming(true);
+    setSending(true);
+    console.info(
+      `[chat] 流式开始 request=${requestId} session=${sessionId ?? "新会话"} 上下文=${context.length}`,
+      context.map((item) => `${item.kind}/${item.title}/${item.content.length}字`)
+    );
+    try {
+      const createdSessionId = await streamChatTurn({
+        sessionId,
+        requestId,
+        text,
+        context,
+        activeViewContext: viewLabel,
+      });
+      if (createdSessionId != null) setSessionId(createdSessionId);
+    } catch (e) {
+      console.error(`[chat] 流式失败 request=${requestId}`, e);
+      setMessages((current) =>
+        current.map((message) =>
+          message.id === assistantId
+            ? { ...message, streaming: false, failed: true, text: message.text || String(e) }
+            : message
+        )
+      );
+    } finally {
+      setMessages((current) =>
+        current.map((message) =>
+          message.id === assistantId ? { ...message, streaming: false } : message
+        )
+      );
+      if (streamRef.current?.requestId === requestId) streamRef.current = null;
+      setStreaming(false);
+      setSending(false);
+      void refreshSessions();
+    }
+  }
+
+  /** 停止生成：立即恢复输入，后端随后中断流 */
+  function stopGenerating() {
+    const active = streamRef.current;
+    if (!active) return;
+    void stopChatStream(active.requestId);
+    setMessages((current) =>
+      current.map((message) =>
+        message.id === active.assistantId ? { ...message, streaming: false } : message
+      )
+    );
+    streamRef.current = null;
+    setStreaming(false);
+    setSending(false);
+    void refreshSessions();
+  }
+  function regenerate() {
+    if (sending || streaming) return;
+    const lastUser = [...messages].reverse().find((m) => m.role === "user" && m.text.trim());
+    if (!lastUser) return;
+    setMessages((current) => {
+      const index = current.findIndex((m) => m.id === lastUser.id);
+      return index >= 0 ? current.slice(0, index + 1) : current;
+    });
+    void runStreamTurn(lastUser.text, lastUser.contextPayload ?? []);
+  }
+
   async function send() {
     const raw = input.trim();
     const text =
       raw || (chatContext.length ? "请总结我加入的这些内容，并指出值得继续关注的线索。" : "");
-    if (!text || sending) return;
+    if (!text || sending || streaming) return;
 
     const contextLabels = chatContext.map(
       (item) => `${item.kind === "task" ? "任务" : item.kind === "item" ? "情报" : "原句"} · ${item.title}`
     );
+    const contextPayload: StreamChatContext[] = chatContext.map(({ id, kind, title, content }) => ({
+      id,
+      kind,
+      title,
+      content,
+    }));
 
-    setInput("");
-    setMessages((current) => [
-      ...current,
-      { id: nextId(), role: "user", text, contexts: contextLabels },
-    ]);
-    setSending(true);
+    // 没有显式挂载条目时，把当前阅读视角的紧凑内容一并带上，
+    // 避免出现“底部显示当前视角：今日简报”但模型收到空上下文的割裂感。
+    const autoView = contextPayload.length === 0 ? buildViewContext() : null;
+    const outgoingContext = autoView ? [autoView] : contextPayload;
+    const outgoingLabels = autoView
+      ? [...contextLabels, `阅读视角 · ${autoView.title}`]
+      : contextLabels;
+    console.info(
+      `[chat] 发送 session=${sessionId ?? "新会话"} 文本=${text.length}字 上下文=${outgoingContext.length}`,
+      outgoingContext.map((item) => `${item.kind}/${item.title}/${item.content.length}字`)
+    );
 
     const refineTarget =
       refineTargetId != null
@@ -603,8 +940,15 @@ export default function App() {
               !message.watchlistDraft.discarded
           );
 
-    try {
-      if (activeWatchlist && activeWatchlist.watchlistDraft) {
+    setInput("");
+
+    if (activeWatchlist && activeWatchlist.watchlistDraft) {
+      setMessages((current) => [
+        ...current,
+        { id: nextId(), role: "user", text, contexts: contextLabels },
+      ]);
+      setSending(true);
+      try {
         const draft = activeWatchlist.watchlistDraft;
         // 带上最近对话历史 + 上传时背景，后端再拼 profile.hint，模型能接上多轮指代
         const result = await refineWatchlistDraft(draft.items, text, watchlistChatHistory(), draft.summary);
@@ -629,7 +973,7 @@ export default function App() {
               ? { ...message, watchlistDraft: { ...message.watchlistDraft, items: updatedItems } }
               : message
           ),
-          // 助手回复单独成一条气泡；有改动才挂变更小标签，纯探讨不打断草稿卡阅读状态
+          // 助手回复单独成一条；有改动才挂变更小标签，纯探讨不打断草稿卡阅读状态
           {
             id: nextId(),
             role: "assistant",
@@ -645,7 +989,25 @@ export default function App() {
               : {}),
           },
         ]);
-      } else if (refineTarget && refineTarget.draft) {
+        setChatContext([]);
+      } catch (e) {
+        setMessages((current) => [
+          ...current,
+          { id: nextId(), role: "assistant", text: String(e), failed: true },
+        ]);
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
+    if (refineTarget && refineTarget.draft) {
+      setMessages((current) => [
+        ...current,
+        { id: nextId(), role: "user", text, contexts: contextLabels },
+      ]);
+      setSending(true);
+      try {
         const updated = await refineDraft(refineTarget.draft, text);
         setMessages((current) => [
           ...current.map((message) =>
@@ -654,7 +1016,7 @@ export default function App() {
           {
             id: nextId(),
             role: "assistant",
-            text: `已按你的要求调整草稿（原草稿保留为历史）。`,
+            text: "已按你的要求调整草稿（原草稿保留为历史）。",
             draft: updated,
             action: refineTarget.action,
             taskId: refineTarget.taskId,
@@ -662,42 +1024,21 @@ export default function App() {
         ]);
         setRefineTargetId(null);
         setExpandedId(null);
-      } else {
-        const result = await chatTurn(text, chatContext);
-        if (result.mode === "answer" || !result.plan) {
-          setMessages((current) => [
-            ...current,
-            {
-              id: nextId(),
-              role: "assistant",
-              text: result.answer || "这次没有拿到有效回答，可以换个问法再试。",
-            },
-          ]);
-        } else {
-          const plan = result.plan;
-          setMessages((current) => [
-            ...current,
-            {
-              id: nextId(),
-              role: "assistant",
-              text: plan.reply || "已生成新的任务草稿，确认后会生效。",
-              draft: plan.draft,
-              action: plan.action,
-              taskId: plan.taskId,
-            },
-          ]);
-          setExpandedId(null);
-        }
+        setChatContext([]);
+      } catch (e) {
+        setMessages((current) => [
+          ...current,
+          { id: nextId(), role: "assistant", text: String(e), failed: true },
+        ]);
+      } finally {
+        setSending(false);
       }
-      setChatContext([]);
-    } catch (e) {
-      setMessages((current) => [
-        ...current,
-        { id: nextId(), role: "assistant", text: String(e), failed: true },
-      ]);
-    } finally {
-      setSending(false);
+      return;
     }
+
+    // 普通问答：统一走 SSE 流式
+    setChatContext([]);
+    await runStreamTurn(text, outgoingContext, { labels: outgoingLabels });
   }
 
   function patchDraft(messageId: number, patch: Partial<Draft>) {
@@ -747,18 +1088,14 @@ export default function App() {
   }
 
   function startNewConversation() {
-    setMessages([
-      {
-        id: nextId(),
-        role: "assistant",
-        text: "好的，说说你接下来想关注什么。可以直接说主题、频率和不想看的内容。",
-      },
-    ]);
+    setMessages([welcomeMessage()]);
+    setSessionId(null);
     setExpandedId(null);
     setRefineTargetId(null);
     setWatchlistRefineId(null);
     setChatContext([]);
     setChatOpen(true);
+    requestAnimationFrame(() => composerRef.current?.focus());
   }
 
   async function runCurrentTask() {
@@ -891,6 +1228,26 @@ export default function App() {
   const watchlistRefineName =
     messages.find((message) => message.id === watchlistRefineId)?.watchlistDraft?.name ?? "";
 
+  const narrow = viewportWidth < 1000;
+  const effectiveChatWidth = narrow
+    ? Math.min(420, Math.round(viewportWidth * 0.92))
+    : chatWidth;
+  const sessionTitle = sessions.find((session) => session.id === sessionId)?.title ?? "新对话";
+  const viewLabel =
+    workspace === "brief"
+      ? selection.kind === "task"
+        ? selectedTask?.name ?? "任务简报"
+        : "今日简报"
+      : workspace === "watchlist"
+        ? selectedWatchlist
+          ? `追踪清单 · ${selectedWatchlist.name}`
+          : "追踪清单"
+        : workspace === "items"
+          ? "情报库"
+          : workspace === "memory"
+            ? "偏好记忆"
+            : "设置";
+
   return (
     <div className={`app${viewportWidth < 1000 ? " narrow" : ""}`}>
       <Sidebar
@@ -983,10 +1340,17 @@ export default function App() {
 
         <ChatPanel
           open={chatOpen}
+          narrow={narrow}
+          width={effectiveChatWidth}
+          sessions={sessions}
+          sessionId={sessionId}
+          sessionTitle={sessionTitle}
+          viewLabel={viewLabel}
           messages={messages}
           providers={providers}
           input={input}
           sending={sending}
+          streaming={streaming}
           chatContext={chatContext}
           refineTargetId={refineTargetId}
           refineName={refineName}
@@ -995,9 +1359,14 @@ export default function App() {
           composerRef={composerRef}
           onOpen={() => setChatOpen(true)}
           onClose={() => setChatOpen(false)}
+          onWidthChange={setChatWidth}
           onInputChange={setInput}
           onSend={() => void send()}
+          onStop={stopGenerating}
+          onRegenerate={regenerate}
           onNewConversation={startNewConversation}
+          onSelectSession={(id) => void loadSession(id)}
+          onDeleteSession={(id) => void removeSession(id)}
           onRemoveContext={(id) =>
             setChatContext((current) => current.filter((item) => item.id !== id))
           }

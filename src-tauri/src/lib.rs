@@ -923,6 +923,29 @@ async fn run_stream_turn(
     }
 
     let mut steps: Vec<serde_json::Value> = Vec::new();
+    let context_desc = if context.is_empty() {
+        "无".to_string()
+    } else {
+        context
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}/{}/{}字",
+                    c.kind,
+                    preview(&c.title, 20),
+                    c.content.chars().count()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    logging::info(&format!(
+        "chat 流式请求 request={request_id} session={session_id} 历史={}轮 本轮={}字 挂载上下文={}：{context_desc} 阅读视角={}",
+        history.len(),
+        text.chars().count(),
+        context.len(),
+        active_view_context.as_deref().unwrap_or("无"),
+    ));
     emit_chat_step(
         &app,
         &request_id,
@@ -950,6 +973,10 @@ async fn run_stream_turn(
     );
 
     if wants_plan {
+        logging::info(&format!(
+            "chat 意图=任务草稿 request={request_id} 文本={}",
+            preview(&text, 60)
+        ));
         emit_chat_step(
             &app,
             &request_id,
@@ -994,6 +1021,10 @@ async fn run_stream_turn(
             Ok(result) if result.mode == "plan" => {
                 let Some(mut plan) = result.plan else {
                     let msg = "没有从这句话里提取到任务配置，请换个说法再试".to_string();
+                    logging::warn(&format!(
+                        "chat 任务草稿为空 request={request_id} 文本={}",
+                        preview(&text, 60)
+                    ));
                     let _ = app.emit(
                         "chat://error",
                         serde_json::json!({
@@ -1083,6 +1114,9 @@ async fn run_stream_turn(
                 );
             }
             Err(e) => {
+                logging::warn(&format!(
+                    "chat 任务草稿解析失败 request={request_id}: {e}"
+                ));
                 let _ = app.emit(
                     "chat://error",
                     serde_json::json!({
@@ -1108,6 +1142,14 @@ async fn run_stream_turn(
     );
 
     let system = build_chat_system(&active_view_context, &context);
+    logging::info(&format!(
+        "chat 系统提示词 request={request_id} 长度={}字 上下文JSON={}",
+        system.chars().count(),
+        preview(
+            &serde_json::to_string(&context).unwrap_or_else(|_| "序列化失败".to_string()),
+            400
+        )
+    ));
     let history_pairs: Vec<(String, String)> = history
         .iter()
         .map(|turn| (turn.role.clone(), turn.content.clone()))
@@ -1136,6 +1178,11 @@ async fn run_stream_turn(
 
     match streamed {
         Ok(outcome) => {
+            logging::info(&format!(
+                "chat 流式结束 request={request_id} 输出={}字 stopped={}",
+                outcome.text.chars().count(),
+                outcome.stopped
+            ));
             emit_chat_step(
                 &app,
                 &request_id,
@@ -1183,6 +1230,7 @@ async fn run_stream_turn(
             Ok(message_id)
         }
         Err(e) => {
+            logging::warn(&format!("chat 流式失败 request={request_id}: {e}"));
             let _ = app.emit(
                 "chat://error",
                 serde_json::json!({
@@ -1227,17 +1275,36 @@ fn emit_chat_step(
 /// 普通问答的系统提示词：结合多轮历史、阅读视角与挂载上下文
 fn build_chat_system(active_view_context: &Option<String>, context: &[StreamContext]) -> String {
     let contexts_json = serde_json::to_string(context).unwrap_or_else(|_| "[]".to_string());
+    let empty_hint = if context.is_empty() {
+        "（本轮没有额外挂载条目上下文：请直接基于“当前阅读视角”和用户问题作答，\
+         不要回答“没有收到上下文/上下文为空”，也不要要求用户重新提供材料；\
+         确实缺少关键信息时，只追问真正必要的那一项。）"
+    } else {
+        "（以上为用户显式挂载的条目上下文，引用时请写明标题与来源。）"
+    };
     format!(
         "你是 InteBuddy 的伴随对话助手。请结合多轮历史、用户当前阅读视角与附带的上下文作答。\n\
          要求：\n\
          1. 使用清晰的 Markdown 排版（小标题、要点列表、**加粗重点**）。\n\
          2. 严禁编造事实；上下文没有的信息要明确说明未提供。\n\
-         3. 引用具体条目时写明来源标题。\n\n\
+         3. 引用具体条目时写明来源标题。\n\
+         4. 涉及横向对比、多条目的数据罗列时，使用标准 Markdown 表格（表头 + |---| 分隔行）。\n\n\
          当前阅读视角：{}\n\
-         用户挂载上下文（JSON）：{}",
+         用户挂载上下文（JSON）：{}\n{}",
         active_view_context.as_deref().unwrap_or("无"),
-        contexts_json
+        contexts_json,
+        empty_hint
     )
+}
+
+/// 日志用：截断长文本，避免日志被整段提示词撑爆
+fn preview(text: &str, max: usize) -> String {
+    let total = text.chars().count();
+    let mut out: String = text.chars().take(max).collect();
+    if total > max {
+        out.push('…');
+    }
+    out
 }
 
 /// 是否明确表达建/改监控任务意图（仅在没有原句或单条情报上下文时才会被调用）
