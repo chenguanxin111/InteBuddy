@@ -273,6 +273,7 @@ pub fn select_due_items(
 }
 
 /// 核验成功写库：非空覆盖、空值保留旧值。state / next_check_at / reminded_stage 由状态机给出。
+/// clear_stale 为 true 时强制清空 exact_start_at / exact_deadline（清理往年脏日期）。
 #[allow(clippy::too_many_arguments)]
 pub fn apply_probe(
     conn: &Connection,
@@ -287,13 +288,14 @@ pub fn apply_probe(
     next_check_at: Option<&str>,
     reminded_stage: i32,
     checked_at: &str,
+    clear_stale: bool,
 ) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE watchlist_items SET
             estimated_window = COALESCE(?1, estimated_window),
             estimated_month  = COALESCE(?2, estimated_month),
-            exact_start_at   = COALESCE(?3, exact_start_at),
-            exact_deadline   = COALESCE(?4, exact_deadline),
+            exact_start_at   = CASE WHEN ?12 = 1 THEN NULL ELSE COALESCE(?3, exact_start_at) END,
+            exact_deadline   = CASE WHEN ?12 = 1 THEN NULL ELSE COALESCE(?4, exact_deadline) END,
             verified_url     = COALESCE(?5, verified_url),
             latest_update    = COALESCE(?6, latest_update),
             state            = ?7,
@@ -313,7 +315,8 @@ pub fn apply_probe(
             next_check_at,
             reminded_stage,
             checked_at,
-            item_id
+            item_id,
+            clear_stale as i32
         ],
     )?;
     Ok(())
@@ -374,6 +377,7 @@ pub fn rollover_item(
             estimated_month = COALESCE(?1, estimated_month),
             exact_start_at = NULL,
             exact_deadline = NULL,
+            latest_update = '已滚动至下一年度周期，等待新公告',
             state = ?2,
             next_check_at = ?3,
             reminded_stage = 0,
@@ -509,5 +513,132 @@ mod tests {
         let id = create_with_items(&mut conn, "清单", None, None, &[]).unwrap();
         assert_eq!(toggle_status(&conn, id).unwrap(), "paused");
         assert_eq!(toggle_status(&conn, id).unwrap(), "active");
+    }
+
+    #[test]
+    fn select_due_items_respects_limit_filter_and_order() {
+        let mut conn = mem_db();
+        let list = create_with_items(
+            &mut conn,
+            "主清单",
+            None,
+            None,
+            &[
+                draft("U", "P1"),  // URGENT
+                draft("AP", "P0"), // APPROACHING
+                draft("U0", "P0"), // P0 UNLOCATED
+                draft("U1", "P1"), // P1 UNLOCATED
+                draft("C", "P0"),  // CONFIRMED
+                draft("D", "P1"),  // DORMANT
+                draft("X", "P2"),  // P2 永不排期
+                draft("F", "P0"),  // 未到期
+            ],
+        )
+        .unwrap();
+        for (name, state) in [
+            ("U", "URGENT"),
+            ("AP", "APPROACHING"),
+            ("C", "CONFIRMED"),
+            ("D", "DORMANT"),
+        ] {
+            conn.execute(
+                "UPDATE watchlist_items SET state = ?1 WHERE watchlist_id = ?2 AND name = ?3",
+                params![state, list, name],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE watchlist_items SET next_check_at = '2026-12-01 00:00:00'
+             WHERE watchlist_id = ?1 AND name = 'F'",
+            params![list],
+        )
+        .unwrap();
+        // 另一个暂停清单里的 P0 也必须被过滤
+        let paused = create_with_items(&mut conn, "暂停清单", None, None, &[draft("P", "P0")]).unwrap();
+        conn.execute("UPDATE watchlists SET status = 'paused' WHERE id = ?1", params![paused])
+            .unwrap();
+
+        let now = "2026-11-24 10:00:00";
+        let first = select_due_items(&conn, now, 5, None).unwrap();
+        let names: Vec<&str> = first.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["U", "AP", "U0", "U1", "C"]);
+
+        let all = select_due_items(&conn, now, 20, None).unwrap();
+        let all_names: Vec<&str> = all.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(all_names, vec!["U", "AP", "U0", "U1", "C", "D"]);
+        assert!(!all_names.contains(&"X"), "P2 不应排期");
+        assert!(!all_names.contains(&"F"), "未到期条目不应排期");
+        assert!(!all_names.contains(&"P"), "暂停清单条目不应排期");
+
+        // 按清单过滤
+        let scoped = select_due_items(&conn, now, 20, Some(paused)).unwrap();
+        assert!(scoped.is_empty());
+    }
+
+    #[test]
+    fn rollover_item_resets_cycle_fields() {
+        let mut conn = mem_db();
+        let list = create_with_items(&mut conn, "清单", None, None, &[draft("A", "P1")]).unwrap();
+        let id = get_items(&conn, list).unwrap()[0].id;
+        conn.execute(
+            "UPDATE watchlist_items SET
+                exact_start_at = '2026-03-01', exact_deadline = '2026-03-15',
+                reminded_stage = 7, latest_update = '2026 年报名已截止'
+             WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+
+        rollover_item(&conn, id, "DORMANT", Some("2027-02-01 00:00:00"), Some(3)).unwrap();
+        let item = get_item(&conn, id).unwrap().unwrap();
+        assert_eq!(item.state, "DORMANT");
+        assert_eq!(item.exact_start_at, None);
+        assert_eq!(item.exact_deadline, None);
+        assert_eq!(item.reminded_stage, 0);
+        assert_eq!(item.estimated_month, Some(3));
+        assert_eq!(item.next_check_at.as_deref(), Some("2027-02-01 00:00:00"));
+        assert_eq!(item.latest_update.as_deref(), Some("已滚动至下一年度周期，等待新公告"));
+    }
+
+    #[test]
+    fn rollover_item_fills_month_from_hint() {
+        let mut conn = mem_db();
+        let list = create_with_items(&mut conn, "清单", None, None, &[draft("A", "P1")]).unwrap();
+        let id = get_items(&conn, list).unwrap()[0].id;
+        conn.execute("UPDATE watchlist_items SET estimated_month = NULL WHERE id = ?1", params![id])
+            .unwrap();
+
+        rollover_item(&conn, id, "DORMANT", None, Some(5)).unwrap();
+        assert_eq!(get_item(&conn, id).unwrap().unwrap().estimated_month, Some(5));
+    }
+
+    #[test]
+    fn upcoming_deadlines_filters_window_and_p2() {
+        let mut conn = mem_db();
+        let list = create_with_items(
+            &mut conn,
+            "清单",
+            None,
+            None,
+            &[draft("近", "P0"), draft("中", "P0"), draft("远", "P0"), draft("过", "P0"), draft("P2", "P2")],
+        )
+        .unwrap();
+        for (name, deadline) in [
+            ("近", "2026-11-26"),
+            ("中", "2026-12-04"),
+            ("远", "2026-12-20"),
+            ("过", "2026-11-01"),
+            ("P2", "2026-11-27"),
+        ] {
+            conn.execute(
+                "UPDATE watchlist_items SET exact_deadline = ?1 WHERE watchlist_id = ?2 AND name = ?3",
+                params![deadline, list, name],
+            )
+            .unwrap();
+        }
+
+        let rows = upcoming_deadlines(&conn, "2026-11-24", "2026-12-08").unwrap();
+        let names: Vec<&str> = rows.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["近", "中"]);
     }
 }

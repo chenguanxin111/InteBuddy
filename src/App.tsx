@@ -222,6 +222,7 @@ export default function App() {
     setWorkspace("brief");
     setSelection({ kind: "today" });
     void loadBrief({ kind: "today" });
+    void refreshDeadlines();
   }
 
   function selectTask(task: TaskRow) {

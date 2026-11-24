@@ -82,9 +82,10 @@ pub fn next_state(today: NaiveDate, priority: &str, state: &str, info: &TimeInfo
         return ("EXPIRED".to_string(), Some(resume_before_next_year(today, month)));
     }
 
-    // UNLOCATED 摸底阶段的往年旧截止日只作为月份线索，绝不据此判 EXPIRED
-    let deadline = parse_date(info.exact_deadline.as_deref())
-        .filter(|d| !(state == "UNLOCATED" && *d < today));
+    // 尚未锁定当前周期的状态：往年旧截止日只作月份线索，绝不据此判 EXPIRED
+    let deadline = parse_date(info.exact_deadline.as_deref()).filter(|d| {
+        !(matches!(state, "UNLOCATED" | "DORMANT" | "APPROACHING") && *d < today)
+    });
 
     if let Some(deadline) = deadline {
         if today > deadline {

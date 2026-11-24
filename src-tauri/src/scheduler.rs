@@ -168,6 +168,8 @@ async fn watchlist_tick(app: &AppHandle) {
 
     if items.is_empty() {
         crate::logging::info("追踪清单本轮无到期条目");
+    } else if cfg.api_key.trim().is_empty() {
+        crate::logging::warn("未配置大模型 API Key，跳过追踪清单自动核验");
     } else if probe::available_search_sources(&configs).is_empty() {
         // 没配置联网搜索源时只记一条警告，不逐条刷屏
         crate::logging::warn("未启用可用联网搜索源，跳过追踪清单自动核验");

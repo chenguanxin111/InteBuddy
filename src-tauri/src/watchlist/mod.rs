@@ -123,7 +123,7 @@ use rusqlite::Connection;
 
 use crate::providers::ProviderConfig;
 use crate::settings::LlmConfig;
-use state_machine::{fmt_date, parse_date, TimeInfo};
+use state_machine::{parse_date, TimeInfo};
 
 /// 单条核验结果（返回给前端展示）
 #[derive(Debug, Clone, Serialize)]
@@ -150,8 +150,9 @@ pub async fn probe_and_persist(
 
     let old_month = parse_date(item.exact_deadline.as_deref()).map(|d| d.month() as i32);
     let estimated_month = fields.estimated_month.or(item.estimated_month);
-    // 探测未返回新截止日时沿用旧值；但 UNLOCATED 摸底阶段绝不复活往年已过期的截止日
-    let old_deadline_is_stale = item.state == "UNLOCATED"
+    // 探测未返回新截止日时沿用旧值；UNLOCATED/DORMANT/APPROACHING 的往年旧截止日一律视为脏数据
+    let old_deadline_is_stale = fields.exact_deadline.is_none()
+        && matches!(item.state.as_str(), "UNLOCATED" | "DORMANT" | "APPROACHING")
         && parse_date(item.exact_deadline.as_deref())
             .map(|d| d < today)
             .unwrap_or(false);
@@ -189,6 +190,7 @@ pub async fn probe_and_persist(
             next_check_at.as_deref(),
             reminded,
             &checked_at,
+            old_deadline_is_stale,
         )
         .map_err(|e| e.to_string())?;
     }
@@ -204,10 +206,10 @@ pub async fn probe_and_persist(
     })
 }
 
-/// 核验失败：按 now + 6h 退避，绝不改动已有字段。
+/// 核验失败：按 now + 6h 退避（保留时分秒），绝不改动已有字段。
 pub fn backoff_failed(db: &Arc<Mutex<Connection>>, item_id: i64) {
     let now = Local::now();
-    let retry = fmt_date((now + Duration::hours(6)).date_naive());
+    let retry = (now + Duration::hours(6)).format("%Y-%m-%d %H:%M:%S").to_string();
     let checked_at = now.format("%Y-%m-%d %H:%M:%S").to_string();
     if let Ok(conn) = db.lock() {
         let _ = store::mark_check_failed(&conn, item_id, &retry, &checked_at);

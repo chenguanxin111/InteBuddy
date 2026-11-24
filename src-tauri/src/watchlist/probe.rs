@@ -106,7 +106,7 @@ pub async fn probe_item(
 
     // 2) 联网补查：按状态差异化构造检索词（带主办方防重名、覆盖跨年届次）
     let query = build_query(item, today);
-    let mut found_titles: Vec<String> = Vec::new();
+    let mut search_hits = 0usize;
     let mut fetched_official = false;
 
     for source in sources.iter().take(2) {
@@ -122,12 +122,12 @@ pub async fn probe_item(
         };
         match providers::search(source, &request, pcfg, &[]).await {
             Ok(list) => {
+                search_hits += list.len();
                 for it in list.iter() {
                     evidence.push_str(&format!(
                         "- {} | {}\n  {}\n",
                         it.title, it.url, it.snippet
                     ));
-                    found_titles.push(it.title.clone());
                 }
                 // 对高可信官网结果最多补抓 1 条正文
                 if !fetched_official {
@@ -147,16 +147,18 @@ pub async fn probe_item(
             }
             Err(e) => crate::logging::warn(&format!("核验搜索 {source} 失败: {e}")),
         }
-        if !evidence.is_empty() {
+        // 只有本次联网真的命中才停；否则继续尝试下一个搜索源
+        if search_hits > 0 {
             break;
         }
     }
 
-    if evidence.trim().is_empty() {
+    // 所有搜索源都没命中：不再用已判定无新信息的旧正文重复抽取
+    if search_hits == 0 {
         return Err(format!(
-            "未检索到「{}」的有效信息（已尝试 {}）",
+            "未检索到「{}」的有效信息（已尝试 {} 个搜索源）",
             item.name,
-            found_titles.len()
+            sources.len().min(2)
         ));
     }
 
@@ -168,10 +170,15 @@ pub async fn probe_item(
 
 // ---------- 检索词 ----------
 
-/// 按状态差异化构造搜索词；含主办方防重名；10-12 月或赛期已过时覆盖次年届次。
+/// 按状态差异化构造搜索词；含主办方防重名；跨年时覆盖今年与次年届次。
 pub fn build_query(item: &WatchlistItemRow, today: NaiveDate) -> String {
     let organizer = item.organizer.as_deref().unwrap_or("").trim().to_string();
-    let target_year = target_year(item, today);
+    let years = query_years(item, today);
+    let year_token = years
+        .iter()
+        .map(|y| y.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
     let name = item.name.trim();
 
     let mut parts = vec![name.to_string()];
@@ -186,12 +193,13 @@ pub fn build_query(item: &WatchlistItemRow, today: NaiveDate) -> String {
         parts.push("往年".to_string());
         parts.push("历年".to_string());
         parts.push("月份".to_string());
-        if target_year != today.year() {
-            parts.push(format!("{target_year}届"));
+        // 有跨年/次年线索时才补年份，避免用当年年份把往年规律搜没了
+        if years.len() > 1 || years.first() != Some(&today.year()) {
+            parts.push(year_token);
         }
     } else {
         // 盯防：最新公告与截止变动
-        parts.push(format!("{target_year}"));
+        parts.push(year_token);
         parts.push("报名通知".to_string());
         parts.push("截止时间".to_string());
         parts.push("最新".to_string());
@@ -199,17 +207,29 @@ pub fn build_query(item: &WatchlistItemRow, today: NaiveDate) -> String {
     parts.join(" ")
 }
 
-/// 目标届次年份：10-12 月或赛事常规月份已过，则面向次年
-fn target_year(item: &WatchlistItemRow, today: NaiveDate) -> i32 {
-    if today.month() >= 10 {
-        return today.year() + 1;
-    }
-    if let Some(month) = item.estimated_month.filter(|m| (1..=12).contains(m)) {
-        if (month as u32) < today.month() {
-            return today.year() + 1;
+/// 检索目标年份，可能有多个（年底需要同时覆盖今年与次年）。
+/// 优先级：未过期截止日 → 预计月份 → 年底兜底。
+fn query_years(item: &WatchlistItemRow, today: NaiveDate) -> Vec<i32> {
+    // 已有当前有效周期的截止日：直接以截止日所在年份为准
+    if let Some(deadline) = parse_date(item.exact_deadline.as_deref()) {
+        if deadline >= today {
+            return vec![deadline.year()];
         }
     }
-    today.year()
+    // 预计月份：本月及以后仍是今年，早于本月才是明年
+    if let Some(month) = item.estimated_month.filter(|m| (1..=12).contains(m)) {
+        let year = if (month as u32) >= today.month() {
+            today.year()
+        } else {
+            today.year() + 1
+        };
+        return vec![year];
+    }
+    // 都没有且处于 10-12 月：同时带今年与明年，避免漏掉年底本年度赛事或跨年新届次
+    if today.month() >= 10 {
+        return vec![today.year(), today.year() + 1];
+    }
+    vec![today.year()]
 }
 
 /// 粗略判断是否为官方/教育网域名，用于补抓正文
@@ -375,8 +395,14 @@ fn validate(
         fields.verified_url = Some(trusted_url.to_string());
     }
 
-    // 往年旧截止日防误判：摸底阶段 + 已过去的截止日 → 只留月份规律
-    if item.state == "UNLOCATED" {
+    // 往年旧截止日防误判：尚未锁定当前周期截止日 + 已过去的截止日 → 只留月份规律。
+    // 覆盖 UNLOCATED / DORMANT / APPROACHING，避免模型误填去年日期直接判 EXPIRED。
+    let has_current_deadline = item
+        .exact_deadline
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !has_current_deadline {
         if let Some(deadline) = parse_date(fields.exact_deadline.as_deref()) {
             if deadline < today {
                 if fields.estimated_month.is_none() {
@@ -431,15 +457,35 @@ mod tests {
         assert!(q.contains("蓝桥杯"));
         assert!(q.contains("工信部"));
         assert!(q.contains("往年"));
-        assert!(q.contains("2027届")); // 11 月覆盖次年
+        // 11 月无月份线索：同时覆盖今年与次年
+        assert!(q.contains("2026"));
+        assert!(q.contains("2027"));
     }
 
     #[test]
     fn approaching_query_targets_latest_notice() {
         let q = build_query(&item("APPROACHING", None), today());
+        assert!(q.contains("2026"));
         assert!(q.contains("2027"));
         assert!(q.contains("报名通知"));
         assert!(q.contains("截止时间"));
+    }
+
+    #[test]
+    fn november_uses_current_year_for_december_event() {
+        // 11 月查预计 12 月的赛事：应仍搜今年，而不是一刀切跳到明年
+        let q = build_query(&item("APPROACHING", Some(12)), today());
+        assert!(q.contains("2026"));
+        assert!(!q.contains("2027"));
+    }
+
+    #[test]
+    fn deadline_year_wins_over_month_hint() {
+        let mut it = item("CONFIRMED", Some(3));
+        it.exact_deadline = Some("2026-12-20".into());
+        let q = build_query(&it, today());
+        assert!(q.contains("2026"));
+        assert!(!q.contains("2027"));
     }
 
     #[test]
@@ -462,6 +508,22 @@ mod tests {
         };
         let out = validate(fields, &item("CONFIRMED", None), today(), "无关证据", "");
         assert_eq!(out.verified_url, None);
+    }
+
+    #[test]
+    fn old_deadline_blocked_for_dormant_and_approaching() {
+        // DORMANT / APPROACHING 尚未锁定当前周期，模型误填往年旧日期必须被拦下
+        for state in ["DORMANT", "APPROACHING"] {
+            let fields = ProbeFields {
+                exact_deadline: Some("2025-03-15".into()),
+                exact_start_at: Some("2025-01-10".into()),
+                ..Default::default()
+            };
+            let out = validate(fields, &item(state, None), today(), "", "");
+            assert_eq!(out.exact_deadline, None, "{state} 不应保留往年截止日");
+            assert_eq!(out.exact_start_at, None, "{state} 不应保留往年开始日");
+            assert_eq!(out.estimated_month, Some(3), "{state} 应提取月份规律");
+        }
     }
 
     #[test]

@@ -510,7 +510,17 @@ async fn probe_watchlist_item(
             item,
         )
     };
-    if watchlist::probe::available_search_sources(&configs).is_empty() && item.verified_url.is_none() {
+    if cfg.api_key.trim().is_empty() {
+        return Err("尚未配置大模型 API Key，请先到设置页完成配置".to_string());
+    }
+    let search_available = !watchlist::probe::available_search_sources(&configs).is_empty();
+    let can_fetch_directly = item
+        .verified_url
+        .as_deref()
+        .map(|url| url.starts_with("http"))
+        .unwrap_or(false)
+        && matches!(item.state.as_str(), "APPROACHING" | "CONFIRMED" | "URGENT");
+    if !search_available && !can_fetch_directly {
         return Err(watchlist::probe::no_source_message());
     }
     let db = state.db.clone();
@@ -548,6 +558,13 @@ async fn probe_watchlist_batch(
     watchlist_id: Option<i64>,
     max_items: Option<usize>,
 ) -> Result<watchlist::BatchOutcome, String> {
+    // 先拿互斥锁再取到期快照，避免与后台批处理并发读到同一批条目
+    let db = state.db.clone();
+    let lock = state.watchlist_lock.clone();
+    let _guard = lock
+        .try_lock()
+        .map_err(|_| "已有核验任务正在执行，请稍后再试".to_string())?;
+
     let (cfg, configs, items) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         let cfg = settings::load_llm(&conn);
@@ -559,6 +576,9 @@ async fn probe_watchlist_batch(
         (cfg, configs, items)
     };
 
+    if cfg.api_key.trim().is_empty() {
+        return Err("尚未配置大模型 API Key，请先到设置页完成配置".to_string());
+    }
     if watchlist::probe::available_search_sources(&configs).is_empty() {
         return Err(watchlist::probe::no_source_message());
     }
@@ -569,12 +589,6 @@ async fn probe_watchlist_batch(
             failed: 0,
         });
     }
-
-    let db = state.db.clone();
-    let lock = state.watchlist_lock.clone();
-    let _guard = lock
-        .try_lock()
-        .map_err(|_| "已有核验任务正在执行，请稍后再试".to_string())?;
 
     let total = items.len();
     let mut succeeded = 0usize;

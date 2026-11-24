@@ -58,6 +58,7 @@ export default function WatchlistView({
   const [keyword, setKeyword] = useState("");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [adding, setAdding] = useState(false);
   const [addForm, setAddForm] = useState({ name: "", level: "", priority: "P1" as Priority, estimatedWindow: "" });
   const [savingAdd, setSavingAdd] = useState(false);
@@ -150,10 +151,13 @@ export default function WatchlistView({
   async function runBatch() {
     setProbing(true);
     setError("");
+    setNotice("");
     try {
       const result = await probeWatchlistBatch(watchlist.id);
       if (result.total === 0) {
-        setError("当前没有到期待摸底的条目");
+        setNotice("当前没有到期需要摸底的条目");
+      } else {
+        setNotice(`已完成 ${result.succeeded} 项，失败 ${result.failed} 项`);
       }
       onChanged();
     } catch (e) {
@@ -244,6 +248,7 @@ export default function WatchlistView({
         </div>
       </header>
 
+      {notice ? <p className="status">{notice}</p> : null}
       {error ? <p className="err">{error}</p> : null}
 
       {progress ? (
