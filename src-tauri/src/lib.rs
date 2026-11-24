@@ -23,6 +23,8 @@ use tauri::{Emitter, Manager, State, WindowEvent};
 
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
+    /// 追踪清单核验互斥：防止后台自动批处理与手动摸底并发重复消耗额度
+    pub watchlist_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[tauri::command]
@@ -400,11 +402,19 @@ fn update_watchlist_item(
     triage_reason: Option<String>,
 ) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let before = watchlist::store::get_item(&conn, item_id).map_err(|e| e.to_string())?;
     watchlist::store::update_item(
         &conn, item_id, name.as_deref(), priority.as_deref(), notes.as_deref(),
         estimated_window.as_deref(), verified_url.as_deref(), triage_reason.as_deref(),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // 分级变化时同步排期：P2 清空、P2→P0/P1 重算
+    if let Some(p) = priority.as_deref() {
+        if let Some(item) = before {
+            watchlist::apply_priority_schedule(&conn, &item, p).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -417,7 +427,16 @@ fn batch_update_priority(
         return Err("无效的分级".to_string());
     }
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    watchlist::store::batch_update_priority(&conn, &item_ids, &priority).map_err(|e| e.to_string())
+    let before: Vec<watchlist::store::WatchlistItemRow> = item_ids
+        .iter()
+        .filter_map(|id| watchlist::store::get_item(&conn, *id).ok().flatten())
+        .collect();
+    let count =
+        watchlist::store::batch_update_priority(&conn, &item_ids, &priority).map_err(|e| e.to_string())?;
+    for item in before {
+        watchlist::apply_priority_schedule(&conn, &item, &priority).map_err(|e| e.to_string())?;
+    }
+    Ok(count)
 }
 
 #[tauri::command]
@@ -469,6 +488,178 @@ async fn refine_watchlist_draft(
         &profile_hint,
     )
     .await
+}
+
+// ---------- 1.3B 追踪清单：核验与排期 ----------
+
+/// 手动核验单条
+#[tauri::command]
+async fn probe_watchlist_item(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    item_id: i64,
+) -> Result<watchlist::ProbeOutcome, String> {
+    let (cfg, configs, item) = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let item = watchlist::store::get_item(&conn, item_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        (
+            settings::load_llm(&conn),
+            providers::load_configs(&conn),
+            item,
+        )
+    };
+    if watchlist::probe::available_search_sources(&configs).is_empty() && item.verified_url.is_none() {
+        return Err(watchlist::probe::no_source_message());
+    }
+    let db = state.db.clone();
+    let lock = state.watchlist_lock.clone();
+    let _guard = lock
+        .try_lock()
+        .map_err(|_| "已有核验任务正在执行，请稍后再试".to_string())?;
+
+    match watchlist::probe_and_persist(&db, &cfg, &configs, item.clone()).await {
+        Ok(outcome) => {
+            let payload = serde_json::json!({
+                "watchlistId": item.watchlist_id,
+                "itemId": item.id,
+                "current": 1,
+                "total": 1,
+                "itemName": item.name,
+                "detail": "核验完成",
+                "done": true,
+            });
+            let _ = app.emit("watchlist://progress", payload);
+            Ok(outcome)
+        }
+        Err(e) => {
+            watchlist::backoff_failed(&db, item.id);
+            Err(e)
+        }
+    }
+}
+
+/// 手动分批摸底（最多 5 条）
+#[tauri::command]
+async fn probe_watchlist_batch(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    watchlist_id: Option<i64>,
+    max_items: Option<usize>,
+) -> Result<watchlist::BatchOutcome, String> {
+    let (cfg, configs, items) = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let cfg = settings::load_llm(&conn);
+        let configs = providers::load_configs(&conn);
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let limit = max_items.unwrap_or(5).clamp(1, 5);
+        let items = watchlist::store::select_due_items(&conn, &now, limit, watchlist_id)
+            .map_err(|e| e.to_string())?;
+        (cfg, configs, items)
+    };
+
+    if watchlist::probe::available_search_sources(&configs).is_empty() {
+        return Err(watchlist::probe::no_source_message());
+    }
+    if items.is_empty() {
+        return Ok(watchlist::BatchOutcome {
+            total: 0,
+            succeeded: 0,
+            failed: 0,
+        });
+    }
+
+    let db = state.db.clone();
+    let lock = state.watchlist_lock.clone();
+    let _guard = lock
+        .try_lock()
+        .map_err(|_| "已有核验任务正在执行，请稍后再试".to_string())?;
+
+    let total = items.len();
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    for (index, item) in items.into_iter().enumerate() {
+        emit_watchlist_progress(&app, &item, index, total, "正在核验", false);
+        match watchlist::probe_and_persist(&db, &cfg, &configs, item.clone()).await {
+            Ok(_) => {
+                succeeded += 1;
+                emit_watchlist_progress(&app, &item, index + 1, total, "核验完成", index + 1 == total);
+            }
+            Err(e) => {
+                failed += 1;
+                crate::logging::warn(&format!("手动核验 #{} 失败: {e}", item.id));
+                watchlist::backoff_failed(&db, item.id);
+                emit_watchlist_progress(
+                    &app,
+                    &item,
+                    index + 1,
+                    total,
+                    "核验失败，6 小时后重试",
+                    index + 1 == total,
+                );
+            }
+        }
+    }
+
+    Ok(watchlist::BatchOutcome {
+        total,
+        succeeded,
+        failed,
+    })
+}
+
+/// 手动滚动至下一年
+#[tauri::command]
+fn rollover_watchlist_item(state: State<'_, AppState>, item_id: i64) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let item = watchlist::store::get_item(&conn, item_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "条目不存在".to_string())?;
+    let today = chrono::Local::now().date_naive();
+    let old_month = watchlist::state_machine::parse_date(item.exact_deadline.as_deref())
+        .map(|d| chrono::Datelike::month(&d) as i32);
+    let month_hint = item.estimated_month.or(old_month);
+    let (new_state, next) = watchlist::state_machine::rollover_state(today, &item.priority, month_hint);
+    watchlist::store::rollover_item(&conn, item_id, &new_state, next.as_deref(), month_hint)
+        .map_err(|e| e.to_string())
+}
+
+/// 未来 N 天内即将截止的条目（今日总览倒计时）
+#[tauri::command]
+fn list_upcoming_deadlines(
+    state: State<'_, AppState>,
+    days: Option<i64>,
+) -> Result<Vec<watchlist::store::WatchlistItemRow>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let today = chrono::Local::now().date_naive();
+    let end = today + chrono::Duration::days(days.unwrap_or(14).clamp(1, 90));
+    watchlist::store::upcoming_deadlines(
+        &conn,
+        &today.format("%Y-%m-%d").to_string(),
+        &end.format("%Y-%m-%d").to_string(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn emit_watchlist_progress(
+    app: &tauri::AppHandle,
+    item: &watchlist::store::WatchlistItemRow,
+    current: usize,
+    total: usize,
+    detail: &str,
+    done: bool,
+) {
+    let payload = serde_json::json!({
+        "watchlistId": item.watchlist_id,
+        "itemId": item.id,
+        "current": current,
+        "total": total,
+        "itemName": item.name,
+        "detail": detail,
+        "done": done,
+    });
+    let _ = app.emit("watchlist://progress", payload);
 }
 
 #[tauri::command]
@@ -1362,10 +1553,11 @@ pub fn run() {
             let conn = db::init(app.handle())?;
             app.manage(AppState {
                 db: Arc::new(Mutex::new(conn)),
+                watchlist_lock: Arc::new(tokio::sync::Mutex::new(())),
             });
             tray::create(app.handle())?;
 
-            // 通知点击：显示主窗口并通知前端跳转到对应简报
+            // 通知点击：先看赛事追踪，再看简报，避免互相误触发
             {
                 use tauri_plugin_notification::NotificationExt;
                 let handle = app.handle().clone();
@@ -1373,9 +1565,12 @@ pub fn run() {
                     if action.action_id() != "tap" {
                         return;
                     }
-                    let brief_id = action
-                        .notification()
-                        .and_then(|notification| notification.extra().get("briefId"))
+                    let notification = action.notification();
+                    let watchlist_id = notification
+                        .and_then(|n| n.extra().get("watchlistId"))
+                        .and_then(|value| value.as_i64());
+                    let brief_id = notification
+                        .and_then(|n| n.extra().get("briefId"))
                         .and_then(|value| value.as_i64());
 
                     if let Some(window) = handle.get_webview_window("main") {
@@ -1383,6 +1578,14 @@ pub fn run() {
                         let _ = window.unminimize();
                         let _ = window.set_focus();
                     }
+
+                    // 赛事提醒优先：只发 watchlist://open 并直接返回
+                    if let Some(id) = watchlist_id {
+                        logging::info(&format!("通知被点击，跳转追踪清单 {id}"));
+                        let _ = handle.emit("watchlist://open", id);
+                        return;
+                    }
+
                     logging::info(&format!("通知被点击，跳转简报 {brief_id:?}"));
                     let _ = handle.emit("brief://open", brief_id);
                 }) {
@@ -1391,6 +1594,7 @@ pub fn run() {
             }
 
             scheduler::spawn(app.handle().clone());
+            scheduler::spawn_watchlist(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1445,6 +1649,10 @@ pub fn run() {
             add_watchlist_item,
             delete_watchlist_item,
             refine_watchlist_draft,
+            probe_watchlist_item,
+            probe_watchlist_batch,
+            rollover_watchlist_item,
+            list_upcoming_deadlines,
             submit_feedback,
             list_preferences,
             confirm_preference,

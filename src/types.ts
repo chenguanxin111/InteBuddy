@@ -35,7 +35,7 @@ export type WatchlistItem = {
   state: string;
   estimatedWindow: string | null;
   estimatedMonth: number | null;
-  exactStartDate: string | null;
+  exactStartAt: string | null;
   exactDeadline: string | null;
   verifiedUrl: string | null;
   latestUpdate: string | null;
@@ -44,6 +44,35 @@ export type WatchlistItem = {
   remindedStage: number;
   createdAt: string;
   updatedAt: string;
+};
+
+/** 单条核验结果 */
+export type WatchlistProbeOutcome = {
+  itemId: number;
+  state: string;
+  nextCheckAt: string | null;
+  estimatedMonth: number | null;
+  exactDeadline: string | null;
+  verifiedUrl: string | null;
+  latestUpdate: string | null;
+};
+
+/** 分批摸底结果 */
+export type WatchlistBatchResult = {
+  total: number;
+  succeeded: number;
+  failed: number;
+};
+
+/** 追踪清单核验进度事件 */
+export type WatchlistProgressEvent = {
+  watchlistId: number;
+  itemId: number;
+  current: number;
+  total: number;
+  itemName: string;
+  detail: string;
+  done: boolean;
 };
 
 /** AI 抽取预览条目（导入前可编辑） */
@@ -77,7 +106,7 @@ export type ItemDraft = {
   triageReason?: string | null;
   estimatedWindow?: string | null;
   estimatedMonth?: number | null;
-  exactStartDate?: string | null;
+  exactStartAt?: string | null;
   exactDeadline?: string | null;
   verifiedUrl?: string | null;
 };

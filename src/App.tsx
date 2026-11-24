@@ -29,6 +29,8 @@ import {
   listenBriefOpen,
   listenRunProgress,
   listenTasksChanged,
+  listenWatchlistOpen,
+  listUpcomingDeadlines,
   refineDraft,
 } from "./api/tauri";
 import type {
@@ -84,6 +86,7 @@ export default function App() {
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [watchlists, setWatchlists] = useState<Watchlist[]>([]);
   const [watchlistItems, setWatchlistItems] = useState<WatchlistItem[]>([]);
+  const [deadlines, setDeadlines] = useState<WatchlistItem[]>([]);
   const [importOpen, setImportOpen] = useState(false);
   const [providers, setProviders] = useState<ProviderMeta[]>([]);
   const [items, setItems] = useState<Item[]>([]);
@@ -134,9 +137,18 @@ export default function App() {
       ? watchlists.find((w) => w.id === selection.watchlistId) ?? null
       : null;
 
+  async function refreshDeadlines() {
+    try {
+      setDeadlines(await listUpcomingDeadlines(14));
+    } catch {
+      // 倒计时为增强信息，失败静默
+    }
+  }
+
   async function refreshWatchlists() {
     try {
       setWatchlists(await listWatchlists());
+      void refreshDeadlines();
     } catch (e) {
       setBriefError(String(e));
     }
@@ -164,6 +176,7 @@ export default function App() {
       ]);
       setTasks(taskList);
       setWatchlists(await listWatchlists());
+      void refreshDeadlines();
       setProviders(providerList);
       setItems(list);
       setTotal(count);
@@ -243,6 +256,7 @@ export default function App() {
     let unlistenBrief: (() => void) | undefined;
     let unlistenTasks: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
+    let unlistenWatchlist: (() => void) | undefined;
 
     void listenBriefOpen((id) => void openBriefById(id)).then((fn) => {
       if (disposed) fn();
@@ -266,12 +280,23 @@ export default function App() {
       if (disposed) fn();
       else unlistenProgress = fn;
     });
+    void listenWatchlistOpen((id) => {
+      if (id == null) {
+        setWorkspace("watchlist");
+        return;
+      }
+      void selectWatchlist(id);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenWatchlist = fn;
+    });
 
     return () => {
       disposed = true;
       unlistenBrief?.();
       unlistenTasks?.();
       unlistenProgress?.();
+      unlistenWatchlist?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -904,6 +929,8 @@ export default function App() {
             }
             error={briefError}
             message={briefMessage}
+            deadlines={deadlines}
+            onOpenWatchlist={(id) => void selectWatchlist(id)}
             onRun={() => void runCurrentTask()}
             onEdit={() => selectedTask && setEditorTask(selectedTask)}
             onToggleStatus={() => void toggleStatus()}

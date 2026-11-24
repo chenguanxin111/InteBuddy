@@ -2,6 +2,8 @@
 // 拆分为 extract（抽取/分块/JSON 容错）与 store（数据库读写）。
 
 pub mod extract;
+pub mod probe;
+pub mod state_machine;
 pub mod store;
 
 use serde::{Deserialize, Serialize};
@@ -109,4 +111,188 @@ pub struct RefineResult {
     pub updates: Vec<DraftUpdate>,
     #[serde(default)]
     pub remove_indices: Vec<usize>,
+}
+
+// ---------- 1.3B 核验编排 ----------
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use chrono::{Datelike, Duration, Local, NaiveDate};
+use rusqlite::Connection;
+
+use crate::providers::ProviderConfig;
+use crate::settings::LlmConfig;
+use state_machine::{fmt_date, parse_date, TimeInfo};
+
+/// 单条核验结果（返回给前端展示）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeOutcome {
+    pub item_id: i64,
+    pub state: String,
+    pub next_check_at: Option<String>,
+    pub estimated_month: Option<i32>,
+    pub exact_deadline: Option<String>,
+    pub verified_url: Option<String>,
+    pub latest_update: Option<String>,
+}
+
+/// 核验单条并落库：探测 → 状态机 → 非空覆盖写库。
+pub async fn probe_and_persist(
+    db: &Arc<Mutex<Connection>>,
+    cfg: &LlmConfig,
+    configs: &HashMap<String, ProviderConfig>,
+    item: store::WatchlistItemRow,
+) -> Result<ProbeOutcome, String> {
+    let today = Local::now().date_naive();
+    let fields = probe::probe_item(cfg, configs, &item, today).await?;
+
+    let old_month = parse_date(item.exact_deadline.as_deref()).map(|d| d.month() as i32);
+    let estimated_month = fields.estimated_month.or(item.estimated_month);
+    // 探测未返回新截止日时沿用旧值；但 UNLOCATED 摸底阶段绝不复活往年已过期的截止日
+    let old_deadline_is_stale = item.state == "UNLOCATED"
+        && parse_date(item.exact_deadline.as_deref())
+            .map(|d| d < today)
+            .unwrap_or(false);
+    let effective_deadline = fields
+        .exact_deadline
+        .clone()
+        .or_else(|| if old_deadline_is_stale { None } else { item.exact_deadline.clone() });
+
+    let info = TimeInfo {
+        estimated_month,
+        exact_deadline: effective_deadline.clone(),
+        old_deadline_month: old_month,
+        cancelled_this_year: fields.cancelled_this_year,
+        just_probed: true,
+    };
+    let (new_state, next_check_at) = state_machine::next_state(today, &item.priority, &item.state, &info);
+
+    // 官方延期使截止日回到 7 天外时重置提醒阶梯
+    let new_deadline = parse_date(effective_deadline.as_deref());
+    let reminded = state_machine::stage_after_new_deadline(today, new_deadline, item.reminded_stage);
+
+    let checked_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        store::apply_probe(
+            &conn,
+            item.id,
+            fields.estimated_window.as_deref(),
+            fields.estimated_month,
+            fields.exact_start_at.as_deref(),
+            fields.exact_deadline.as_deref(),
+            fields.verified_url.as_deref(),
+            fields.latest_update.as_deref(),
+            &new_state,
+            next_check_at.as_deref(),
+            reminded,
+            &checked_at,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    Ok(ProbeOutcome {
+        item_id: item.id,
+        state: new_state,
+        next_check_at,
+        estimated_month,
+        exact_deadline: effective_deadline,
+        verified_url: fields.verified_url.or(item.verified_url),
+        latest_update: fields.latest_update,
+    })
+}
+
+/// 核验失败：按 now + 6h 退避，绝不改动已有字段。
+pub fn backoff_failed(db: &Arc<Mutex<Connection>>, item_id: i64) {
+    let now = Local::now();
+    let retry = fmt_date((now + Duration::hours(6)).date_naive());
+    let checked_at = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    if let Ok(conn) = db.lock() {
+        let _ = store::mark_check_failed(&conn, item_id, &retry, &checked_at);
+    }
+}
+
+/// 纯本地日历刷新：状态不变则保留原排期；P2 不参与。
+pub fn refresh_schedule(db: &Arc<Mutex<Connection>>, today: NaiveDate) {
+    let Ok(items) = (|| {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        store::list_active_items(&conn).map_err(|e| e.to_string())
+    })() else {
+        return;
+    };
+
+    for item in items {
+        let deadline = parse_date(item.exact_deadline.as_deref());
+        let old_month = deadline.map(|d| d.month() as i32);
+
+        // 超期 14 天自动滚动至下一年
+        if item.state == "EXPIRED" {
+            if let Some(d) = deadline {
+                if (today - d).num_days() > 14 {
+                    let month_hint = item.estimated_month.or(old_month);
+                    let (state, next) = state_machine::rollover_state(today, &item.priority, month_hint);
+                    if let Ok(conn) = db.lock() {
+                        let _ = store::rollover_item(&conn, item.id, &state, next.as_deref(), month_hint);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let info = TimeInfo {
+            estimated_month: item.estimated_month,
+            exact_deadline: item.exact_deadline.clone(),
+            old_deadline_month: old_month,
+            cancelled_this_year: false,
+            just_probed: false,
+        };
+        let (state, next) = state_machine::next_state(today, &item.priority, &item.state, &info);
+        if state != item.state {
+            if let Ok(conn) = db.lock() {
+                let _ = store::update_schedule(&conn, item.id, &state, next.as_deref());
+            }
+        }
+    }
+}
+
+/// 分批摸底结果
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchOutcome {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+}
+
+/// 手动改分级后的排期同步：
+/// - 改成 P2：清空 next_check_at，不再消耗额度
+/// - 从 P2 改回 P0/P1：按状态机重算；UNLOCATED 置空立即入队
+pub fn apply_priority_schedule(
+    conn: &Connection,
+    item: &store::WatchlistItemRow,
+    new_priority: &str,
+) -> rusqlite::Result<()> {
+    if new_priority == "P2" {
+        conn.execute(
+            "UPDATE watchlist_items SET next_check_at = NULL, updated_at = datetime('now') WHERE id = ?1",
+            rusqlite::params![item.id],
+        )?;
+        return Ok(());
+    }
+    if item.priority == "P2" {
+        let today = Local::now().date_naive();
+        let old_month = parse_date(item.exact_deadline.as_deref()).map(|d| d.month() as i32);
+        let info = TimeInfo {
+            estimated_month: item.estimated_month,
+            exact_deadline: item.exact_deadline.clone(),
+            old_deadline_month: old_month,
+            cancelled_this_year: false,
+            just_probed: false,
+        };
+        let (state, next) = state_machine::next_state(today, new_priority, &item.state, &info);
+        store::update_schedule(conn, item.id, &state, next.as_deref())?;
+    }
+    Ok(())
 }

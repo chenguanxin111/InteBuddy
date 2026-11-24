@@ -9,6 +9,7 @@ import type {
   FilteredItem,
   RunProgressEvent,
   TaskRow,
+  WatchlistItem,
 } from "../types";
 import { ACTION_LABEL, SOURCE_LABEL } from "../types";
 import BriefArticle from "../components/BriefArticle";
@@ -25,6 +26,7 @@ type Props = {
   restoringId: number | null;
   running: boolean;
   runProgress: RunProgressEvent[];
+  deadlines: WatchlistItem[];
   error: string;
   message: string;
   onRun: () => void;
@@ -40,7 +42,16 @@ type Props = {
   onAddContext: (item: BriefItem, quote?: string) => void;
   onSaveAnnotation: (item: BriefItem, action: string, quote: string) => void;
   onAnnotationsChanged: () => void;
+  onOpenWatchlist: (watchlistId: number) => void;
 };
+
+/** 距指定日期还有几天（按自然日） */
+function daysLeft(dateStr: string): number {
+  const target = new Date(`${dateStr.slice(0, 10)}T00:00:00`);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.round((target.getTime() - today.getTime()) / 86_400_000);
+}
 
 export default function BriefView({
   brief,
@@ -52,6 +63,7 @@ export default function BriefView({
   restoringId,
   running,
   runProgress,
+  deadlines,
   error,
   message,
   onRun,
@@ -67,6 +79,7 @@ export default function BriefView({
   onAddContext,
   onSaveAnnotation,
   onAnnotationsChanged,
+  onOpenWatchlist,
 }: Props) {
   const [exporting, setExporting] = useState<"" | "md" | "png">("");
   const [exportMsg, setExportMsg] = useState("");
@@ -104,6 +117,33 @@ export default function BriefView({
   return (
     <section className="brief-view">
       <RunProgressPanel steps={runProgress} running={running} />
+      {selectionKind === "today" && deadlines.length > 0 ? (
+        <div className="wl-deadline-banner">
+          <div className="wl-deadline-head">
+            临近报名截止
+            <span className="wl-deadline-count">{deadlines.length} 项</span>
+          </div>
+          <div className="wl-deadline-list">
+            {deadlines.slice(0, 5).map((d) => {
+              const left = d.exactDeadline ? daysLeft(d.exactDeadline) : null;
+              const urgent = left !== null && left <= 3;
+              return (
+                <button
+                  key={d.id}
+                  className={`wl-deadline-chip ${urgent ? "urgent" : ""}`}
+                  onClick={() => onOpenWatchlist(d.watchlistId)}
+                  title={`打开「${d.name}」所在清单`}
+                >
+                  <span className="wl-deadline-name">{d.name}</span>
+                  <span className="wl-deadline-days">
+                    {left === null ? "时间待定" : left <= 0 ? "今天截止" : `还剩 ${left} 天`}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
       {error ? <p className="err">{error}</p> : null}
       {message ? <p className="status">{message}</p> : null}
 

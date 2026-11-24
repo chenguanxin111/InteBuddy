@@ -1945,6 +1945,51 @@ body {
 }
 .wl-link .icon { width: 13px; height: 13px; }
 .wl-link:hover { text-decoration: underline; }
+.wl-update { font-size: 11.5px; color: #4b6b5c; margin-top: 6px; line-height: 1.55; }
+.wl-card-sub {
+  display: flex; flex-wrap: wrap; gap: 4px 12px;
+  font-size: 11px; color: #9a958a; margin-top: 7px;
+}
+.wl-icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 24px; border: 1px solid #e0dacd; border-radius: 7px;
+  background: #fff; color: #6b7a70; cursor: pointer; transition: background .15s, color .15s;
+}
+.wl-icon-btn .icon { width: 14px; height: 14px; }
+.wl-icon-btn:hover:not(:disabled) { background: #f1f5f2; color: #2d5c4d; }
+.wl-icon-btn:disabled { opacity: .45; cursor: not-allowed; }
+.wl-probe-bar {
+  margin: 10px 0 2px; padding: 9px 12px;
+  border: 1px solid #e2e8e0; border-radius: 9px; background: #f6f9f6;
+}
+.wl-probe-text { font-size: 11.5px; color: #4e6b5c; margin-bottom: 6px; }
+.wl-probe-track { height: 4px; border-radius: 99px; background: #e3e9e0; overflow: hidden; }
+.wl-probe-track > div { height: 100%; background: #5f8a74; border-radius: 99px; transition: width .25s; }
+
+/* 今日总览：临近截止横幅 */
+.wl-deadline-banner {
+  margin-bottom: 14px; padding: 11px 13px;
+  border: 1px solid #f0e2c8; border-radius: 10px; background: #fdf8ee;
+}
+.wl-deadline-head {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12.5px; font-weight: 700; color: #96702a; margin-bottom: 8px;
+}
+.wl-deadline-count {
+  font-size: 10.5px; font-weight: 600; padding: 1px 7px;
+  border-radius: 99px; background: #f6e8c8; color: #8a6520;
+}
+.wl-deadline-list { display: flex; flex-wrap: wrap; gap: 7px; }
+.wl-deadline-chip {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 5px 10px; border: 1px solid #ecdfc4; border-radius: 8px;
+  background: #fff; font-family: inherit; font-size: 11.5px;
+  color: #6b5b3a; cursor: pointer; transition: border-color .15s, box-shadow .15s;
+}
+.wl-deadline-chip:hover { border-color: #d9b874; box-shadow: 0 1px 4px rgba(150, 112, 42, .12); }
+.wl-deadline-chip.urgent { border-color: #ecc3b9; background: #fdf2ef; color: #a5483f; }
+.wl-deadline-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wl-deadline-days { font-weight: 700; font-size: 11px; }
 
 /* 彩色分级胶囊下拉（草稿卡 / 清单卡 / 内联表单 / 导入预览共用） */
 .wl-pri-select {

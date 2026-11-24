@@ -1,10 +1,14 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import type { ItemDraft, Priority, Watchlist, WatchlistItem } from "../types";
 import {
   batchUpdatePriority,
   deleteWatchlistItem,
+  listenWatchlistProgress,
   openExternal,
+  probeWatchlistBatch,
+  probeWatchlistItem,
+  rolloverWatchlistItem,
   toggleWatchlistStatus,
   updateWatchlistItem,
 } from "../api/tauri";
@@ -28,7 +32,7 @@ const STATE_LABELS: Record<string, string> = {
   EXPIRED: "已截止",
 };
 
-function icon(name: "chat" | "pause" | "play" | "trash" | "plus" | "external") {
+function icon(name: "chat" | "pause" | "play" | "trash" | "plus" | "external" | "probe" | "skip") {
   const paths: Record<string, ReactNode> = {
     chat: <path d="M20 15a3 3 0 0 1-3 3H9l-5 3v-5a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Z" />,
     pause: <><path d="M9 5v14M15 5v14" /></>,
@@ -36,6 +40,8 @@ function icon(name: "chat" | "pause" | "play" | "trash" | "plus" | "external") {
     trash: <><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" /></>,
     plus: <path d="M12 5v14M5 12h14" />,
     external: <><path d="M14 4h6v6M20 4l-9 9" /><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></>,
+    probe: <><circle cx="11" cy="11" r="7" /><path d="m16.5 16.5 4.5 4.5" /></>,
+    skip: <><path d="m4 6 7 6-7 6Z" /><path d="M14 6v12" /></>,
   };
   return (
     <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -55,6 +61,24 @@ export default function WatchlistView({
   const [adding, setAdding] = useState(false);
   const [addForm, setAddForm] = useState({ name: "", level: "", priority: "P1" as Priority, estimatedWindow: "" });
   const [savingAdd, setSavingAdd] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [probeItemId, setProbeItemId] = useState<number | null>(null);
+  const [progress, setProgress] = useState<{ current: number; total: number; name: string; detail: string } | null>(null);
+
+  useEffect(() => {
+    const un = listenWatchlistProgress((p) => {
+      if (p.watchlistId !== watchlist.id) return;
+      setProgress({ current: p.current, total: p.total, name: p.itemName, detail: p.detail });
+      if (p.done) {
+        onChanged();
+        window.setTimeout(() => setProgress(null), 2500);
+      }
+    });
+    return () => {
+      void un.then((fn) => fn());
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchlist.id]);
 
   const counts = useMemo(() => ({
     P0: items.filter((i) => i.priority === "P0").length,
@@ -123,6 +147,45 @@ export default function WatchlistView({
     }
   }
 
+  async function runBatch() {
+    setProbing(true);
+    setError("");
+    try {
+      const result = await probeWatchlistBatch(watchlist.id);
+      if (result.total === 0) {
+        setError("当前没有到期待摸底的条目");
+      }
+      onChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setProbing(false);
+    }
+  }
+
+  async function runProbe(item: WatchlistItem) {
+    setProbeItemId(item.id);
+    setError("");
+    try {
+      await probeWatchlistItem(item.id);
+      onChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setProbeItemId(null);
+    }
+  }
+
+  async function rollover(item: WatchlistItem) {
+    if (!window.confirm(`把「${item.name}」滚动到下一届？`)) return;
+    try {
+      await rolloverWatchlistItem(item.id);
+      onChanged();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
   async function submitAdd() {
     if (!addForm.name.trim()) {
       setError("请填写竞赛名称");
@@ -162,6 +225,9 @@ export default function WatchlistView({
             <span className="wl-stat stat-p1">P1 关注 <b>{counts.P1}</b></span>
             <span className="wl-stat stat-p2">P2 备选 <b>{counts.P2}</b></span>
           </div>
+          <button className="primary wl-addtochat" disabled={probing} onClick={() => void runBatch()} title="对到期条目分批联网摸底（最多 5 条）">
+            {icon("probe")} {probing ? "摸底中…" : "分批摸底"}
+          </button>
           <button className="ghost wl-addtochat" onClick={onAddToChat} title="把清单带进对话">
             {icon("chat")} 加入对话
           </button>
@@ -179,6 +245,17 @@ export default function WatchlistView({
       </header>
 
       {error ? <p className="err">{error}</p> : null}
+
+      {progress ? (
+        <div className="wl-probe-bar">
+          <div className="wl-probe-text">
+            {progress.detail} · {progress.current}/{progress.total} · {progress.name}
+          </div>
+          <div className="wl-probe-track">
+            <div style={{ width: `${progress.total ? Math.min(100, (progress.current / progress.total) * 100) : 0}%` }} />
+          </div>
+        </div>
+      ) : null}
 
       {adding ? (
         <div className="wl-inline-add">
@@ -264,6 +341,12 @@ export default function WatchlistView({
                   </span>
                 </div>
                 {item.triageReason ? <div className="wl-reason">AI 理由：{item.triageReason}</div> : null}
+                {item.latestUpdate ? <div className="wl-update">进展：{item.latestUpdate}</div> : null}
+                <div className="wl-card-sub">
+                  {item.lastCheckedAt ? <span>上次核验 {item.lastCheckedAt.slice(5, 16)}</span> : null}
+                  {item.nextCheckAt ? <span>下次巡检 {item.nextCheckAt.slice(0, 10)}</span> : null}
+                  {!item.lastCheckedAt && !item.nextCheckAt ? <span>尚未核验，待摸底</span> : null}
+                </div>
                 {item.verifiedUrl ? (
                   <button className="wl-link" onClick={() => void openExternal(item.verifiedUrl!)} title="在新浏览器打开官网">
                     官网链接 {icon("external")}
@@ -271,6 +354,19 @@ export default function WatchlistView({
                 ) : null}
               </div>
               <div className="wl-card-actions">
+                <button
+                  className="wl-icon-btn"
+                  title="立即核验"
+                  disabled={probeItemId === item.id}
+                  onClick={() => void runProbe(item)}
+                >
+                  {icon("probe")}
+                </button>
+                {item.state === "EXPIRED" ? (
+                  <button className="wl-icon-btn" title="滚动至下一年" onClick={() => void rollover(item)}>
+                    {icon("skip")}
+                  </button>
+                ) : null}
                 <select
                   className={`wl-pri-select pri-${item.priority}`}
                   value={item.priority}

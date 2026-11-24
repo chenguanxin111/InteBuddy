@@ -239,6 +239,183 @@ pub fn get_item(conn: &Connection, item_id: i64) -> rusqlite::Result<Option<Watc
     conn.query_row(&sql, params![item_id], map_item).optional()
 }
 
+// ---------- 1.3B 到期查询与核验写库 ----------
+
+/// 到期批量核验的排序：URGENT > APPROACHING > P0 UNLOCATED > P1 UNLOCATED > CONFIRMED > DORMANT
+const DUE_ORDER: &str = "CASE
+        WHEN state = 'URGENT' THEN 0
+        WHEN state = 'APPROACHING' THEN 1
+        WHEN state = 'UNLOCATED' AND priority = 'P0' THEN 2
+        WHEN state = 'UNLOCATED' THEN 3
+        WHEN state = 'CONFIRMED' THEN 4
+        WHEN state = 'DORMANT' THEN 5
+        ELSE 6 END";
+
+/// 取一批到期条目：P2 不排期、清单须 active、next_check_at 为空或已到期。
+pub fn select_due_items(
+    conn: &Connection,
+    now: &str,
+    limit: usize,
+    watchlist_id: Option<i64>,
+) -> rusqlite::Result<Vec<WatchlistItemRow>> {
+    let sql = format!(
+        "SELECT {ITEM_COLUMNS} FROM watchlist_items i
+         WHERE i.priority != 'P2'
+           AND EXISTS (SELECT 1 FROM watchlists w WHERE w.id = i.watchlist_id AND w.status = 'active')
+           AND (i.next_check_at IS NULL OR i.next_check_at <= ?1)
+           AND (?3 IS NULL OR i.watchlist_id = ?3)
+         ORDER BY {DUE_ORDER}, i.next_check_at IS NOT NULL, i.next_check_at ASC, i.id ASC
+         LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![now, limit as i64, watchlist_id], map_item)?;
+    rows.collect()
+}
+
+/// 核验成功写库：非空覆盖、空值保留旧值。state / next_check_at / reminded_stage 由状态机给出。
+#[allow(clippy::too_many_arguments)]
+pub fn apply_probe(
+    conn: &Connection,
+    item_id: i64,
+    estimated_window: Option<&str>,
+    estimated_month: Option<i32>,
+    exact_start_at: Option<&str>,
+    exact_deadline: Option<&str>,
+    verified_url: Option<&str>,
+    latest_update: Option<&str>,
+    state: &str,
+    next_check_at: Option<&str>,
+    reminded_stage: i32,
+    checked_at: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE watchlist_items SET
+            estimated_window = COALESCE(?1, estimated_window),
+            estimated_month  = COALESCE(?2, estimated_month),
+            exact_start_at   = COALESCE(?3, exact_start_at),
+            exact_deadline   = COALESCE(?4, exact_deadline),
+            verified_url     = COALESCE(?5, verified_url),
+            latest_update    = COALESCE(?6, latest_update),
+            state            = ?7,
+            next_check_at    = ?8,
+            reminded_stage   = ?9,
+            last_checked_at  = ?10,
+            updated_at       = datetime('now')
+         WHERE id = ?11",
+        params![
+            estimated_window,
+            estimated_month,
+            exact_start_at,
+            exact_deadline,
+            verified_url,
+            latest_update,
+            state,
+            next_check_at,
+            reminded_stage,
+            checked_at,
+            item_id
+        ],
+    )?;
+    Ok(())
+}
+
+/// 核验失败退避：仅推后下次核验时间，绝不改动已有字段
+pub fn mark_check_failed(
+    conn: &Connection,
+    item_id: i64,
+    retry_at: &str,
+    checked_at: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE watchlist_items SET
+            next_check_at = ?1,
+            last_checked_at = ?2,
+            updated_at = datetime('now')
+         WHERE id = ?3",
+        params![retry_at, checked_at, item_id],
+    )?;
+    Ok(())
+}
+
+/// 仅更新排期与状态（用于纯日历刷新，不联网）
+pub fn update_schedule(
+    conn: &Connection,
+    item_id: i64,
+    state: &str,
+    next_check_at: Option<&str>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE watchlist_items SET state = ?1, next_check_at = ?2, updated_at = datetime('now')
+         WHERE id = ?3",
+        params![state, next_check_at, item_id],
+    )?;
+    Ok(())
+}
+
+/// 更新提醒阶梯
+pub fn set_reminded_stage(conn: &Connection, item_id: i64, stage: i32) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE watchlist_items SET reminded_stage = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![stage, item_id],
+    )?;
+    Ok(())
+}
+
+/// 滚动至下一周期：保留/补齐月份与官网链接，清空精确日期，重置提醒
+pub fn rollover_item(
+    conn: &Connection,
+    item_id: i64,
+    state: &str,
+    next_check_at: Option<&str>,
+    estimated_month: Option<i32>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE watchlist_items SET
+            estimated_month = COALESCE(?1, estimated_month),
+            exact_start_at = NULL,
+            exact_deadline = NULL,
+            state = ?2,
+            next_check_at = ?3,
+            reminded_stage = 0,
+            updated_at = datetime('now')
+         WHERE id = ?4",
+        params![estimated_month, state, next_check_at, item_id],
+    )?;
+    Ok(())
+}
+
+/// 未来 N 天内即将截止的条目（供今日总览倒计时）
+pub fn upcoming_deadlines(
+    conn: &Connection,
+    today: &str,
+    end: &str,
+) -> rusqlite::Result<Vec<WatchlistItemRow>> {
+    let sql = format!(
+        "SELECT {ITEM_COLUMNS} FROM watchlist_items i
+         WHERE i.priority != 'P2'
+           AND i.exact_deadline IS NOT NULL
+           AND i.exact_deadline >= ?1 AND i.exact_deadline <= ?2
+           AND EXISTS (SELECT 1 FROM watchlists w WHERE w.id = i.watchlist_id AND w.status = 'active')
+         ORDER BY i.exact_deadline ASC, i.id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![today, end], map_item)?;
+    rows.collect()
+}
+
+/// 读取所有非 P2、清单 active 的条目，供调度器做纯本地日历刷新
+pub fn list_active_items(conn: &Connection) -> rusqlite::Result<Vec<WatchlistItemRow>> {
+    let sql = format!(
+        "SELECT {ITEM_COLUMNS} FROM watchlist_items i
+         WHERE i.priority != 'P2'
+           AND EXISTS (SELECT 1 FROM watchlists w WHERE w.id = i.watchlist_id AND w.status = 'active')
+         ORDER BY i.id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], map_item)?;
+    rows.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

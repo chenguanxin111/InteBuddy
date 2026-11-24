@@ -12,7 +12,10 @@ import type {
   Priority,
   RefineWatchlistResult,
   Watchlist,
+  WatchlistBatchResult,
   WatchlistItem,
+  WatchlistProbeOutcome,
+  WatchlistProgressEvent,
   BriefSummary,
   BriefView,
   ChatContext,
@@ -234,6 +237,20 @@ export const refineWatchlistDraft = (
   history: ChatTurn[] = [],
   background: string = ""
 ) => invoke<RefineWatchlistResult>("refine_watchlist_draft", { draft, userMessage, history, background });
+
+// ---------- 1.3B 追踪清单：核验与排期 ----------
+export const probeWatchlistItem = (itemId: number) =>
+  invoke<WatchlistProbeOutcome>("probe_watchlist_item", { itemId });
+export const probeWatchlistBatch = (watchlistId: number | null = null, maxItems?: number) =>
+  invoke<WatchlistBatchResult>("probe_watchlist_batch", { watchlistId, maxItems });
+export const rolloverWatchlistItem = (itemId: number) =>
+  invoke<void>("rollover_watchlist_item", { itemId });
+export const listUpcomingDeadlines = (days = 14) =>
+  invoke<WatchlistItem[]>("list_upcoming_deadlines", { days });
+export const listenWatchlistOpen = (handler: (watchlistId: number | null) => void) =>
+  listen<number | null>("watchlist://open", (event) => handler(event.payload));
+export const listenWatchlistProgress = (handler: (payload: WatchlistProgressEvent) => void) =>
+  listen<WatchlistProgressEvent>("watchlist://progress", (event) => handler(event.payload));
 
 export const listenBriefOpen = (handler: (briefId: number | null) => void) =>
   listen<number | null>("brief://open", (event) => handler(event.payload));

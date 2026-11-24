@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{params, Connection};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::AppState;
 
@@ -123,4 +123,156 @@ fn notify(app: &AppHandle, count: usize, brief_id: Option<i64>) {
     } else {
         crate::logging::info(&format!("已发送系统通知（{count} 份新简报）"));
     }
+}
+
+// ---------- 1.3B 追踪清单调度：900 秒独立 tick ----------
+
+/// 启动追踪清单调度：先等 60 秒避开冷启动，再按 15 分钟运行
+pub fn spawn_watchlist(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut ticker = tokio::time::interval(Duration::from_secs(900));
+        loop {
+            ticker.tick().await;
+            watchlist_tick(&app).await;
+        }
+    });
+}
+
+async fn watchlist_tick(app: &AppHandle) {
+    use crate::watchlist::{self, probe};
+
+    let (db, lock) = {
+        let state = app.state::<AppState>();
+        (state.db.clone(), state.watchlist_lock.clone())
+    };
+    let today = chrono::Local::now().date_naive();
+
+    // ① 纯本地日历刷新，不联网
+    watchlist::refresh_schedule(&db, today);
+
+    // ② 批次核验：进程内互斥，进程内已有一轮则跳过
+    let Ok(_guard) = lock.try_lock() else {
+        crate::logging::info("已有追踪核验在执行，跳过本轮自动批处理");
+        return;
+    };
+
+    let (cfg, configs, items) = {
+        let Ok(conn) = db.lock() else { return };
+        let cfg = crate::settings::load_llm(&conn);
+        let configs = crate::providers::load_configs(&conn);
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let items = watchlist::store::select_due_items(&conn, &now, 5, None).unwrap_or_default();
+        (cfg, configs, items)
+    };
+
+    if items.is_empty() {
+        crate::logging::info("追踪清单本轮无到期条目");
+    } else if probe::available_search_sources(&configs).is_empty() {
+        // 没配置联网搜索源时只记一条警告，不逐条刷屏
+        crate::logging::warn("未启用可用联网搜索源，跳过追踪清单自动核验");
+    } else {
+        let total = items.len();
+        for (index, item) in items.into_iter().enumerate() {
+            emit_watchlist_progress(app, item.watchlist_id, item.id, index, total, &item.name, "正在核验", false);
+            match watchlist::probe_and_persist(&db, &cfg, &configs, item.clone()).await {
+                Ok(outcome) => {
+                    crate::logging::info(&format!("追踪核验 #{} 完成: {}", item.id, outcome.state));
+                    emit_watchlist_progress(app, item.watchlist_id, item.id, index + 1, total, &item.name, "核验完成", index + 1 == total);
+                }
+                Err(e) => {
+                    crate::logging::warn(&format!("追踪核验 #{} 失败: {e}", item.id));
+                    watchlist::backoff_failed(&db, item.id);
+                    emit_watchlist_progress(app, item.watchlist_id, item.id, index + 1, total, &item.name, "核验失败，6 小时后重试", index + 1 == total);
+                }
+            }
+        }
+    }
+
+    // ③ 截止阶梯提醒
+    remind_watchlist(app, &db, today);
+}
+
+/// 阶梯提醒：只有严格升级才发；静默时段不发也不消耗阶梯
+fn remind_watchlist(app: &AppHandle, db: &std::sync::Arc<std::sync::Mutex<Connection>>, today: chrono::NaiveDate) {
+    use crate::watchlist::{state_machine, store};
+
+    let (items, quiet) = {
+        let Ok(conn) = db.lock() else { return };
+        let scheduler = crate::settings::scheduler_settings(&conn);
+        use chrono::Timelike;
+        let quiet = crate::settings::is_quiet_hour(&scheduler, chrono::Local::now().hour());
+        let items = store::list_active_items(&conn).unwrap_or_default();
+        (items, quiet)
+    };
+
+    for item in items {
+        if item.priority == "P2" {
+            continue;
+        }
+        let Some(deadline) = state_machine::parse_date(item.exact_deadline.as_deref()) else {
+            continue;
+        };
+        let days = (deadline - today).num_days();
+        if days < 0 {
+            continue;
+        }
+        let stage = state_machine::current_stage(today, deadline);
+        if stage == 0 || !state_machine::should_remind(stage, item.reminded_stage) {
+            continue;
+        }
+        if quiet {
+            continue;
+        }
+        notify_watchlist_deadline(app, &item, days);
+        if let Ok(conn) = db.lock() {
+            let _ = store::set_reminded_stage(&conn, item.id, stage);
+        }
+    }
+}
+
+fn notify_watchlist_deadline(app: &AppHandle, item: &crate::watchlist::store::WatchlistItemRow, days: i64) {
+    use tauri_plugin_notification::NotificationExt;
+    if days < 0 {
+        return;
+    }
+    let body = if days == 0 {
+        format!("「{}」今天报名截止，请立即处理", item.name)
+    } else {
+        format!("「{}」距报名截止还有 {} 天，请尽快处理", item.name, days)
+    };
+    let builder = app
+        .notification()
+        .builder()
+        .title("InteBuddy · 赛事提醒")
+        .body(body)
+        .extra("watchlistId", item.watchlist_id)
+        .extra("itemId", item.id);
+    if let Err(e) = builder.show() {
+        crate::logging::warn(&format!("赛事提醒发送失败: {e}"));
+    } else {
+        crate::logging::info(&format!("已发送赛事提醒 #{}", item.id));
+    }
+}
+
+fn emit_watchlist_progress(
+    app: &AppHandle,
+    watchlist_id: i64,
+    item_id: i64,
+    current: usize,
+    total: usize,
+    item_name: &str,
+    detail: &str,
+    done: bool,
+) {
+    let payload = serde_json::json!({
+        "watchlistId": watchlist_id,
+        "itemId": item_id,
+        "current": current,
+        "total": total,
+        "itemName": item_name,
+        "detail": detail,
+        "done": done,
+    });
+    let _ = app.emit("watchlist://progress", payload);
 }
