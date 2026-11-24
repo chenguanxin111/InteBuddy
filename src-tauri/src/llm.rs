@@ -361,6 +361,189 @@ async fn post_body(cfg: &LlmConfig, body: serde_json::Value) -> Result<String, S
         .ok_or_else(|| "响应中缺少模型输出".to_string())
 }
 
+/// SSE 解析结果
+#[derive(Debug, Clone, PartialEq)]
+pub enum SseEvent {
+    Delta(String),
+    Done,
+    Idle,
+}
+
+/// 增量字节缓冲：先按换行切出完整行再解码，中文多字节被 TCP 分片截断也不会乱码
+#[derive(Debug, Default)]
+pub struct SseBuffer {
+    buf: Vec<u8>,
+}
+
+impl SseBuffer {
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        self.buf.extend_from_slice(chunk);
+        let mut events = Vec::new();
+        let mut consumed = 0usize;
+        let mut cursor = 0usize;
+        while cursor < self.buf.len() {
+            if self.buf[cursor] == b'\n' {
+                let line = String::from_utf8_lossy(&self.buf[consumed..cursor]).to_string();
+                events.push(parse_sse_line(&line));
+                consumed = cursor + 1;
+            }
+            cursor += 1;
+        }
+        if consumed > 0 {
+            self.buf.drain(..consumed);
+        }
+        events
+    }
+
+    /// 流结束时冲刷缓冲区：把最后一行没带换行符的残留字节也解析出来，避免丢尾字
+    pub fn finish(&mut self) -> Vec<SseEvent> {
+        if self.buf.is_empty() {
+            return Vec::new();
+        }
+        let line = String::from_utf8_lossy(&self.buf).to_string();
+        self.buf.clear();
+        vec![parse_sse_line(&line)]
+    }
+}
+
+/// 解析单行 SSE：只关心 data: 里的增量与 [DONE]
+pub fn parse_sse_line(line: &str) -> SseEvent {
+    let line = line.trim_end_matches('\r');
+    let Some(payload) = line.strip_prefix("data:") else {
+        return SseEvent::Idle;
+    };
+    let payload = payload.trim();
+    if payload.is_empty() {
+        return SseEvent::Idle;
+    }
+    if payload == "[DONE]" {
+        return SseEvent::Done;
+    }
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return SseEvent::Idle;
+    };
+    match json["choices"][0]["delta"]["content"].as_str() {
+        Some(text) if !text.is_empty() => SseEvent::Delta(text.to_string()),
+        _ => SseEvent::Idle,
+    }
+}
+
+/// 流式输出结果
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamOutcome {
+    pub text: String,
+    pub stopped: bool,
+}
+
+/// OpenAI 兼容的 SSE 流式对话。on_delta 每收到一段增量立即回调；
+/// 收到取消信号时中断读取，返回已生成的部分内容（stopped = true，不算错误）。
+pub async fn stream_chat<F>(
+    cfg: &LlmConfig,
+    system: &str,
+    history: &[(String, String)],
+    user: &str,
+    mut on_delta: F,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Result<StreamOutcome, String>
+where
+    F: FnMut(&str) + Send,
+{
+    if cfg.api_key.trim().is_empty() {
+        return Err("未配置 API Key，请在设置中填写模型服务的密钥".to_string());
+    }
+
+    let mut messages = vec![serde_json::json!({ "role": "system", "content": system })];
+    for (role, content) in history {
+        messages.push(serde_json::json!({ "role": role, "content": content }));
+    }
+    messages.push(serde_json::json!({ "role": "user", "content": user }));
+
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "messages": messages,
+        "temperature": 0.7,
+        "stream": true
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("创建请求客户端失败: {e}"))?;
+
+    // 建立连接 / 等待首字节期间也要能被停止：否则模型思考时点停止会毫无反应
+    let mut res = tokio::select! {
+        _ = &mut cancel => {
+            return Ok(StreamOutcome { text: String::new(), stopped: true });
+        }
+        sent = client
+            .post(endpoint(cfg))
+            .bearer_auth(&cfg.api_key)
+            .json(&body)
+            .send() => sent.map_err(|e| format!("请求模型服务失败: {e}"))?,
+    };
+
+    let status = res.status();
+    if !status.is_success() {
+        let payload = res.text().await.unwrap_or_default();
+        return Err(format!(
+            "模型服务返回 {}：{}",
+            status,
+            truncate(&payload, 240)
+        ));
+    }
+
+    let mut buffer = SseBuffer::default();
+    let mut text = String::new();
+    let mut stopped = false;
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel => {
+                stopped = true;
+                break;
+            }
+            chunk = res.chunk() => {
+                match chunk {
+                    Ok(Some(bytes)) => {
+                        for event in buffer.feed(&bytes) {
+                            match event {
+                                SseEvent::Delta(delta) => {
+                                    text.push_str(&delta);
+                                    on_delta(&delta);
+                                }
+                                SseEvent::Done => {
+                                    return Ok(StreamOutcome { text, stopped: false });
+                                }
+                                SseEvent::Idle => {}
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        // 流已结束：把不带换行符的残留行也吐出去
+                        for event in buffer.finish() {
+                            match event {
+                                SseEvent::Delta(delta) => {
+                                    text.push_str(&delta);
+                                    on_delta(&delta);
+                                }
+                                SseEvent::Done => {
+                                    return Ok(StreamOutcome { text, stopped: false });
+                                }
+                                SseEvent::Idle => {}
+                            }
+                        }
+                        break;
+                    }
+                    Err(e) => return Err(format!("读取流式响应失败: {e}")),
+                }
+            }
+        }
+    }
+
+    Ok(StreamOutcome { text, stopped })
+}
+
 /// 多模态调用：同一条用户消息里同时放文字与图片（OpenAI 兼容 image_url 格式）。
 /// 供图片清单提取使用，调用方需先确认模型 supportsVision。
 pub async fn vision_completion(
@@ -817,5 +1000,62 @@ mod tests {
             Some("zhihu_global")
         );
         assert!(fallback_source(&[], &["人工智能".to_string()]).is_none());
+    }
+
+    fn deltas(events: &[SseEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                SseEvent::Delta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sse_buffer_handles_multibyte_across_chunks() {
+        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"中文测试，跨块不乱码\"}}]}\n\n";
+        let bytes = line.as_bytes();
+        let mut buffer = SseBuffer::default();
+        let mut events = Vec::new();
+        // 逐字节喂入，制造最坏分片
+        for byte in bytes {
+            events.extend(buffer.feed(&[*byte]));
+        }
+        assert_eq!(deltas(&events), "中文测试，跨块不乱码");
+    }
+
+    #[test]
+    fn sse_buffer_handles_blank_lines_and_done() {
+        let mut buffer = SseBuffer::default();
+        assert_eq!(buffer.feed(b"\n\n"), vec![SseEvent::Idle, SseEvent::Idle]);
+
+        let events = buffer.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\r\ndata: [DONE]\n");
+        assert_eq!(deltas(&events), "A");
+        assert!(events.contains(&SseEvent::Done));
+
+        assert_eq!(parse_sse_line("event: ping"), SseEvent::Idle);
+        assert_eq!(parse_sse_line("data: {oops}"), SseEvent::Idle);
+        assert_eq!(parse_sse_line("data: {\"choices\":[{\"delta\":{}}]}"), SseEvent::Idle);
+    }
+
+    #[test]
+    fn sse_buffer_keeps_partial_line_until_newline() {
+        let mut buffer = SseBuffer::default();
+        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"上半";
+        let second = "段\"}}]}\n";
+        assert!(buffer.feed(first.as_bytes()).is_empty());
+        assert_eq!(deltas(&buffer.feed(second.as_bytes())), "上半段");
+    }
+
+    #[test]
+    fn sse_buffer_finish_flushes_trailing_line() {
+        let mut buffer = SseBuffer::default();
+        // 最后一帧没有换行符，靠 finish 冲刷
+        let tail = "data: {\"choices\":[{\"delta\":{\"content\":\"尾字\"}}]}";
+        assert!(buffer.feed(tail.as_bytes()).is_empty());
+        assert_eq!(deltas(&buffer.finish()), "尾字");
+        // 冲刷后缓冲区清空，不会重复输出
+        assert!(buffer.finish().is_empty());
     }
 }

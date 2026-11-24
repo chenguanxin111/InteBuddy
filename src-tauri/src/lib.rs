@@ -1,6 +1,7 @@
 // InteBuddy 应用入口：日志、数据库、托盘与命令注册
 
 mod agent;
+mod chat;
 mod config;
 mod db;
 mod items;
@@ -16,6 +17,7 @@ mod tools;
 mod tray;
 mod watchlist;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -25,6 +27,8 @@ pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     /// 追踪清单核验互斥：防止后台自动批处理与手动摸底并发重复消耗额度
     pub watchlist_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 流式对话的取消信号：requestId → oneshot Sender
+    pub chat_stops: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
 }
 
 #[tauri::command]
@@ -754,6 +758,526 @@ async fn chat_turn(
     }
 
     Ok(result)
+}
+
+// ---------- 2.1A 伴随对话：会话管理 ----------
+
+#[tauri::command]
+fn list_chat_sessions(state: State<'_, AppState>) -> Result<Vec<chat::ChatSessionRow>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    chat::list_sessions(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_chat_session(state: State<'_, AppState>, title: Option<String>) -> Result<i64, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    chat::create_session(&conn, title.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_chat_messages(
+    state: State<'_, AppState>,
+    session_id: i64,
+) -> Result<Vec<chat::ChatMessageRow>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    chat::get_messages(&conn, session_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_chat_session(state: State<'_, AppState>, session_id: i64) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    chat::delete_session(&conn, session_id).map_err(|e| e.to_string())
+}
+
+/// 触发停止生成：向对应 requestId 发送取消信号
+#[tauri::command]
+fn stop_chat_stream(state: State<'_, AppState>, request_id: String) -> Result<bool, String> {
+    let mut stops = state.chat_stops.lock().map_err(|e| e.to_string())?;
+    match stops.remove(&request_id) {
+        Some(tx) => {
+            let _ = tx.send(());
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+// ---------- 2.1A 伴随对话：流式编排 ----------
+
+/// 前端挂载的上下文（兼容任务 / 情报条目 / 原句，可携带完整元数据）
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamContext {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    meta: Option<serde_json::Value>,
+}
+
+impl StreamContext {
+    /// 折叠成给模型的纯文本上下文
+    fn to_chat_context(&self) -> llm::ChatContext {
+        let mut content = self.content.clone();
+        if let Some(meta) = &self.meta {
+            content.push_str("\n元数据：");
+            content.push_str(&meta.to_string());
+        }
+        llm::ChatContext {
+            kind: self.kind.clone(),
+            title: self.title.clone(),
+            content,
+        }
+    }
+}
+
+#[tauri::command]
+async fn stream_chat_turn(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: Option<i64>,
+    request_id: String,
+    text: String,
+    context: Vec<StreamContext>,
+    active_view_context: Option<String>,
+) -> Result<Option<i64>, String> {
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("请先输入内容".to_string());
+    }
+
+    let db = state.db.clone();
+    let stops = state.chat_stops.clone();
+    let result = run_stream_turn(
+        app,
+        db,
+        stops.clone(),
+        session_id,
+        request_id.clone(),
+        text,
+        context,
+        active_view_context,
+    )
+    .await;
+
+    // 无论成功失败都清理取消信号
+    if let Ok(mut map) = stops.lock() {
+        map.remove(&request_id);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_stream_turn(
+    app: tauri::AppHandle,
+    db: Arc<Mutex<Connection>>,
+    stops: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
+    session_id: Option<i64>,
+    request_id: String,
+    text: String,
+    context: Vec<StreamContext>,
+    active_view_context: Option<String>,
+) -> Result<Option<i64>, String> {
+    // 1) 会话、历史与配置（历史要在写入本轮用户消息之前取）
+    let (session_id, history, cfg, briefs, available) = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let sid = match session_id {
+            Some(id) if chat::get_session(&conn, id).map_err(|e| e.to_string())?.is_some() => id,
+            _ => chat::create_session(&conn, None).map_err(|e| e.to_string())?,
+        };
+        let history = chat::recent_messages(&conn, sid, 12).map_err(|e| e.to_string())?;
+        let contexts_json = if context.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&context).map_err(|e| e.to_string())?)
+        };
+        chat::append_message(
+            &conn,
+            sid,
+            "user",
+            &text,
+            contexts_json.as_deref(),
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        (
+            sid,
+            history,
+            settings::load_llm(&conn),
+            tasks::briefs(&conn).map_err(|e| e.to_string())?,
+            providers::available(&conn),
+        )
+    };
+
+    // 2) 注册取消信号
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let mut map = stops.lock().map_err(|e| e.to_string())?;
+        map.insert(request_id.clone(), tx);
+    }
+
+    let mut steps: Vec<serde_json::Value> = Vec::new();
+    emit_chat_step(
+        &app,
+        &request_id,
+        session_id,
+        &mut steps,
+        "context",
+        "正在整合会话与阅读视角上下文",
+        "running",
+    );
+
+    // 3) 意图判断：挂载了原句或单条情报（深挖/加入对话）时一律按普通问答处理
+    let has_attached = context
+        .iter()
+        .any(|c| c.kind == "quote" || c.kind == "item");
+    let wants_plan = !has_attached && looks_like_task_intent(&text);
+
+    emit_chat_step(
+        &app,
+        &request_id,
+        session_id,
+        &mut steps,
+        "context",
+        "正在整合会话与阅读视角上下文",
+        "done",
+    );
+
+    if wants_plan {
+        emit_chat_step(
+            &app,
+            &request_id,
+            session_id,
+            &mut steps,
+            "plan",
+            "正在解析监控任务草稿",
+            "running",
+        );
+        let plan_context: Vec<llm::ChatContext> =
+            context.iter().map(StreamContext::to_chat_context).collect();
+
+        let plan_result = tokio::select! {
+            _ = &mut rx => {
+                // 解析草稿期间也能被立刻停止
+                emit_chat_step(
+                    &app,
+                    &request_id,
+                    session_id,
+                    &mut steps,
+                    "plan",
+                    "已停止生成",
+                    "warn",
+                );
+                let _ = app.emit(
+                    "chat://done",
+                    serde_json::json!({
+                        "requestId": request_id,
+                        "sessionId": session_id,
+                        "messageId": serde_json::Value::Null,
+                        "fullText": "",
+                        "stopped": true,
+                        "plan": serde_json::Value::Null,
+                    }),
+                );
+                return Ok(None);
+            }
+            res = llm::chat_turn(&cfg, &text, &briefs, &plan_context, &available) => res,
+        };
+
+        match plan_result {
+            Ok(result) if result.mode == "plan" => {
+                let Some(mut plan) = result.plan else {
+                    let msg = "没有从这句话里提取到任务配置，请换个说法再试".to_string();
+                    let _ = app.emit(
+                        "chat://error",
+                        serde_json::json!({
+                            "requestId": request_id,
+                            "sessionId": session_id,
+                            "message": msg,
+                        }),
+                    );
+                    return Err(msg);
+                };
+                if plan.action == "update" {
+                    let valid = plan
+                        .task_id
+                        .map(|id| briefs.iter().any(|b| b.id == id))
+                        .unwrap_or(false);
+                    if !valid {
+                        plan.action = "create".to_string();
+                        plan.task_id = None;
+                        if plan.reply.is_empty() {
+                            plan.reply = "没有找到要修改的任务，先按新任务处理。".to_string();
+                        }
+                    }
+                }
+
+                emit_chat_step(
+                    &app,
+                    &request_id,
+                    session_id,
+                    &mut steps,
+                    "plan",
+                    "已生成监控任务草稿",
+                    "done",
+                );
+
+                if plan.reply.trim().is_empty() {
+                    plan.reply = "已生成新的任务草稿，确认后会生效。".to_string();
+                }
+                let reply = plan.reply.clone();
+                let _ = app.emit(
+                    "chat://delta",
+                    serde_json::json!({
+                        "requestId": request_id,
+                        "sessionId": session_id,
+                        "content": reply,
+                    }),
+                );
+
+                let draft_json = serde_json::to_string(&plan).ok();
+                let steps_json = serde_json::to_string(&steps).ok();
+                let message_id = {
+                    let conn = db.lock().map_err(|e| e.to_string())?;
+                    chat::append_message(
+                        &conn,
+                        session_id,
+                        "assistant",
+                        &reply,
+                        None,
+                        steps_json.as_deref(),
+                        draft_json.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?
+                };
+
+                let _ = app.emit(
+                    "chat://done",
+                    serde_json::json!({
+                        "requestId": request_id,
+                        "sessionId": session_id,
+                        "messageId": message_id,
+                        "fullText": reply,
+                        "stopped": false,
+                        "plan": plan,
+                    }),
+                );
+                return Ok(Some(message_id));
+            }
+            Ok(_) => {
+                // 模型判断并非建任务：退回普通回答，避免功能误判
+                emit_chat_step(
+                    &app,
+                    &request_id,
+                    session_id,
+                    &mut steps,
+                    "plan",
+                    "未识别到明确的建任务意图，转为普通回答",
+                    "warn",
+                );
+            }
+            Err(e) => {
+                let _ = app.emit(
+                    "chat://error",
+                    serde_json::json!({
+                        "requestId": request_id,
+                        "sessionId": session_id,
+                        "message": e,
+                    }),
+                );
+                return Err(e);
+            }
+        }
+    }
+
+    // 4) 普通问答：逐字流式输出 Markdown
+    emit_chat_step(
+        &app,
+        &request_id,
+        session_id,
+        &mut steps,
+        "answer",
+        "正在思考并生成回答",
+        "running",
+    );
+
+    let system = build_chat_system(&active_view_context, &context);
+    let history_pairs: Vec<(String, String)> = history
+        .iter()
+        .map(|turn| (turn.role.clone(), turn.content.clone()))
+        .collect();
+
+    let delta_app = app.clone();
+    let delta_request = request_id.clone();
+    let streamed = llm::stream_chat(
+        &cfg,
+        &system,
+        &history_pairs,
+        &text,
+        move |delta| {
+            let _ = delta_app.emit(
+                "chat://delta",
+                serde_json::json!({
+                    "requestId": delta_request,
+                    "sessionId": session_id,
+                    "content": delta,
+                }),
+            );
+        },
+        rx,
+    )
+    .await;
+
+    match streamed {
+        Ok(outcome) => {
+            emit_chat_step(
+                &app,
+                &request_id,
+                session_id,
+                &mut steps,
+                "answer",
+                if outcome.stopped {
+                    "已停止生成，保留已输出内容"
+                } else {
+                    "回答生成完成"
+                },
+                if outcome.stopped { "warn" } else { "done" },
+            );
+
+            let message_id = if outcome.text.trim().is_empty() {
+                None
+            } else {
+                let steps_json = serde_json::to_string(&steps).ok();
+                let conn = db.lock().map_err(|e| e.to_string())?;
+                Some(
+                    chat::append_message(
+                        &conn,
+                        session_id,
+                        "assistant",
+                        &outcome.text,
+                        None,
+                        steps_json.as_deref(),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+            };
+
+            let _ = app.emit(
+                "chat://done",
+                serde_json::json!({
+                    "requestId": request_id,
+                    "sessionId": session_id,
+                    "messageId": message_id,
+                    "fullText": outcome.text,
+                    "stopped": outcome.stopped,
+                    "plan": serde_json::Value::Null,
+                }),
+            );
+            Ok(message_id)
+        }
+        Err(e) => {
+            let _ = app.emit(
+                "chat://error",
+                serde_json::json!({
+                    "requestId": request_id,
+                    "sessionId": session_id,
+                    "message": e,
+                }),
+            );
+            Err(e)
+        }
+    }
+}
+
+fn emit_chat_step(
+    app: &tauri::AppHandle,
+    request_id: &str,
+    session_id: i64,
+    steps: &mut Vec<serde_json::Value>,
+    step_id: &str,
+    label: &str,
+    status: &str,
+) {
+    if status != "running" {
+        steps.push(serde_json::json!({
+            "stepId": step_id,
+            "label": label,
+            "status": status,
+        }));
+    }
+    let _ = app.emit(
+        "chat://step",
+        serde_json::json!({
+            "requestId": request_id,
+            "sessionId": session_id,
+            "stepId": step_id,
+            "label": label,
+            "status": status,
+        }),
+    );
+}
+
+/// 普通问答的系统提示词：结合多轮历史、阅读视角与挂载上下文
+fn build_chat_system(active_view_context: &Option<String>, context: &[StreamContext]) -> String {
+    let contexts_json = serde_json::to_string(context).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "你是 InteBuddy 的伴随对话助手。请结合多轮历史、用户当前阅读视角与附带的上下文作答。\n\
+         要求：\n\
+         1. 使用清晰的 Markdown 排版（小标题、要点列表、**加粗重点**）。\n\
+         2. 严禁编造事实；上下文没有的信息要明确说明未提供。\n\
+         3. 引用具体条目时写明来源标题。\n\n\
+         当前阅读视角：{}\n\
+         用户挂载上下文（JSON）：{}",
+        active_view_context.as_deref().unwrap_or("无"),
+        contexts_json
+    )
+}
+
+/// 是否明确表达建/改监控任务意图（仅在没有原句或单条情报上下文时才会被调用）
+fn looks_like_task_intent(text: &str) -> bool {
+    // 明确的任务动作词：命中即为任务意图
+    const ACTIONS: [&str; 10] = [
+        "新建任务",
+        "创建任务",
+        "修改任务",
+        "更新任务",
+        "监控任务",
+        "屏蔽词",
+        "定时提醒",
+        "改频率",
+        "帮我盯",
+        "帮我监控",
+    ];
+    // 宽泛词：必须与频率/规则词同时出现才算任务意图
+    const BROAD: [&str; 4] = ["关注", "追踪", "提醒", "推送"];
+    const RULES: [&str; 10] = [
+        "每天", "每周", "每日", "定时", "几点", "早上", "晚上", "频率", "别推", "不要推",
+    ];
+
+    let lower = text.to_lowercase();
+    if ACTIONS.iter().any(|word| lower.contains(word)) {
+        return true;
+    }
+    // 明显提问语气（如“今天第几条有什么值得关注的”）不劫持为建任务
+    if is_question_like(&lower) {
+        return false;
+    }
+    let broad = BROAD.iter().any(|word| lower.contains(word));
+    let rule = RULES.iter().any(|word| lower.contains(word));
+    broad && rule
+}
+
+/// 粗判提问语气：问号、疑问词或句末“吗”
+fn is_question_like(lower: &str) -> bool {
+    const MARKERS: [&str; 7] = ["?", "？", "什么", "怎么", "为什么", "哪", "吗"];
+    MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 #[tauri::command]
@@ -1568,6 +2092,7 @@ pub fn run() {
             app.manage(AppState {
                 db: Arc::new(Mutex::new(conn)),
                 watchlist_lock: Arc::new(tokio::sync::Mutex::new(())),
+                chat_stops: Arc::new(Mutex::new(HashMap::new())),
             });
             tray::create(app.handle())?;
 
@@ -1629,6 +2154,12 @@ pub fn run() {
             parse_task_intent,
             refine_draft,
             chat_turn,
+            list_chat_sessions,
+            create_chat_session,
+            get_chat_messages,
+            delete_chat_session,
+            stop_chat_stream,
+            stream_chat_turn,
             run_task_now,
             get_latest_brief,
             get_brief,
@@ -1702,5 +2233,25 @@ mod tests {
     fn sanitizes_export_file_names() {
         assert_eq!(sanitize_file_stem("简报:2026/11/22"), "简报20261122");
         assert_eq!(sanitize_file_stem("  ..  "), "intebuddy");
+    }
+
+    #[test]
+    fn task_intent_needs_action_or_frequency_rule() {
+        // 明确动作词直接命中
+        assert!(looks_like_task_intent("帮我新建任务跟踪大模型备案"));
+        assert!(looks_like_task_intent("帮我盯一下这个比赛"));
+        assert!(looks_like_task_intent("把屏蔽词改成抽签"));
+        // 宽泛词 + 频率/规则词才算
+        assert!(looks_like_task_intent("关注这个赛事，每天推送给我"));
+        assert!(looks_like_task_intent("每周提醒我一次政策更新"));
+        // 宽泛词单独出现不触发
+        assert!(!looks_like_task_intent("关注一下这条新闻"));
+        assert!(!looks_like_task_intent("这条推送给谁"));
+        // 明显提问语气不触发
+        assert!(!looks_like_task_intent("今天第 2 条有什么值得关注的"));
+        assert!(!looks_like_task_intent("这个赛道每周都有新论文吗"));
+        assert!(!looks_like_task_intent("为什么每天都有这么多推送？"));
+        // 纯频率词没有任务动作也不触发
+        assert!(!looks_like_task_intent("我每天早上八点起床"));
     }
 }

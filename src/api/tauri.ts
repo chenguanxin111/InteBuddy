@@ -6,11 +6,18 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AnnotationRow,
   BriefSettings,
+  ChatDeltaEvent,
+  ChatDoneEvent,
+  ChatErrorEvent,
+  ChatSessionRow,
+  ChatStepEvent,
   ItemDraft,
   ParseWatchlistResult,
   PreviewItem,
   Priority,
   RefineWatchlistResult,
+  StoredChatMessage,
+  StreamChatContext,
   Watchlist,
   WatchlistBatchResult,
   WatchlistItem,
@@ -251,6 +258,37 @@ export const listenWatchlistOpen = (handler: (watchlistId: number | null) => voi
   listen<number | null>("watchlist://open", (event) => handler(event.payload));
 export const listenWatchlistProgress = (handler: (payload: WatchlistProgressEvent) => void) =>
   listen<WatchlistProgressEvent>("watchlist://progress", (event) => handler(event.payload));
+
+// ---------- 2.1A 伴随对话：会话、流式与停止 ----------
+export const listChatSessions = () => invoke<ChatSessionRow[]>("list_chat_sessions");
+export const createChatSession = (title: string | null = null) =>
+  invoke<number>("create_chat_session", { title });
+export const getChatMessages = (sessionId: number) =>
+  invoke<StoredChatMessage[]>("get_chat_messages", { sessionId });
+export const deleteChatSession = (sessionId: number) =>
+  invoke<boolean>("delete_chat_session", { sessionId });
+export const stopChatStream = (requestId: string) =>
+  invoke<boolean>("stop_chat_stream", { requestId });
+
+export type StreamChatTurnArgs = {
+  sessionId: number | null;
+  requestId: string;
+  text: string;
+  context: StreamChatContext[];
+  activeViewContext: string | null;
+};
+
+export const streamChatTurn = (args: StreamChatTurnArgs) =>
+  invoke<number | null>("stream_chat_turn", args);
+
+export const listenChatStep = (handler: (payload: ChatStepEvent) => void) =>
+  listen<ChatStepEvent>("chat://step", (event) => handler(event.payload));
+export const listenChatDelta = (handler: (payload: ChatDeltaEvent) => void) =>
+  listen<ChatDeltaEvent>("chat://delta", (event) => handler(event.payload));
+export const listenChatDone = (handler: (payload: ChatDoneEvent) => void) =>
+  listen<ChatDoneEvent>("chat://done", (event) => handler(event.payload));
+export const listenChatError = (handler: (payload: ChatErrorEvent) => void) =>
+  listen<ChatErrorEvent>("chat://error", (event) => handler(event.payload));
 
 export const listenBriefOpen = (handler: (briefId: number | null) => void) =>
   listen<number | null>("brief://open", (event) => handler(event.payload));

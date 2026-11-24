@@ -213,6 +213,71 @@ export type ChatResult = {
   answer: string;
 };
 
+// ---------- 2.1A 伴随对话：持久化会话与流式事件 ----------
+
+/** 历史会话（列表用） */
+export type ChatSessionRow = {
+  id: number;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+};
+
+/** 持久化消息（与界面内的 ChatMessage 区分） */
+export type StoredChatMessage = {
+  id: number;
+  sessionId: number;
+  role: "user" | "assistant";
+  content: string;
+  contextsJson: string | null;
+  stepsJson: string | null;
+  draftJson: string | null;
+  createdAt: string;
+};
+
+/** 流式对话挂载上下文，可携带完整条目元数据 */
+export type StreamChatContext = {
+  id?: number;
+  kind: string;
+  title: string;
+  content: string;
+  meta?: Record<string, unknown> | null;
+};
+
+/** 执行步骤事件 */
+export type ChatStepEvent = {
+  requestId: string;
+  sessionId: number;
+  stepId: string;
+  label: string;
+  status: "running" | "done" | "warn";
+};
+
+/** 文本增量事件 */
+export type ChatDeltaEvent = {
+  requestId: string;
+  sessionId: number;
+  content: string;
+};
+
+/** 一轮对话结束事件 */
+export type ChatDoneEvent = {
+  requestId: string;
+  sessionId: number;
+  messageId: number | null;
+  fullText: string;
+  stopped: boolean;
+  plan?: PlanResult | null;
+};
+
+/** 对话错误事件 */
+export type ChatErrorEvent = {
+  requestId: string;
+  sessionId: number;
+  message: string;
+};
+
 export type BriefItem = {
   id: number;
   title: string;
