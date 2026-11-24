@@ -10,6 +10,7 @@ import {
   listBriefs,
   listFilteredItems,
   listItems,
+  listProviders,
   listTasks,
   restoreFilteredItem,
   runTaskNow,
@@ -32,6 +33,7 @@ import type {
   Draft,
   FilteredItem,
   Item,
+  ProviderMeta,
   Selection,
   TaskRow,
   Workspace,
@@ -66,6 +68,7 @@ export default function App() {
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
 
   const [tasks, setTasks] = useState<TaskRow[]>([]);
+  const [providers, setProviders] = useState<ProviderMeta[]>([]);
   const [items, setItems] = useState<Item[]>([]);
   const [total, setTotal] = useState(0);
   const [annotations, setAnnotations] = useState<AnnotationRow[]>([]);
@@ -107,16 +110,26 @@ export default function App() {
 
   async function refreshAll() {
     try {
-      const [taskList, list, count, marks] = await Promise.all([
+      const [taskList, providerList, list, count, marks] = await Promise.all([
         listTasks(),
+        listProviders(),
         listItems(100),
         countItems(),
         listAnnotations(),
       ]);
       setTasks(taskList);
+      setProviders(providerList);
       setItems(list);
       setTotal(count);
       setAnnotations(marks);
+    } catch (e) {
+      setBriefError(String(e));
+    }
+  }
+
+  async function refreshProviders() {
+    try {
+      setProviders(await listProviders());
     } catch (e) {
       setBriefError(String(e));
     }
@@ -585,11 +598,14 @@ export default function App() {
         ) : null}
 
         {workspace === "memory" ? <MemoryView /> : null}
-        {workspace === "settings" ? <SettingsView /> : null}
+        {workspace === "settings" ? (
+          <SettingsView onProvidersChanged={() => void refreshProviders()} />
+        ) : null}
 
         <ChatPanel
           open={chatOpen}
           messages={messages}
+          providers={providers}
           input={input}
           sending={sending}
           chatContext={chatContext}
@@ -635,6 +651,7 @@ export default function App() {
       {editorTask ? (
         <TaskEditorModal
           task={editorTask}
+          providers={providers}
           onClose={() => setEditorTask(null)}
           onSaved={(task) => void onEditorSaved(task)}
         />

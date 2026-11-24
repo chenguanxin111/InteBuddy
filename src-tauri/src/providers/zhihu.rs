@@ -1,8 +1,9 @@
-// 知乎开放平台适配器：站内搜索与全网搜索
+// 知乎开放平台适配器：站内搜索、全网搜索与直答
 // 鉴权：Authorization: Bearer <secret> + X-Request-Timestamp（秒级）
 
 use serde_json::Value;
 
+use super::{fingerprint, is_recent, normalize_url};
 use crate::items::NewItem;
 
 const SITE: &str = "https://developer.zhihu.com/api/v1/content/zhihu_search";
@@ -12,30 +13,83 @@ const CHAT: &str = "https://developer.zhihu.com/v1/chat/completions";
 /// 直答模型固定使用快速版，额度 100 次/天，只在用户主动深挖时调用
 pub const DIVE_MODEL: &str = "zhida-fast-1p5";
 
-pub async fn search_site(query: &str, count: u32, secret: &str) -> Result<Vec<NewItem>, String> {
+/// 站内搜索接口不支持时间参数，抓回后按 published_at 做本地时间窗过滤。
+pub async fn search_site(
+    query: &str,
+    count: u32,
+    since_secs: Option<i64>,
+    secret: &str,
+) -> Result<Vec<NewItem>, String> {
     let mut params = vec![("Query", query.to_string()), ("Count", count.min(10).to_string())];
-    request(SITE, &mut params, "zhihu_site", secret).await
+    let items = request(SITE, &mut params, "zhihu_site", secret).await?;
+    Ok(keep_recent(items, since_secs))
 }
 
+/// 全网搜索：时间窗 + 域名白名单拼进 Filter，search_db 选择实时库或全库。
 pub async fn search_global(
     query: &str,
     count: u32,
     since_secs: Option<i64>,
+    domains: &[String],
+    search_db: Option<&str>,
     secret: &str,
 ) -> Result<Vec<NewItem>, String> {
     let mut params = vec![
         ("Query", query.to_string()),
         ("Count", count.min(20).to_string()),
     ];
-    if let Some(since) = since_secs {
-        params.push(("Filter", format!("publish_time>={since}")));
+
+    if let Some(filter) = global_filter(since_secs, domains) {
+        params.push(("Filter", filter));
     }
+    if let Some(db) = search_db {
+        let db = db.trim();
+        if db == "realtime" || db == "all" {
+            params.push(("SearchDB", db.to_string()));
+        }
+    }
+
     request(GLOBAL, &mut params, "zhihu_global", secret).await
+}
+
+/// 把时间窗与域名白名单拼成接口的 Filter 表达式；为空时返回 None。
+pub fn global_filter(since_secs: Option<i64>, domains: &[String]) -> Option<String> {
+    let mut clauses = Vec::new();
+
+    if let Some(since) = since_secs {
+        clauses.push(format!("publish_time>={since}"));
+    }
+
+    let hosts: Vec<String> = domains
+        .iter()
+        .map(|domain| domain.trim())
+        .filter(|domain| !domain.is_empty())
+        .map(|domain| format!("host:\"{domain}\""))
+        .collect();
+    if !hosts.is_empty() {
+        clauses.push(format!("({})", hosts.join(" OR ")));
+    }
+
+    if clauses.is_empty() {
+        None
+    } else {
+        Some(clauses.join(" AND "))
+    }
+}
+
+fn keep_recent(items: Vec<NewItem>, since_secs: Option<i64>) -> Vec<NewItem> {
+    match since_secs {
+        Some(since) => items
+            .into_iter()
+            .filter(|item| is_recent(&item.published_at, since))
+            .collect(),
+        None => items,
+    }
 }
 
 /// 连通性测试：用最小查询确认密钥可用
 pub async fn ping(secret: &str) -> Result<usize, String> {
-    let items = search_site("大模型", 1, secret).await?;
+    let items = search_site("大模型", 1, None, secret).await?;
     Ok(items.len())
 }
 
@@ -186,10 +240,7 @@ pub async fn deep_dive(
         .to_string();
 
     if content.is_empty() {
-        return Err(format!(
-            "知乎直答未返回内容：{}",
-            truncate(&text, 160)
-        ));
+        return Err(format!("知乎直答未返回内容：{}", truncate(&text, 160)));
     }
 
     let model = json
@@ -237,8 +288,8 @@ fn to_item(raw: &Value, source: &str) -> Option<NewItem> {
         } else {
             format!("{content_id}·{votes}·{comments}")
         },
-        title_fp: crate::arxiv::fingerprint(&title),
-        url_norm: crate::arxiv::normalize_url(&url),
+        title_fp: fingerprint(&title),
+        url_norm: normalize_url(&url),
         title,
         url,
         author,
@@ -286,9 +337,51 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    fn item(title: &str, published_at: &str) -> NewItem {
+        NewItem {
+            source: "zhihu_site".to_string(),
+            external_id: title.to_string(),
+            title: title.to_string(),
+            url: "https://www.zhihu.com/question/1".to_string(),
+            url_norm: normalize_url("https://www.zhihu.com/question/1"),
+            title_fp: fingerprint(title),
+            author: "tester".to_string(),
+            published_at: published_at.to_string(),
+            snippet: "摘要内容".to_string(),
+        }
+    }
+
     #[test]
     fn strip_removes_markup_and_whitespace() {
         assert_eq!(strip("<em>大模型</em>   推理\n成本"), "大模型 推理 成本");
+    }
+
+    #[test]
+    fn global_filter_combines_time_and_hosts() {
+        assert_eq!(
+            global_filter(Some(100), &["a.com".to_string(), "b.com".to_string()]).unwrap(),
+            "publish_time>=100 AND (host:\"a.com\" OR host:\"b.com\")"
+        );
+        assert_eq!(global_filter(None, &[]), None);
+        assert_eq!(
+            global_filter(None, &["a.com".to_string()]).unwrap(),
+            "(host:\"a.com\")"
+        );
+    }
+
+    #[test]
+    fn site_search_drops_old_items_locally() {
+        let items = vec![
+            item("新内容", "2026-11-24T00:00:00Z"),
+            item("旧内容", "2020-01-01T00:00:00Z"),
+            item("无时间", ""),
+        ];
+        let since = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let kept = keep_recent(items, Some(since));
+        let titles: Vec<&str> = kept.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(titles, vec!["新内容", "无时间"]);
     }
 
     /// 真实调用知乎直答会消耗每日额度（100 次/天），默认不跑

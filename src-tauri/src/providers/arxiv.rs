@@ -1,8 +1,9 @@
 // arXiv 适配器：检索、解析 Atom、规范化字段
-// 说明：M1 只做抓取与规范化，不涉及模型与排序。
+// 内置零密钥源；只接受英文检索词。
 
 use serde::Deserialize;
 
+use super::{fingerprint, is_recent, normalize_url};
 use crate::items::NewItem;
 
 const API: &str = "https://export.arxiv.org/api/query";
@@ -58,7 +59,28 @@ pub fn search_query(query: &str) -> String {
     }
 }
 
-pub async fn search(query: &str, limit: u32) -> Result<Vec<NewItem>, String> {
+/// 任务关键词转 arXiv 查询：只挑含 ASCII 字母的词，最多 5 个，用 OR 连接。
+pub fn build_query(keywords: &[String]) -> Option<String> {
+    let terms: Vec<String> = keywords
+        .iter()
+        .map(|keyword| keyword.trim().to_string())
+        .filter(|keyword| keyword.chars().any(|c| c.is_ascii_alphabetic()))
+        .take(5)
+        .map(|keyword| format!("all:\"{}\"", keyword.replace('"', "")))
+        .collect();
+
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" OR "))
+    }
+}
+
+pub async fn search(
+    query: &str,
+    limit: u32,
+    since_secs: Option<i64>,
+) -> Result<Vec<NewItem>, String> {
     let query = search_query(query);
     if query == "all:\"\"" {
         return Err("arXiv 检索词为空".to_string());
@@ -90,7 +112,11 @@ pub async fn search(query: &str, limit: u32) -> Result<Vec<NewItem>, String> {
     let xml = res.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
     let feed: Feed = quick_xml::de::from_str(&xml).map_err(|e| format!("解析 Atom 失败: {e}"))?;
 
-    Ok(feed.entries.into_iter().map(to_item).collect())
+    let mut items: Vec<NewItem> = feed.entries.into_iter().map(to_item).collect();
+    if let Some(since) = since_secs {
+        items.retain(|item| is_recent(&item.published_at, since));
+    }
+    Ok(items)
 }
 
 fn to_item(entry: Entry) -> NewItem {
@@ -146,62 +172,27 @@ fn extract_id(id: &str) -> String {
     id.rsplit('/').next().unwrap_or(id).to_string()
 }
 
-/// 去重用的链接规范化：去掉协议差异、查询参数、片段与结尾斜杠
-pub fn normalize_url(url: &str) -> String {
-    let base = url.split('#').next().unwrap_or(url);
-    let base = base.split('?').next().unwrap_or(base);
-    base.trim_end_matches('/')
-        .to_lowercase()
-        .replace("http://", "https://")
-}
-
-/// 去重用的标题指纹：去掉大小写、标点与空白后哈希
-pub fn fingerprint(title: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let norm: String = title
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
-    let mut hasher = DefaultHasher::new();
-    norm.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn fingerprint_ignores_case_and_punctuation() {
-        assert_eq!(fingerprint("Hello, World!"), fingerprint("hello world"));
-        assert_ne!(fingerprint("hello world"), fingerprint("hello worlds"));
-    }
-
-    #[test]
-    fn normalize_url_strips_query_protocol_and_slash() {
-        assert_eq!(
-            normalize_url("http://arxiv.org/abs/2411.001?utm_source=x#a"),
-            "https://arxiv.org/abs/2411.001"
-        );
-    }
-
-    #[test]
     fn wraps_plain_query_once() {
-        assert_eq!(search_query("large language model"), "all:\"large language model\"");
         assert_eq!(
-            search_query("  transformer  "),
-            "all:\"transformer\""
+            search_query("large language model"),
+            "all:\"large language model\""
         );
+        assert_eq!(search_query("  transformer  "), "all:\"transformer\"");
     }
 
     #[test]
     fn keeps_existing_field_syntax() {
         let built = "all:\"large language model\" OR all:\"LLM\"";
         assert_eq!(search_query(built), built);
-        assert_eq!(search_query("ti:attention AND abs:sparse"), "ti:attention AND abs:sparse");
+        assert_eq!(
+            search_query("ti:attention AND abs:sparse"),
+            "ti:attention AND abs:sparse"
+        );
         assert_eq!(search_query("cat:cs.CL"), "cat:cs.CL");
     }
 
@@ -210,10 +201,34 @@ mod tests {
         assert_eq!(search_query("call: graph"), "all:\"call: graph\"");
     }
 
+    #[test]
+    fn build_query_uses_english_keywords_only() {
+        let keywords = vec![
+            "人工智能".to_string(),
+            "large language model".to_string(),
+            "大模型".to_string(),
+            "LLM".to_string(),
+        ];
+        assert_eq!(
+            build_query(&keywords).unwrap(),
+            "all:\"large language model\" OR all:\"LLM\""
+        );
+
+        let chinese_only = vec!["人工智能".to_string(), "大模型".to_string()];
+        assert!(build_query(&chinese_only).is_none());
+    }
+
+    #[test]
+    fn build_query_takes_at_most_five_terms() {
+        let keywords: Vec<String> = (1..=7).map(|index| format!("term{index}")).collect();
+        let query = build_query(&keywords).unwrap();
+        assert_eq!(query.matches("all:").count(), 5);
+    }
+
     #[tokio::test]
     #[ignore = "需要访问 arXiv，手动执行：cargo test --lib -- --ignored"]
     async fn fetch_real_items_from_arxiv() {
-        let items = search("large language model", 3)
+        let items = search("large language model", 3, None)
             .await
             .expect("arXiv 抓取应成功");
         assert!(!items.is_empty(), "应至少返回一条结果");

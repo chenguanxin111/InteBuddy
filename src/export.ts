@@ -26,8 +26,11 @@ export type ExportBrief = {
 
 const SOURCE_LABEL: Record<string, string> = {
   arxiv: "arXiv",
+  rss: "RSS",
   zhihu_site: "知乎站内",
   zhihu_global: "知乎全网",
+  tavily: "Tavily",
+  exa: "Exa",
 };
 
 export function briefToMarkdown(brief: ExportBrief): string {

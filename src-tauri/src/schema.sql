@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS task_topics (
 
 CREATE TABLE IF NOT EXISTS items (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
-  source        TEXT NOT NULL,                         -- zhihu_site / zhihu_global / arxiv
+  source        TEXT NOT NULL,                         -- arxiv / rss / zhihu_site / zhihu_global / tavily / exa
   external_id   TEXT,
   title         TEXT NOT NULL,
   url           TEXT NOT NULL,
@@ -143,4 +143,14 @@ CREATE TABLE IF NOT EXISTS deep_dives (
 CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+
+-- P1：可插拔 RSS / Atom 订阅源
+CREATE TABLE IF NOT EXISTS rss_feeds (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT NOT NULL,
+  url         TEXT NOT NULL UNIQUE,
+  tags        TEXT NOT NULL DEFAULT '[]',             -- JSON 数组
+  enabled     INTEGER NOT NULL DEFAULT 1,
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );

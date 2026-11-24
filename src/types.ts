@@ -159,6 +159,8 @@ export type LlmSettings = {
 
 export type ZhihuSettings = {
   keyHint: string;
+  dailyUsed: number;
+  dailyLimit: number;
 };
 
 export type SchedulerSettings = {
@@ -184,13 +186,59 @@ export type DeepDive = {
   createdAt: string;
 };
 
-export const SOURCE_LABEL: Record<string, string> = {
-  arxiv: "arXiv",
-  zhihu_site: "知乎站内",
-  zhihu_global: "知乎全网",
+export type ProviderCapabilities = {
+  supportsTimeFilter: boolean;
+  supportsDomainFilter: boolean;
+  languages: string[];
+  dailyQuota: number | null;
 };
 
-export const ALL_SOURCES = ["zhihu_site", "zhihu_global", "arxiv"];
+export type ProviderMeta = {
+  id: string;
+  name: string;
+  kind: string;
+  builtin: boolean;
+  requiresKey: boolean;
+  configured: boolean;
+  enabled: boolean;
+  capabilities: ProviderCapabilities;
+  description: string;
+  keyHint: string;
+  domains: string;
+  searchDb: string;
+  searchDepth: string;
+  dailyUsed: number | null;
+};
+
+export type RssFeed = {
+  id: number;
+  name: string;
+  url: string;
+  tags: string[];
+  enabled: boolean;
+  createdAt: string;
+};
+
+export type ProviderTestResult = {
+  latencyMs: number;
+  sampleCount: number;
+  firstTitle: string;
+};
+
+export type FetchedPage = {
+  title: string;
+  text: string;
+  finalUrl: string;
+};
+
+export const SOURCE_LABEL: Record<string, string> = {
+  arxiv: "arXiv",
+  rss: "RSS",
+  zhihu_site: "知乎站内",
+  zhihu_global: "知乎全网",
+  tavily: "Tavily",
+  exa: "Exa",
+};
 
 export const CONTEXT_LABEL: Record<string, string> = {
   task: "任务",

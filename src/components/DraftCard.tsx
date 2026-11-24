@@ -1,9 +1,10 @@
-import type { ChatMessage, Draft } from "../types";
+import type { ChatMessage, Draft, ProviderMeta } from "../types";
 import { freqText, SOURCE_LABEL } from "../types";
 import DraftEditor from "./DraftEditor";
 
 type Props = {
   message: ChatMessage;
+  providers: ProviderMeta[];
   expanded: boolean;
   onToggle: () => void;
   onPatch: (patch: Partial<Draft>) => void;
@@ -14,6 +15,7 @@ type Props = {
 
 export default function DraftCard({
   message,
+  providers,
   expanded,
   onToggle,
   onPatch,
@@ -49,7 +51,7 @@ export default function DraftCard({
 
       {expanded ? (
         <div className="taskcard-body">
-          <DraftEditor draft={draft} onChange={onPatch} />
+          <DraftEditor draft={draft} onChange={onPatch} providers={providers} />
         </div>
       ) : null}
 

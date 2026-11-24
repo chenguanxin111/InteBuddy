@@ -1,18 +1,18 @@
 // InteBuddy 应用入口：日志、数据库、托盘与命令注册
 
-mod arxiv;
 mod config;
 mod db;
 mod items;
 mod llm;
 mod logging;
 mod preferences;
+mod providers;
 mod runner;
 mod scheduler;
 mod settings;
 mod tasks;
+mod tools;
 mod tray;
-mod zhihu;
 
 use std::sync::{Arc, Mutex};
 
@@ -51,7 +51,7 @@ async fn fetch_arxiv(
     }
 
     let limit = limit.unwrap_or(20).clamp(1, 50);
-    let found = arxiv::search(&query, limit).await?;
+    let found = providers::arxiv::search(&query, limit, None).await?;
     let fetched = found.len();
 
     // 锁只在入库期间持有，避免跨 await
@@ -162,7 +162,11 @@ fn get_zhihu_settings(state: State<'_, AppState>) -> Result<serde_json::Value, S
     } else {
         format!("****{}", last4(&secret))
     };
-    Ok(serde_json::json!({ "keyHint": key_hint }))
+    Ok(serde_json::json!({
+        "keyHint": key_hint,
+        "dailyUsed": providers::zhihu_dive_used(&conn),
+        "dailyLimit": providers::ZHIHU_DIVE_LIMIT,
+    }))
 }
 
 #[tauri::command]
@@ -186,7 +190,7 @@ async fn test_zhihu(state: State<'_, AppState>) -> Result<serde_json::Value, Str
     };
 
     let started = std::time::Instant::now();
-    let count = zhihu::ping(&secret).await?;
+    let count = providers::zhihu::ping(&secret).await?;
     Ok(serde_json::json!({
         "latencyMs": started.elapsed().as_millis() as u64,
         "sampleCount": count,
@@ -229,12 +233,12 @@ async fn parse_task_intent(
         return Err("请先描述你关注的内容".to_string());
     }
 
-    let cfg = {
+    let (cfg, available) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        settings::load_llm(&conn)
+        (settings::load_llm(&conn), providers::available(&conn))
     };
 
-    llm::parse_task(&cfg, text.trim()).await
+    llm::parse_task(&cfg, text.trim(), &available).await
 }
 
 #[tauri::command]
@@ -247,12 +251,12 @@ async fn refine_draft(
         return Err("请先说明要改什么".to_string());
     }
 
-    let cfg = {
+    let (cfg, available) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        settings::load_llm(&conn)
+        (settings::load_llm(&conn), providers::available(&conn))
     };
 
-    llm::refine_task(&cfg, &draft, instruction.trim()).await
+    llm::refine_task(&cfg, &draft, instruction.trim(), &available).await
 }
 
 #[tauri::command]
@@ -265,13 +269,17 @@ async fn chat_turn(
         return Err("请先描述你的需求".to_string());
     }
 
-    let (cfg, briefs) = {
+    let (cfg, briefs, available) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         let briefs = tasks::briefs(&conn).map_err(|e| format!("读取任务失败: {e}"))?;
-        (settings::load_llm(&conn), briefs)
+        (
+            settings::load_llm(&conn),
+            briefs,
+            providers::available(&conn),
+        )
     };
 
-    let mut result = llm::chat_turn(&cfg, text.trim(), &briefs, &context).await?;
+    let mut result = llm::chat_turn(&cfg, text.trim(), &briefs, &context, &available).await?;
 
     // 校验 update 指向的任务确实存在，否则按新建处理
     if result.mode == "plan" {
@@ -620,15 +628,19 @@ async fn refine_task_intent(
         return Err("请先说明要改什么".to_string());
     }
 
-    let (cfg, current) = {
+    let (cfg, current, available) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         let current = tasks::load_draft(&conn, id)
             .map_err(|e| format!("读取任务失败: {e}"))?
             .ok_or_else(|| format!("任务 #{id} 不存在"))?;
-        (settings::load_llm(&conn), current)
+        (
+            settings::load_llm(&conn),
+            current,
+            providers::available(&conn),
+        )
     };
 
-    llm::refine_task(&cfg, &current, instruction.trim()).await
+    llm::refine_task(&cfg, &current, instruction.trim(), &available).await
 }
 
 #[tauri::command]
@@ -703,7 +715,8 @@ async fn deep_dive_item(
     }
 
     logging::info(&format!("调用知乎直答深挖 item={item_id}"));
-    let (content, model) = zhihu::deep_dive(&title, &snippet, &url, &question, &secret).await?;
+    let (content, model) =
+        providers::zhihu::deep_dive(&title, &snippet, &url, &question, &secret).await?;
 
     let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
     {
@@ -714,6 +727,8 @@ async fn deep_dive_item(
             params![item_id, question, content, model],
         )
         .map_err(|e| format!("保存深挖结果失败: {e}"))?;
+        // 只有真正调用直答才计数，命中缓存不消耗额度
+        let _ = providers::record_zhihu_dive(&conn);
     }
 
     Ok(DeepDiveResult {
@@ -956,6 +971,137 @@ fn delete_annotation(state: State<'_, AppState>, id: i64) -> Result<bool, String
     Ok(removed > 0)
 }
 
+#[tauri::command]
+fn list_providers(state: State<'_, AppState>) -> Result<Vec<providers::ProviderMeta>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(providers::metas(&conn))
+}
+
+#[tauri::command]
+fn save_provider_config(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+    api_key: Option<String>,
+    domains: Option<String>,
+    search_db: Option<String>,
+    search_depth: Option<String>,
+) -> Result<providers::ProviderMeta, String> {
+    if !providers::exists(&id) {
+        return Err(format!("未知情报源 {id}"));
+    }
+
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    providers::save_config(
+        &conn,
+        &id,
+        enabled,
+        api_key.as_deref(),
+        domains.as_deref(),
+        search_db.as_deref(),
+        search_depth.as_deref(),
+    )
+    .map_err(|e| format!("保存情报源配置失败: {e}"))?;
+
+    providers::meta(&conn, &id).ok_or_else(|| format!("未知情报源 {id}"))
+}
+
+#[tauri::command]
+async fn test_provider(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let (cfg, feeds) = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let cfg = providers::load_config(&conn, &id)?;
+        let feeds = if id == "rss" {
+            providers::rss::list_enabled(&conn)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .take(1)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (cfg, feeds)
+    };
+
+    let req = providers::SearchRequest {
+        query: providers::test_query(&id).to_string(),
+        limit: 3,
+        since_secs: None,
+        domains: cfg.domains.clone(),
+        search_db: if cfg.search_db.is_empty() {
+            None
+        } else {
+            Some(cfg.search_db.clone())
+        },
+    };
+
+    let started = std::time::Instant::now();
+    let items = providers::search(&id, &req, &cfg, &feeds).await?;
+
+    Ok(serde_json::json!({
+        "latencyMs": started.elapsed().as_millis() as u64,
+        "sampleCount": items.len(),
+        "firstTitle": items.first().map(|item| item.title.clone()).unwrap_or_default(),
+    }))
+}
+
+#[tauri::command]
+fn list_rss_feeds(state: State<'_, AppState>) -> Result<Vec<providers::rss::RssFeed>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    providers::rss::list(&conn).map_err(|e| format!("读取订阅源失败: {e}"))
+}
+
+#[tauri::command]
+fn save_rss_feed(
+    state: State<'_, AppState>,
+    id: Option<i64>,
+    name: String,
+    url: String,
+    tags: Vec<String>,
+    enabled: bool,
+) -> Result<providers::rss::RssFeed, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    providers::rss::save(&conn, id, &name, &url, &tags, enabled)
+}
+
+#[tauri::command]
+fn delete_rss_feed(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    providers::rss::delete(&conn, id)
+}
+
+#[tauri::command]
+async fn test_rss_feed(url: String) -> Result<serde_json::Value, String> {
+    let feed = providers::rss::RssFeed {
+        id: 0,
+        name: "测试源".to_string(),
+        url: url.trim().to_string(),
+        tags: Vec::new(),
+        enabled: true,
+        created_at: String::new(),
+    };
+
+    let started = std::time::Instant::now();
+    let items = providers::rss::fetch_feed(&feed, &[], 3, None).await?;
+
+    Ok(serde_json::json!({
+        "latencyMs": started.elapsed().as_millis() as u64,
+        "sampleCount": items.len(),
+        "firstTitle": items.first().map(|item| item.title.clone()).unwrap_or_default(),
+    }))
+}
+
+#[tauri::command]
+async fn fetch_webpage(
+    url: String,
+    max_chars: Option<usize>,
+) -> Result<tools::web_fetch::FetchedPage, String> {
+    tools::web_fetch::fetch_webpage(&url, max_chars.unwrap_or(4000)).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1028,6 +1174,14 @@ pub fn run() {
             get_zhihu_settings,
             save_zhihu_secret,
             test_zhihu,
+            list_providers,
+            save_provider_config,
+            test_provider,
+            list_rss_feeds,
+            save_rss_feed,
+            delete_rss_feed,
+            test_rss_feed,
+            fetch_webpage,
             get_scheduler_settings,
             save_scheduler_settings,
             submit_feedback,

@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::providers::ProviderOption;
 use crate::settings::LlmConfig;
 
 /// 容错：模型偶尔会把数组字段写成 false / null / 字符串，统一收敛为字符串数组
@@ -139,7 +140,7 @@ const SYSTEM_PROMPT: &str = r#"你是 InteBuddy 的任务配置解析器。把�
 - topics：主题数组，1-3 个，用于简报分组
 - keywords：检索词数组，5-8 个，必须包含同义词与常见英文写法
 - blocks：屏蔽词数组，用户没提就返回空数组
-- sources：数组，取值只能是 zhihu_site、zhihu_global、arxiv；论文科研类用 arxiv，行业动向解读类用 zhihu_global，赛事认证类用 zhihu_site 和 zhihu_global
+- sources：数组，取值只能是 zhihu_site、zhihu_global、arxiv、rss、tavily、exa；论文科研类用 arxiv，行业动向解读类用 zhihu_global 或 tavily，赛事认证类用 zhihu_site 和 zhihu_global，订阅源用 rss，英文深度内容用 exa
 - freq：{ "type": "manual"|"daily"|"weekly", "time": "HH:MM" }
 - freqDays：仅 weekly 使用，1-7 的整数数组（1=周一），为空视为周一
 - timeWindowDays：检索时间窗天数，默认 7
@@ -174,7 +175,7 @@ B. 用户在询问、分析、总结上下文内容，或普通提问 → mode=a
 规则：
 1. answer 模式必须基于提供的上下文回答，不得编造上下文里没有的事实；涉及具体条目时在正文中写明来源标题。
 2. 回答控制在 300 字以内，先结论后依据。
-3. plan 模式的 draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、sources（zhihu_site/zhihu_global/arxiv）、freq{type,time}、freqDays（weekly 的星期数组，1-7）、timeWindowDays（默认 7）、maxPerSource（默认 20）、missing、question。
+3. plan 模式的 draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、sources（zhihu_site/zhihu_global/arxiv/rss/tavily/exa）、freq{type,time}、freqDays（weekly 的星期数组，1-7）、timeWindowDays（默认 7）、maxPerSource（默认 20）、missing、question。
 4. update 时 draft 必须是修改后的完整配置，只改用户明确提到的字段；taskId 必须来自任务列表。
 5. 拿不准时：话里出现"关注 / 提醒 / 频率 / 屏蔽 / 每天 / 每周"等任务意图用 plan，否则用 answer。
 6. 只输出 JSON，不要解释或代码块标记。"#;
@@ -238,13 +239,15 @@ pub async fn chat_turn(
     text: &str,
     tasks: &[TaskBrief],
     context: &[ChatContext],
+    providers: &[ProviderOption],
 ) -> Result<ChatResult, String> {
     let tasks_json =
         serde_json::to_string(tasks).map_err(|e| format!("序列化任务列表失败: {e}"))?;
     let context_json =
         serde_json::to_string(context).map_err(|e| format!("序列化上下文失败: {e}"))?;
+    let provider_text = providers_json(providers);
     let user = format!(
-        "已生效任务：{tasks_json}\n用户附上的上下文：{context_json}\n用户最新消息：{text}"
+        "当前可用情报源（sources 只能从这里选，不要选已停用或未配置密钥的源）：{provider_text}\n已生效任务：{tasks_json}\n用户附上的上下文：{context_json}\n用户最新消息：{text}"
     );
 
     let content = post_chat(cfg, CHAT_PROMPT, &user, true).await?;
@@ -259,7 +262,7 @@ pub async fn chat_turn(
             .draft
             .as_mut()
             .ok_or_else(|| "没有从这句话里提取到任务配置，请换个说法再试".to_string())?;
-        normalize(draft);
+        normalize(draft, providers);
 
         if plan.action != "update" {
             plan.action = "create".to_string();
@@ -355,11 +358,19 @@ async fn chat(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, Strin
 }
 
 /// 解析任务配置；以 JSON 模式要求模型返回结构化结果。
-pub async fn parse_task(cfg: &LlmConfig, text: &str) -> Result<TaskDraft, String> {
-    let content = post_chat(cfg, SYSTEM_PROMPT, text, true).await?;
+pub async fn parse_task(
+    cfg: &LlmConfig,
+    text: &str,
+    providers: &[ProviderOption],
+) -> Result<TaskDraft, String> {
+    let user = format!(
+        "当前可用情报源（sources 只能从这里选）：{}\n用户描述：{text}",
+        providers_json(providers)
+    );
+    let content = post_chat(cfg, SYSTEM_PROMPT, &user, true).await?;
     let mut draft: TaskDraft = serde_json::from_str(strip_fences(&content))
         .map_err(|e| format!("解析任务草稿失败: {e}"))?;
-    normalize(&mut draft);
+    normalize(&mut draft, providers);
     Ok(draft)
 }
 
@@ -368,16 +379,24 @@ pub async fn refine_task(
     cfg: &LlmConfig,
     current: &TaskDraft,
     instruction: &str,
+    providers: &[ProviderOption],
 ) -> Result<TaskDraft, String> {
     let current_json =
         serde_json::to_string(current).map_err(|e| format!("序列化当前配置失败: {e}"))?;
-    let user = format!("当前配置：{current_json}\n修改要求：{instruction}");
+    let user = format!(
+        "当前可用情报源（sources 只能从这里选）：{}\n当前配置：{current_json}\n修改要求：{instruction}",
+        providers_json(providers)
+    );
 
     let content = post_chat(cfg, REFINE_PROMPT, &user, true).await?;
     let mut draft: TaskDraft = serde_json::from_str(strip_fences(&content))
         .map_err(|e| format!("解析修改结果失败: {e}"))?;
-    normalize(&mut draft);
+    normalize(&mut draft, providers);
     Ok(draft)
+}
+
+fn providers_json(providers: &[ProviderOption]) -> String {
+    serde_json::to_string(providers).unwrap_or_else(|_| "[]".to_string())
 }
 
 fn de_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
@@ -625,14 +644,21 @@ fn strip_fences(s: &str) -> &str {
     trimmed.trim()
 }
 
-fn normalize(draft: &mut TaskDraft) {
+fn normalize(draft: &mut TaskDraft, providers: &[ProviderOption]) {
     draft.name = draft.name.trim().to_string();
     draft.topics.retain(|t| !t.trim().is_empty());
     draft.keywords.retain(|k| !k.trim().is_empty());
     draft.blocks.retain(|b| !b.trim().is_empty());
-    draft
-        .sources
-        .retain(|s| matches!(s.as_str(), "zhihu_site" | "zhihu_global" | "arxiv"));
+    draft.sources.retain(|s| {
+        matches!(
+            s.as_str(),
+            "zhihu_site" | "zhihu_global" | "arxiv" | "rss" | "tavily" | "exa"
+        )
+    });
+
+    // 只保留当前真正启用的、已配置密钥的情报源；被停用的源不允许静默留在草稿里
+    let allowed: Vec<&str> = providers.iter().map(|provider| provider.id.as_str()).collect();
+    draft.sources.retain(|source| allowed.contains(&source.as_str()));
 
     if draft.name.is_empty() {
         draft.name = draft
@@ -666,7 +692,10 @@ fn normalize(draft: &mut TaskDraft) {
         draft.freq_days.clear();
     }
     if draft.sources.is_empty() && !draft.keywords.is_empty() {
-        draft.sources.push("zhihu_global".to_string());
+        match fallback_source(providers, &draft.keywords) {
+            Some(source) => draft.sources.push(source),
+            None => draft.missing.push("可用情报源".to_string()),
+        }
     }
     if draft.topics.is_empty() {
         draft.missing.push("主题".to_string());
@@ -674,6 +703,23 @@ fn normalize(draft: &mut TaskDraft) {
     if draft.keywords.is_empty() {
         draft.missing.push("检索词".to_string());
     }
+}
+
+/// 兜底选择真正可用的信源：英文任务优先 arXiv，中文任务优先知乎全网。
+fn fallback_source(providers: &[ProviderOption], keywords: &[String]) -> Option<String> {
+    let has_ascii = keywords
+        .iter()
+        .any(|keyword| keyword.chars().any(|c| c.is_ascii_alphabetic()));
+    let order: &[&str] = if has_ascii {
+        &["arxiv", "zhihu_global", "tavily", "exa", "zhihu_site", "rss"]
+    } else {
+        &["zhihu_global", "tavily", "exa", "zhihu_site", "rss", "arxiv"]
+    };
+
+    order
+        .iter()
+        .find(|id| providers.iter().any(|provider| provider.id == **id))
+        .map(|id| (*id).to_string())
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -704,5 +750,31 @@ mod tests {
         assert!(is_broad_target("大模型"));
         assert!(!is_broad_target("政策"));
         assert!(!is_broad_target("备案"));
+    }
+
+    #[test]
+    fn fallback_source_skips_unavailable_providers() {
+        let providers = vec![
+            ProviderOption {
+                id: "arxiv".to_string(),
+                name: "arXiv".to_string(),
+                languages: vec!["en".to_string()],
+            },
+            ProviderOption {
+                id: "zhihu_global".to_string(),
+                name: "知乎全网".to_string(),
+                languages: vec!["zh".to_string()],
+            },
+        ];
+
+        assert_eq!(
+            fallback_source(&providers, &["LLM".to_string()]).as_deref(),
+            Some("arxiv")
+        );
+        assert_eq!(
+            fallback_source(&providers, &["人工智能".to_string()]).as_deref(),
+            Some("zhihu_global")
+        );
+        assert!(fallback_source(&[], &["人工智能".to_string()]).is_none());
     }
 }

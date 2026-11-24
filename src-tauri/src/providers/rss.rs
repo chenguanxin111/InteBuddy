@@ -1,0 +1,742 @@
+// RSS / Atom 适配器：拉取订阅源、解析条目、按关键词与时间窗做本地筛选
+// 内置零密钥源；订阅源存 rss_feeds 表。
+
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use rusqlite::{params, Connection};
+use serde::Serialize;
+
+use super::{fingerprint, is_recent, normalize_date, normalize_url, SearchRequest};
+use crate::items::NewItem;
+use crate::tools::web_fetch::strip_html;
+
+const USER_AGENT: &str = "InteBuddy/0.1 (RSS reader; local personal agent)";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RssFeed {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub tags: Vec<String>,
+    pub enabled: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedEntry {
+    pub title: String,
+    pub link: String,
+    pub summary: String,
+    pub published_at: String,
+    pub author: String,
+    pub guid: String,
+}
+
+#[derive(Debug, Default)]
+struct EntryBuilder {
+    title: String,
+    link: String,
+    /// Atom 可能存在多个 link（alternate / self / enclosure），先全部收集再挑选
+    links: Vec<(String, String)>,
+    summary: String,
+    published: String,
+    author: String,
+    guid: String,
+}
+
+pub fn list(conn: &Connection) -> rusqlite::Result<Vec<RssFeed>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, url, tags, enabled, created_at FROM rss_feeds ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], row_to_feed)?;
+    rows.collect()
+}
+
+pub fn list_enabled(conn: &Connection) -> rusqlite::Result<Vec<RssFeed>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, url, tags, enabled, created_at FROM rss_feeds
+          WHERE enabled = 1 ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], row_to_feed)?;
+    rows.collect()
+}
+
+fn row_to_feed(row: &rusqlite::Row<'_>) -> rusqlite::Result<RssFeed> {
+    let tags_text: Option<String> = row.get(3)?;
+    Ok(RssFeed {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        url: row.get(2)?,
+        tags: tags_text
+            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+            .unwrap_or_default(),
+        enabled: row.get::<_, i64>(4)? != 0,
+        created_at: row.get(5)?,
+    })
+}
+
+/// 新增或更新订阅源；id 为 None 时新增。
+pub fn save(
+    conn: &Connection,
+    id: Option<i64>,
+    name: &str,
+    url: &str,
+    tags: &[String],
+    enabled: bool,
+) -> Result<RssFeed, String> {
+    let name = name.trim();
+    let url = url.trim();
+    if name.is_empty() {
+        return Err("订阅源名称不能为空".to_string());
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("订阅源地址必须以 http:// 或 https:// 开头".to_string());
+    }
+
+    let mut clean_tags: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag.trim();
+        if !tag.is_empty() && !clean_tags.iter().any(|existing| existing == tag) {
+            clean_tags.push(tag.to_string());
+        }
+    }
+    let tags_json = serde_json::to_string(&clean_tags).unwrap_or_else(|_| "[]".to_string());
+
+    match id {
+        Some(id) => {
+            let affected = conn
+                .execute(
+                    "UPDATE rss_feeds SET name = ?2, url = ?3, tags = ?4, enabled = ?5
+                      WHERE id = ?1",
+                    params![id, name, url, tags_json, if enabled { 1 } else { 0 }],
+                )
+                .map_err(|e| format!("更新订阅源失败: {e}"))?;
+            if affected == 0 {
+                return Err(format!("订阅源 #{id} 不存在"));
+            }
+            load(conn, id)
+        }
+        None => {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rss_feeds WHERE url = ?1)",
+                    params![url],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("检查订阅源失败: {e}"))?;
+            if exists {
+                return Err("该订阅地址已经存在".to_string());
+            }
+            conn.execute(
+                "INSERT INTO rss_feeds (name, url, tags, enabled) VALUES (?1, ?2, ?3, ?4)",
+                params![name, url, tags_json, if enabled { 1 } else { 0 }],
+            )
+            .map_err(|e| format!("保存订阅源失败: {e}"))?;
+            load(conn, conn.last_insert_rowid())
+        }
+    }
+}
+
+fn load(conn: &Connection, id: i64) -> Result<RssFeed, String> {
+    conn.query_row(
+        "SELECT id, name, url, tags, enabled, created_at FROM rss_feeds WHERE id = ?1",
+        params![id],
+        row_to_feed,
+    )
+    .map_err(|e| format!("读取订阅源失败: {e}"))
+}
+
+pub fn delete(conn: &Connection, id: i64) -> Result<bool, String> {
+    let affected = conn
+        .execute("DELETE FROM rss_feeds WHERE id = ?1", params![id])
+        .map_err(|e| format!("删除订阅源失败: {e}"))?;
+    Ok(affected > 0)
+}
+
+/// 逐个拉取启用中的订阅源；单源失败只记日志，不阻断整体。
+pub async fn search(
+    feeds: &[RssFeed],
+    req: &SearchRequest,
+) -> Result<Vec<NewItem>, String> {
+    if feeds.is_empty() {
+        return Err("还没有启用的 RSS 订阅源".to_string());
+    }
+
+    let terms = super::split_list(&req.query);
+    let mut outcomes = Vec::with_capacity(feeds.len());
+    for feed in feeds {
+        let outcome = fetch_feed(feed, &terms, req.limit, req.since_secs)
+            .await
+            .map_err(|e| format!("「{}」{e}", feed.name));
+        outcomes.push(outcome);
+    }
+    merge_feed_results(outcomes)
+}
+
+/// 汇总各订阅源结果：至少一个源成功才算成功；全部失败时返回最后一个错误。
+fn merge_feed_results(
+    outcomes: Vec<Result<Vec<NewItem>, String>>,
+) -> Result<Vec<NewItem>, String> {
+    let mut merged = Vec::new();
+    let mut ok_count = 0usize;
+    let mut last_error: Option<String> = None;
+
+    for outcome in outcomes {
+        match outcome {
+            Ok(mut items) => {
+                ok_count += 1;
+                merged.append(&mut items);
+            }
+            Err(e) => {
+                crate::logging::warn(&format!("RSS 源抓取失败: {e}"));
+                last_error = Some(e);
+            }
+        }
+    }
+
+    if ok_count == 0 {
+        return Err(last_error.unwrap_or_else(|| "所有 RSS 订阅源均抓取失败".to_string()));
+    }
+    Ok(merged)
+}
+
+pub async fn fetch_feed(
+    feed: &RssFeed,
+    terms: &[String],
+    limit: u32,
+    since_secs: Option<i64>,
+) -> Result<Vec<NewItem>, String> {
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("创建请求客户端失败: {e}"))?;
+
+    let res = client
+        .get(&feed.url)
+        .send()
+        .await
+        .map_err(|e| format!("请求 {} 失败: {e}", feed.url))?;
+
+    let status = res.status();
+    let xml = res
+        .text()
+        .await
+        .map_err(|e| format!("读取 {} 响应失败: {e}", feed.url))?;
+
+    if !status.is_success() {
+        let preview: String = xml.chars().take(120).collect();
+        return Err(format!("订阅源返回 {status}：{preview}"));
+    }
+
+    let entries = parse_entries(&xml)?;
+    let mut items: Vec<NewItem> = entries
+        .into_iter()
+        .filter_map(|entry| entry.to_item(&feed.name))
+        .collect();
+
+    if let Some(since) = since_secs {
+        items.retain(|item| is_recent(&item.published_at, since));
+    }
+    // 保守策略：命中关键词的排前面，但不丢弃未命中的条目，避免误杀订阅源里的有效内容
+    if !terms.is_empty() {
+        items.sort_by_key(|item| if matches_terms(item, terms) { 0 } else { 1 });
+    }
+    items.truncate(limit as usize);
+    Ok(items)
+}
+
+fn matches_terms(item: &NewItem, terms: &[String]) -> bool {
+    let text = format!("{} {}", item.title, item.snippet).to_lowercase();
+    terms
+        .iter()
+        .any(|term| !term.is_empty() && text.contains(&term.to_lowercase()))
+}
+
+impl ParsedEntry {
+    fn to_item(self, feed_name: &str) -> Option<NewItem> {
+        if self.title.is_empty() {
+            return None;
+        }
+
+        let title = clean_text(&self.title);
+        if title.is_empty() {
+            return None;
+        }
+
+        // 部分 Atom 源没有 alternate link，但 <id> 本身就是文章地址
+        let link = if self.link.is_empty() && self.guid.starts_with("http") {
+            self.guid.clone()
+        } else {
+            self.link.clone()
+        };
+        if link.is_empty() {
+            return None;
+        }
+
+        let summary = clean_text(&self.summary);
+        let author = {
+            let author = clean_text(&self.author);
+            if author.is_empty() {
+                feed_name.to_string()
+            } else {
+                author
+            }
+        };
+
+        Some(NewItem {
+            source: "rss".to_string(),
+            external_id: if self.guid.is_empty() {
+                link.clone()
+            } else {
+                self.guid
+            },
+            title_fp: fingerprint(&title),
+            url_norm: normalize_url(&link),
+            title,
+            url: link,
+            author,
+            published_at: self.published_at,
+            snippet: truncate(&summary, 400),
+        })
+    }
+}
+
+fn clean_text(raw: &str) -> String {
+    strip_html(raw).trim().to_string()
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", chars[..max].iter().collect::<String>())
+    }
+}
+
+/// 兼容 RSS 2.0 与 Atom：按标签收集标题、链接、摘要、时间与作者。
+pub fn parse_entries(xml: &str) -> Result<Vec<ParsedEntry>, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut entries = Vec::new();
+    let mut current: Option<EntryBuilder> = None;
+    let mut field: Option<String> = None;
+    // 同一标签内部的多个 Text / CData 片段要继续追加，只有“另一个候选标签”已写入时才跳过
+    let mut field_accept = true;
+    let mut field_first = true;
+    let mut in_author = false;
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(event)) => {
+                let name = local_name(event.name().as_ref());
+                match name.as_str() {
+                    "item" | "entry" => current = Some(EntryBuilder::default()),
+                    "author" => in_author = true,
+                    "link" => {
+                        if let Some(entry) = current.as_mut() {
+                            if let Some(href) = attribute(&event, b"href") {
+                                let rel = attribute(&event, b"rel")
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase();
+                                entry.links.push((rel, href));
+                            }
+                        }
+                        // RSS 2.0 的 <link> 是文本节点，需要继续收集正文
+                        if current.is_some() {
+                            field = Some("link".to_string());
+                            field_accept = true;
+                            field_first = true;
+                        }
+                    }
+                    "title" | "description" | "summary" | "content" | "encoded"
+                    | "pubdate" | "published" | "updated" | "guid" | "id" | "creator" => {
+                        if let Some(entry) = current.as_ref() {
+                            let first_wins = matches!(
+                                name.as_str(),
+                                "description"
+                                    | "summary"
+                                    | "content"
+                                    | "encoded"
+                                    | "pubdate"
+                                    | "published"
+                                    | "updated"
+                            );
+                            let already = match name.as_str() {
+                                "description" | "summary" | "content" | "encoded" => {
+                                    !entry.summary.is_empty()
+                                }
+                                "pubdate" | "published" | "updated" => !entry.published.is_empty(),
+                                _ => false,
+                            };
+
+                            field_accept = !(first_wins && already);
+                            field = Some(name.clone());
+                            field_first = true;
+                        }
+                    }
+                    "name" if in_author => {
+                        if current.is_some() {
+                            field = Some("name".to_string());
+                            field_accept = true;
+                            field_first = true;
+                        }
+                    }
+                    _ => {
+                        // 正文里的 <p> / <br/> 等内嵌标签需要留出分隔，避免段落粘在一起
+                        if field_accept {
+                            if let (Some(entry), Some(key)) =
+                                (current.as_mut(), field.as_deref())
+                            {
+                                append(entry, key, " ", false);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                let name = local_name(event.name().as_ref());
+                if name == "link" {
+                    if let Some(entry) = current.as_mut() {
+                        if let Some(href) = attribute(&event, b"href") {
+                            let rel = attribute(&event, b"rel")
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            entry.links.push((rel, href));
+                        }
+                    }
+                } else if field_accept {
+                    if let (Some(entry), Some(key)) = (current.as_mut(), field.as_deref()) {
+                        append(entry, key, " ", false);
+                    }
+                }
+            }
+            Ok(Event::Text(event)) => {
+                if field_accept {
+                    if let (Some(entry), Some(key)) = (current.as_mut(), field.as_deref()) {
+                        let text = event
+                            .unescape()
+                            .map(|value| value.into_owned())
+                            .unwrap_or_default();
+                        append(entry, key, &text, field_first);
+                        field_first = false;
+                    }
+                }
+            }
+            Ok(Event::CData(event)) => {
+                if field_accept {
+                    if let (Some(entry), Some(key)) = (current.as_mut(), field.as_deref()) {
+                        let text = String::from_utf8_lossy(&event).to_string();
+                        append(entry, key, &text, field_first);
+                        field_first = false;
+                    }
+                }
+            }
+            Ok(Event::End(event)) => {
+                let name = local_name(event.name().as_ref());
+                match name.as_str() {
+                    "item" | "entry" => {
+                        if let Some(builder) = current.take() {
+                            entries.push(builder.into_parsed());
+                        }
+                    }
+                    "author" => in_author = false,
+                    _ => {}
+                }
+                if field.as_deref() == Some(name.as_str()) {
+                    field = None;
+                    field_accept = true;
+                    field_first = true;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(e) => return Err(format!("解析 RSS/Atom 失败: {e}")),
+        }
+        buf.clear();
+    }
+
+    Ok(entries)
+}
+
+fn local_name(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let local = text.rsplit(':').next().unwrap_or(&text);
+    local.to_ascii_lowercase()
+}
+
+fn attribute(event: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+    event
+        .attributes()
+        .flatten()
+        .find(|attribute| attribute.key.as_ref() == key)
+        .and_then(|attribute| attribute.unescape_value().ok())
+        .map(|value| value.into_owned())
+}
+
+fn append(entry: &mut EntryBuilder, key: &str, text: &str, separate: bool) {
+    let target = match key {
+        "title" => &mut entry.title,
+        "link" => &mut entry.link,
+        "description" | "summary" | "content" | "encoded" => &mut entry.summary,
+        "pubdate" | "published" | "updated" => &mut entry.published,
+        // dc:creator 与 Atom 的 author/name 都归到作者
+        "creator" | "name" => &mut entry.author,
+        "guid" | "id" => &mut entry.guid,
+        _ => return,
+    };
+
+    // 同一标签内部的多个片段直接拼接，保留片段之间的空格；
+    // 只有切换到另一个标签时才补一个分隔空格。
+    if separate && !target.is_empty() {
+        target.push(' ');
+    }
+    target.push_str(text);
+}
+
+/// Atom 的 link 可能同时包含 alternate / self / enclosure，优先取文章正文链接。
+fn pick_link(links: &[(String, String)]) -> String {
+    if let Some((_, href)) = links.iter().find(|(rel, _)| rel == "alternate") {
+        return href.trim().to_string();
+    }
+    if let Some((_, href)) = links.iter().find(|(rel, _)| rel.is_empty()) {
+        return href.trim().to_string();
+    }
+    if let Some((_, href)) = links
+        .iter()
+        .find(|(rel, _)| rel != "self" && rel != "enclosure")
+    {
+        return href.trim().to_string();
+    }
+    String::new()
+}
+
+impl EntryBuilder {
+    fn into_parsed(self) -> ParsedEntry {
+        let picked = pick_link(&self.links);
+        let link = if picked.is_empty() {
+            self.link.trim().to_string()
+        } else {
+            picked
+        };
+
+        ParsedEntry {
+            title: clean_text(&self.title),
+            link,
+            summary: self.summary,
+            published_at: normalize_date(&self.published),
+            author: clean_text(&self.author),
+            guid: self.guid.trim().to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rss_2_0_items() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"
+     xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>示例订阅</title>
+    <item>
+      <title>大模型新进展</title>
+      <link>https://example.com/a</link>
+      <description><![CDATA[<p>正文内容在这里</p>]]></description>
+      <pubDate>Mon, 24 Nov 2026 08:00:00 +0800</pubDate>
+      <guid>a-1</guid>
+      <dc:creator>张三</dc:creator>
+    </item>
+    <item>
+      <title>第二条</title>
+      <link>https://example.com/b</link>
+      <content:encoded><![CDATA[<div>完整正文</div>]]></content:encoded>
+      <pubDate>Sun, 23 Nov 2026 08:00:00 +0800</pubDate>
+    </item>
+  </channel>
+</rss>"#;
+
+        let entries = parse_entries(xml).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].title, "大模型新进展");
+        assert_eq!(entries[0].link, "https://example.com/a");
+        assert!(entries[0].summary.contains("正文内容"));
+        assert_eq!(entries[0].author, "张三");
+        assert_eq!(entries[0].guid, "a-1");
+        assert_eq!(entries[0].published_at, "2026-11-24T00:00:00+00:00");
+        assert!(entries[1].summary.contains("完整正文"));
+    }
+
+    #[test]
+    fn parses_atom_entries() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Atom 示例</title>
+  <entry>
+    <title>LLM Paper</title>
+    <link rel="alternate" href="https://arxiv.org/abs/2411.00001"/>
+    <summary>Abstract text</summary>
+    <published>2026-11-20T00:00:00Z</published>
+    <updated>2026-11-21T00:00:00Z</updated>
+    <id>tag:arxiv,2026:1</id>
+    <author><name>Alice</name></author>
+  </entry>
+</feed>"#;
+
+        let entries = parse_entries(xml).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "LLM Paper");
+        assert_eq!(entries[0].link, "https://arxiv.org/abs/2411.00001");
+        assert_eq!(entries[0].summary, "Abstract text");
+        assert_eq!(entries[0].author, "Alice");
+        assert_eq!(entries[0].published_at, "2026-11-20T00:00:00+00:00");
+    }
+
+    #[test]
+    fn matches_terms_case_insensitively() {
+        let item = NewItem {
+            source: "rss".to_string(),
+            external_id: "1".to_string(),
+            title: "OpenAI Releases New Model".to_string(),
+            url: "https://example.com/1".to_string(),
+            url_norm: "https://example.com/1".to_string(),
+            title_fp: "fp".to_string(),
+            author: String::new(),
+            published_at: String::new(),
+            snippet: "大模型 推理 成本".to_string(),
+        };
+        assert!(matches_terms(&item, &["openai".to_string()]));
+        assert!(matches_terms(&item, &["大模型".to_string()]));
+        assert!(!matches_terms(&item, &["锂电".to_string()]));
+    }
+
+    fn sample_item() -> NewItem {
+        NewItem {
+            source: "rss".to_string(),
+            external_id: "1".to_string(),
+            title: "示例条目".to_string(),
+            url: "https://example.com/1".to_string(),
+            url_norm: "https://example.com/1".to_string(),
+            title_fp: "fp".to_string(),
+            author: String::new(),
+            published_at: String::new(),
+            snippet: String::new(),
+        }
+    }
+
+    #[test]
+    fn all_failed_feeds_return_last_error() {
+        let err = merge_feed_results(vec![
+            Err("「A」404".to_string()),
+            Err("「B」超时".to_string()),
+        ])
+        .unwrap_err();
+        assert_eq!(err, "「B」超时");
+        assert!(merge_feed_results(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn partial_success_keeps_items() {
+        let merged = merge_feed_results(vec![Err("「A」404".to_string()), Ok(vec![sample_item()])])
+            .unwrap();
+        assert_eq!(merged.len(), 1);
+    }
+
+    #[test]
+    fn keeps_all_text_chunks_within_one_tag() {
+        let xml = r#"<rss><channel><item>
+            <title>第一段<![CDATA[第二段]]>第三段</title>
+            <link>https://example.com/a</link>
+            <description>前<![CDATA[中]]>后</description>
+        </item></channel></rss>"#;
+
+        let entries = parse_entries(xml).unwrap();
+        assert_eq!(entries[0].title, "第一段第二段第三段");
+        assert!(entries[0].summary.contains("前"));
+        assert!(entries[0].summary.contains("中"));
+        assert!(entries[0].summary.contains("后"));
+    }
+
+    #[test]
+    fn separates_nested_paragraphs_in_summary() {
+        let xml = r#"<rss><channel><item>
+            <title>带 HTML 的摘要</title>
+            <link>https://example.com/html</link>
+            <description><p>第一段</p><p>第二段<br/>第三段</p></description>
+        </item></channel></rss>"#;
+
+        let entries = parse_entries(xml).unwrap();
+        assert!(
+            entries[0].summary.contains("第一段 第二段"),
+            "段落之间应有分隔: {}",
+            entries[0].summary
+        );
+    }
+
+    #[test]
+    fn prefers_alternate_link_over_self_and_enclosure() {
+        let xml = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+            <title>Article</title>
+            <link rel="self" href="https://example.com/self"/>
+            <link rel="enclosure" href="https://example.com/img.png"/>
+            <link rel="alternate" href="https://example.com/article"/>
+            <id>tag:example,2026:1</id>
+            <summary>summary</summary>
+        </entry></feed>"#;
+
+        let entries = parse_entries(xml).unwrap();
+        assert_eq!(entries[0].link, "https://example.com/article");
+    }
+
+    #[test]
+    fn falls_back_to_link_without_rel() {
+        let xml = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+            <title>Article</title>
+            <link rel="self" href="https://example.com/self"/>
+            <link rel="enclosure" href="https://example.com/img.png"/>
+            <link href="https://example.com/plain"/>
+            <summary>summary</summary>
+        </entry></feed>"#;
+
+        let entries = parse_entries(xml).unwrap();
+        assert_eq!(entries[0].link, "https://example.com/plain");
+    }
+
+    #[test]
+    fn uses_guid_url_when_only_self_link_exists() {
+        let xml = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+            <title>Article</title>
+            <link rel="self" href="https://example.com/self"/>
+            <id>https://example.com/post</id>
+            <summary>summary</summary>
+        </entry></feed>"#;
+
+        let entries = parse_entries(xml).unwrap();
+        let item = entries.into_iter().next().unwrap().to_item("测试源").unwrap();
+        assert_eq!(item.url, "https://example.com/post");
+    }
+
+    #[test]
+    fn rejects_non_http_feed_url() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE rss_feeds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL UNIQUE,
+                tags TEXT NOT NULL DEFAULT '[]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );",
+        )
+        .unwrap();
+        assert!(save(&conn, None, "坏源", "ftp://example.com/rss", &[], true).is_err());
+    }
+}

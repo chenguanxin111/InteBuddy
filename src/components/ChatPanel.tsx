@@ -1,5 +1,5 @@
 import type { RefObject } from "react";
-import type { ChatContext, ChatMessage, Draft } from "../types";
+import type { ChatContext, ChatMessage, Draft, ProviderMeta } from "../types";
 import { CONTEXT_LABEL } from "../types";
 import DraftCard from "./DraftCard";
 
@@ -12,6 +12,7 @@ const EXAMPLES = [
 type Props = {
   open: boolean;
   messages: ChatMessage[];
+  providers: ProviderMeta[];
   input: string;
   sending: boolean;
   chatContext: ChatContext[];
@@ -37,6 +38,7 @@ type Props = {
 export default function ChatPanel({
   open,
   messages,
+  providers,
   input,
   sending,
   chatContext,
@@ -110,6 +112,7 @@ export default function ChatPanel({
             {message.draft ? (
               <DraftCard
                 message={message}
+                providers={providers}
                 expanded={expandedId === message.id}
                 onToggle={() => onToggleExpand(message.id)}
                 onPatch={(patch) => onPatchDraft(message.id, patch)}

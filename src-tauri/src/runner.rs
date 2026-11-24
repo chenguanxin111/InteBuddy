@@ -8,8 +8,9 @@ use serde::Serialize;
 
 use crate::items::{self, NewItem};
 use crate::llm::{self, BriefDigest};
+use crate::providers::{self, rss, SearchRequest};
 use crate::settings::LlmConfig;
-use crate::{arxiv, tasks, zhihu};
+use crate::tasks;
 
 /// 强导流话术：出现即判定为营销内容
 const MARKETING: &[&str] = &[
@@ -101,62 +102,80 @@ pub async fn run_task(
     cfg: &LlmConfig,
     task_id: i64,
 ) -> Result<RunSummary, String> {
-    let (task, zhihu_secret) = {
+    let (task, provider_configs, rss_feeds) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let task = tasks::load_config(&conn, task_id)
             .map_err(|e| format!("读取任务失败: {e}"))?
             .ok_or_else(|| format!("任务 #{task_id} 不存在"))?;
-        let secret = crate::settings::zhihu_secret(&conn);
-        (task, secret)
+        let configs = providers::load_configs(&conn);
+        let feeds = rss::list_enabled(&conn).unwrap_or_default();
+        (task, configs, feeds)
     };
-    let zhihu_secret = zhihu_secret.unwrap_or_default();
 
-    let zhihu_query = task
+    let keyword_query = task
         .keywords
         .iter()
-        .take(2)
+        .take(3)
         .cloned()
         .collect::<Vec<_>>()
         .join(" ");
-    let arxiv_query = build_arxiv_query(&task.keywords);
+    let arxiv_query = providers::arxiv::build_query(&task.keywords);
     let since = chrono::Utc::now().timestamp() - task.window_days.max(1) * 86400;
 
     let mut fetched: Vec<NewItem> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
 
     for source in &task.sources {
-        if source == "arxiv" && arxiv_query.is_none() {
-            crate::logging::warn("任务关键词不含英文，跳过 arXiv 检索");
+        let Some(cfg) = provider_configs.get(source) else {
+            crate::logging::warn(&format!("任务引用了未知情报源 {source}"));
             missing.push(source.clone());
             continue;
-        }
-        if matches!(source.as_str(), "zhihu_site" | "zhihu_global") && zhihu_secret.is_empty() {
-            crate::logging::warn("未配置知乎密钥，跳过知乎检索");
+        };
+        if !cfg.enabled {
+            crate::logging::warn(&format!("情报源 {source} 未启用，跳过"));
             missing.push(source.clone());
             continue;
         }
 
-        let result = match source.as_str() {
-            "arxiv" => {
-                arxiv::search(
-                    arxiv_query.as_deref().unwrap_or_default(),
-                    task.max_per_source.min(20),
-                )
-                .await
+        let query = if source == "arxiv" {
+            match arxiv_query.clone() {
+                Some(query) => query,
+                None => {
+                    crate::logging::warn("任务关键词不含英文，跳过 arXiv 检索");
+                    missing.push(source.clone());
+                    continue;
+                }
             }
-            "zhihu_site" => zhihu::search_site(&zhihu_query, task.max_per_source, &zhihu_secret).await,
-            "zhihu_global" => {
-                zhihu::search_global(
-                    &zhihu_query,
-                    task.max_per_source,
-                    Some(since),
-                    &zhihu_secret,
-                )
-                .await
-            }
-            other => Err(format!("未知信源 {other}")),
+        } else {
+            keyword_query.clone()
         };
-        match result {
+
+        if matches!(source.as_str(), "zhihu_site" | "zhihu_global" | "tavily" | "exa")
+            && cfg.api_key.trim().is_empty()
+        {
+            crate::logging::warn(&format!("未配置 {source} 密钥，跳过检索"));
+            missing.push(source.clone());
+            continue;
+        }
+        if source == "rss" && rss_feeds.is_empty() {
+            crate::logging::warn("还没有启用的 RSS 订阅源，跳过");
+            missing.push(source.clone());
+            continue;
+        }
+
+        let request = SearchRequest {
+            query,
+            limit: task.max_per_source,
+            since_secs: Some(since),
+            domains: cfg.domains.clone(),
+            search_db: if cfg.search_db.is_empty() {
+                None
+            } else {
+                Some(cfg.search_db.clone())
+            },
+        };
+
+        match providers::search(source, &request, cfg, &rss_feeds).await {
             Ok(mut list) => fetched.append(&mut list),
             Err(e) => {
                 crate::logging::warn(&format!("信源 {source} 失败: {e}"));
@@ -862,23 +881,6 @@ fn is_homepage(url: &str) -> bool {
     path.trim_matches('/').is_empty()
 }
 
-/// arXiv 只接受英文检索词：挑出含 ASCII 字母的关键词，最多 5 个，用 OR 连接。
-fn build_arxiv_query(keywords: &[String]) -> Option<String> {
-    let terms: Vec<String> = keywords
-        .iter()
-        .map(|keyword| keyword.trim().to_string())
-        .filter(|keyword| keyword.chars().any(|c| c.is_ascii_alphabetic()))
-        .take(5)
-        .map(|keyword| format!("all:\"{}\"", keyword.replace('"', "")))
-        .collect();
-
-    if terms.is_empty() {
-        None
-    } else {
-        Some(terms.join(" OR "))
-    }
-}
-
 fn score_item(
     item: &NewItem,
     keywords: &[String],
@@ -887,6 +889,8 @@ fn score_item(
     let authority = match item.source.as_str() {
         "arxiv" => 1.0,
         "zhihu_site" => 0.85,
+        "rss" => 0.8,
+        "tavily" | "exa" => 0.75,
         _ => 0.7,
     };
 
@@ -999,7 +1003,7 @@ mod tests {
             title: title.to_string(),
             url: "https://www.zhihu.com/question/1".to_string(),
             url_norm: "https://www.zhihu.com/question/1".to_string(),
-            title_fp: crate::arxiv::fingerprint(title),
+            title_fp: crate::providers::fingerprint(title),
             author: "tester".to_string(),
             published_at: "2026-11-22T08:00:00Z".to_string(),
             snippet: snippet.to_string(),
@@ -1042,30 +1046,6 @@ mod tests {
             "弱营销词应只扣 0.15 分，实际差值 {}",
             plain_score - promo_score
         );
-    }
-
-    #[test]
-    fn arxiv_query_uses_english_keywords_only() {
-        let keywords = vec![
-            "人工智能".to_string(),
-            "large language model".to_string(),
-            "大模型".to_string(),
-            "LLM".to_string(),
-        ];
-        assert_eq!(
-            build_arxiv_query(&keywords).unwrap(),
-            "all:\"large language model\" OR all:\"LLM\""
-        );
-
-        let chinese_only = vec!["人工智能".to_string(), "大模型".to_string()];
-        assert!(build_arxiv_query(&chinese_only).is_none());
-    }
-
-    #[test]
-    fn arxiv_query_takes_at_most_five_terms() {
-        let keywords: Vec<String> = (1..=7).map(|index| format!("term{index}")).collect();
-        let query = build_arxiv_query(&keywords).unwrap();
-        assert_eq!(query.matches("all:").count(), 5);
     }
 
     fn memory_db() -> Connection {

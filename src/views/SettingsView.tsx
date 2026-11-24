@@ -2,17 +2,31 @@ import { useEffect, useState } from "react";
 import {
   getLlmSettings,
   getSchedulerSettings,
-  getZhihuSettings,
+  listProviders,
+  listRssFeeds,
   saveLlmSettings,
   saveSchedulerSettings,
-  saveZhihuSecret,
   testLlm,
-  testZhihu,
 } from "../api/tauri";
+import type { ProviderMeta, RssFeed } from "../types";
+import ProviderCard from "../components/ProviderCard";
+import RssManager from "../components/RssManager";
 
 const HOURS = Array.from({ length: 24 }, (_, index) => index);
 
-export default function SettingsView() {
+type SettingsTab = "model" | "providers" | "background";
+
+const TABS: { id: SettingsTab; label: string }[] = [
+  { id: "model", label: "模型服务" },
+  { id: "providers", label: "情报源中心" },
+  { id: "background", label: "后台与静默" },
+];
+
+type Props = {
+  onProvidersChanged?: () => void;
+};
+
+export default function SettingsView({ onProvidersChanged }: Props) {
   const [baseUrl, setBaseUrl] = useState("");
   const [model, setModel] = useState("");
   const [apiKey, setApiKey] = useState("");
@@ -23,13 +37,6 @@ export default function SettingsView() {
   const [llmMsg, setLlmMsg] = useState("");
   const [llmError, setLlmError] = useState("");
 
-  const [zhihuHint, setZhihuHint] = useState("");
-  const [zhihuSecret, setZhihuSecret] = useState("");
-  const [savingZhihu, setSavingZhihu] = useState(false);
-  const [testingZhihu, setTestingZhihu] = useState(false);
-  const [zhihuMsg, setZhihuMsg] = useState("");
-  const [zhihuError, setZhihuError] = useState("");
-
   const [quietEnabled, setQuietEnabled] = useState(true);
   const [quietStart, setQuietStart] = useState(22);
   const [quietEnd, setQuietEnd] = useState(8);
@@ -37,13 +44,33 @@ export default function SettingsView() {
   const [schedulerMsg, setSchedulerMsg] = useState("");
   const [schedulerError, setSchedulerError] = useState("");
 
+  const [providers, setProviders] = useState<ProviderMeta[]>([]);
+  const [feeds, setFeeds] = useState<RssFeed[]>([]);
+  const [providerError, setProviderError] = useState("");
+  const [tab, setTab] = useState<SettingsTab>("model");
+
+  async function loadProviders() {
+    try {
+      const [list, rssFeeds] = await Promise.all([listProviders(), listRssFeeds()]);
+      setProviders(list);
+      setFeeds(rssFeeds);
+      setProviderError("");
+    } catch (e) {
+      setProviderError(String(e));
+    }
+  }
+
+  function handleProvidersChanged() {
+    void loadProviders();
+    onProvidersChanged?.();
+  }
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
-        const [llm, zhihu, scheduler] = await Promise.all([
+        const [llm, scheduler] = await Promise.all([
           getLlmSettings(),
-          getZhihuSettings(),
           getSchedulerSettings(),
         ]);
         if (cancelled) return;
@@ -51,7 +78,6 @@ export default function SettingsView() {
         setModel(llm.model);
         setKeyHint(llm.keyHint);
         setSupportsVision(llm.supportsVision);
-        setZhihuHint(zhihu.keyHint);
         setQuietEnabled(scheduler.quietEnabled);
         setQuietStart(scheduler.quietStart);
         setQuietEnd(scheduler.quietEnd);
@@ -59,9 +85,13 @@ export default function SettingsView() {
         if (!cancelled) setLlmError(String(e));
       }
     })();
+
+    void loadProviders();
+
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function saveLlm() {
@@ -96,37 +126,6 @@ export default function SettingsView() {
     }
   }
 
-  async function saveZhihu() {
-    setSavingZhihu(true);
-    setZhihuMsg("");
-    setZhihuError("");
-    try {
-      await saveZhihuSecret(zhihuSecret);
-      const cfg = await getZhihuSettings();
-      setZhihuHint(cfg.keyHint);
-      setZhihuSecret("");
-      setZhihuMsg("已保存");
-    } catch (e) {
-      setZhihuError(String(e));
-    } finally {
-      setSavingZhihu(false);
-    }
-  }
-
-  async function runTestZhihu() {
-    setTestingZhihu(true);
-    setZhihuMsg("");
-    setZhihuError("");
-    try {
-      const result = await testZhihu();
-      setZhihuMsg(`连通正常 · ${result.latencyMs}ms · 样本 ${result.sampleCount} 条`);
-    } catch (e) {
-      setZhihuError(String(e));
-    } finally {
-      setTestingZhihu(false);
-    }
-  }
-
   async function saveScheduler() {
     setSavingScheduler(true);
     setSchedulerMsg("");
@@ -148,6 +147,19 @@ export default function SettingsView() {
         <p className="count">密钥只保存在本机数据库，界面只显示末 4 位。</p>
       </header>
 
+      <nav className="settings-tabs">
+        {TABS.map((item) => (
+          <button
+            key={item.id}
+            className={tab === item.id ? "settings-tab on" : "settings-tab"}
+            onClick={() => setTab(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </nav>
+
+      {tab === "model" ? (
       <section className="settings-card">
         <h3>模型服务</h3>
         <label>
@@ -188,36 +200,42 @@ export default function SettingsView() {
           </button>
         </div>
       </section>
+      ) : null}
 
+      {tab === "providers" ? (
+      <>
       <section className="settings-card">
-        <h3>知乎开放平台</h3>
-        <label>
-          Access Secret
-          <input
-            type="password"
-            value={zhihuSecret}
-            onChange={(e) => setZhihuSecret(e.currentTarget.value)}
-            placeholder={zhihuHint ? `已保存 ${zhihuHint}，留空则不修改` : "尚未配置"}
-          />
-        </label>
+        <h3>情报源中心</h3>
+        <p className="hint">
+          启用的情报源会出现在任务编辑器的信源勾选里；未配置密钥的源不会参与检索。
+        </p>
+        {providerError ? <p className="err">{providerError}</p> : null}
 
-        {zhihuError ? <p className="err">{zhihuError}</p> : null}
-        {zhihuMsg ? <p className="status">{zhihuMsg}</p> : null}
+        <div className="provider-grid">
+          {providers.map((meta) => (
+            <ProviderCard key={meta.id} meta={meta} onChanged={handleProvidersChanged} />
+          ))}
+        </div>
 
-        <div className="row">
-          <button
-            className="primary"
-            onClick={() => void saveZhihu()}
-            disabled={savingZhihu || !zhihuSecret.trim()}
-          >
-            {savingZhihu ? "保存中…" : "保存"}
-          </button>
-          <button className="ghost" onClick={() => void runTestZhihu()} disabled={testingZhihu}>
-            {testingZhihu ? "测试中…" : "测试知乎连通"}
-          </button>
+        <div className="provider-slot">
+          <strong>扩展槽：Custom CLI / MCP</strong>
+          <p className="hint">
+            已预留 custom_cli 类型，未来可接入 Grok CLI 等外部情报源；本阶段只保留接口与 UI 说明，不执行子进程。
+          </p>
         </div>
       </section>
 
+      <section className="settings-card">
+        <h3>RSS 订阅源</h3>
+        <p className="hint">
+          支持标准 RSS 2.0 与 Atom；抓取时按任务关键词与时间窗做本地筛选。
+        </p>
+        <RssManager feeds={feeds} onChanged={handleProvidersChanged} />
+      </section>
+      </>
+      ) : null}
+
+      {tab === "background" ? (
       <section className="settings-card">
         <h3>后台与静默时段</h3>
         <label className="check">
@@ -273,6 +291,7 @@ export default function SettingsView() {
           </button>
         </div>
       </section>
+      ) : null}
     </section>
   );
 }

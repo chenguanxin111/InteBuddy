@@ -1,5 +1,5 @@
-import type { Draft } from "../types";
-import { ALL_SOURCES, SOURCE_LABEL, splitTerms } from "../types";
+import type { Draft, ProviderMeta } from "../types";
+import { splitTerms } from "../types";
 
 const WEEKDAYS = [
   { value: 1, label: "周一" },
@@ -14,9 +14,19 @@ const WEEKDAYS = [
 type Props = {
   draft: Draft;
   onChange: (patch: Partial<Draft>) => void;
+  providers: ProviderMeta[];
 };
 
-export default function DraftEditor({ draft, onChange }: Props) {
+export default function DraftEditor({ draft, onChange, providers }: Props) {
+  const enabledProviders = providers.filter((provider) => provider.enabled);
+  // 已勾选但后来被停用的信源也要显示出来，允许用户取消勾选
+  const disabledSelected =
+    providers.length > 0
+      ? draft.sources.filter(
+          (source) => !enabledProviders.some((provider) => provider.id === source)
+        )
+      : [];
+
   function toggleSource(source: string) {
     const next = draft.sources.includes(source)
       ? draft.sources.filter((item) => item !== source)
@@ -102,18 +112,41 @@ export default function DraftEditor({ draft, onChange }: Props) {
 
       <div className="field">
         <span className="label">信源</span>
-        <div>
-          {ALL_SOURCES.map((source) => (
-            <label className="check" key={source}>
-              <input
-                type="checkbox"
-                checked={draft.sources.includes(source)}
-                onChange={() => toggleSource(source)}
-              />
-              {SOURCE_LABEL[source]}
-            </label>
-          ))}
-        </div>
+        {providers.length === 0 ? (
+          <p className="hint">正在读取情报源…</p>
+        ) : (
+          <div>
+            {enabledProviders.map((provider) => (
+              <label className="check" key={provider.id}>
+                <input
+                  type="checkbox"
+                  checked={draft.sources.includes(provider.id)}
+                  onChange={() => toggleSource(provider.id)}
+                />
+                {provider.name}
+              </label>
+            ))}
+            {disabledSelected.map((source) => {
+              const provider = providers.find((item) => item.id === source);
+              return (
+                <label className="check off" key={source}>
+                  <input
+                    type="checkbox"
+                    checked
+                    onChange={() => toggleSource(source)}
+                  />
+                  {provider?.name ?? source}
+                  <span className="tag">已停用</span>
+                </label>
+              );
+            })}
+            {enabledProviders.length === 0 ? (
+              <p className="hint">
+                还没有启用的情报源，请到「设置 → 情报源中心」启用。
+              </p>
+            ) : null}
+          </div>
+        )}
       </div>
 
       <div className="field inline">

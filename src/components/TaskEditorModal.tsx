@@ -1,15 +1,16 @@
 import { useEffect, useState } from "react";
 import { getTaskDraft, updateTask } from "../api/tauri";
-import type { Draft, TaskRow } from "../types";
+import type { Draft, ProviderMeta, TaskRow } from "../types";
 import DraftEditor from "./DraftEditor";
 
 type Props = {
   task: TaskRow;
+  providers: ProviderMeta[];
   onClose: () => void;
   onSaved: (task: TaskRow) => void;
 };
 
-export default function TaskEditorModal({ task, onClose, onSaved }: Props) {
+export default function TaskEditorModal({ task, providers, onClose, onSaved }: Props) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -56,6 +57,7 @@ export default function TaskEditorModal({ task, onClose, onSaved }: Props) {
           <div className="taskcard-body">
             <DraftEditor
               draft={draft}
+              providers={providers}
               onChange={(patch) => setDraft((current) => (current ? { ...current, ...patch } : current))}
             />
             <div className="row">

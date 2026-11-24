@@ -13,11 +13,15 @@ import type {
   Draft,
   FeedbackOutcome,
   FetchResult,
+  FetchedPage,
   FilteredItem,
   Item,
   LlmSettings,
   PreferenceRow,
+  ProviderMeta,
+  ProviderTestResult,
   RunSummary,
+  RssFeed,
   SchedulerSettings,
   TaskRow,
   ZhihuSettings,
@@ -114,6 +118,42 @@ export const saveZhihuSecret = (secret: string) =>
   invoke<void>("save_zhihu_secret", { secret });
 export const testZhihu = () =>
   invoke<{ latencyMs: number; sampleCount: number }>("test_zhihu");
+
+export const listProviders = () => invoke<ProviderMeta[]>("list_providers");
+export const saveProviderConfig = (
+  id: string,
+  enabled: boolean,
+  apiKey?: string,
+  domains?: string,
+  searchDb?: string,
+  searchDepth?: string
+) =>
+  invoke<ProviderMeta>("save_provider_config", {
+    id,
+    enabled,
+    apiKey: apiKey?.trim() ? apiKey : null,
+    domains: domains ?? null,
+    searchDb: searchDb ?? null,
+    searchDepth: searchDepth ?? null,
+  });
+export const testProvider = (id: string) =>
+  invoke<ProviderTestResult>("test_provider", { id });
+
+export const listRssFeeds = () => invoke<RssFeed[]>("list_rss_feeds");
+export const saveRssFeed = (feed: {
+  id: number | null;
+  name: string;
+  url: string;
+  tags: string[];
+  enabled: boolean;
+}) => invoke<RssFeed>("save_rss_feed", feed);
+export const deleteRssFeed = (id: number) =>
+  invoke<boolean>("delete_rss_feed", { id });
+export const testRssFeed = (url: string) =>
+  invoke<ProviderTestResult>("test_rss_feed", { url });
+
+export const fetchWebpage = (url: string, maxChars = 4000) =>
+  invoke<FetchedPage>("fetch_webpage", { url, maxChars });
 
 export const getSchedulerSettings = () =>
   invoke<SchedulerSettings>("get_scheduler_settings");

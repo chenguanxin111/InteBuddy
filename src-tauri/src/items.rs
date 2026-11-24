@@ -165,8 +165,8 @@ mod tests {
             external_id: "test".to_string(),
             title: title.to_string(),
             url: url.to_string(),
-            url_norm: crate::arxiv::normalize_url(url),
-            title_fp: crate::arxiv::fingerprint(title),
+            url_norm: crate::providers::normalize_url(url),
+            title_fp: crate::providers::fingerprint(title),
             author: "tester".to_string(),
             published_at: "2026-11-20T00:00:00Z".to_string(),
             snippet: String::new(),
@@ -216,12 +216,12 @@ mod tests {
 
         push_into_brief(&conn, id, 3);
         assert!(
-            pushed_within_days(&conn, "https://a.com/1", &crate::arxiv::fingerprint("Paper A"), 30)
+            pushed_within_days(&conn, "https://a.com/1", &crate::providers::fingerprint("Paper A"), 30)
                 .unwrap(),
             "3 天前推送过，应判定为重复"
         );
         assert!(
-            !pushed_within_days(&conn, "https://b.com/2", &crate::arxiv::fingerprint("Other"), 30)
+            !pushed_within_days(&conn, "https://b.com/2", &crate::providers::fingerprint("Other"), 30)
                 .unwrap(),
             "未推送过的条目不应判定为重复"
         );
@@ -231,7 +231,7 @@ mod tests {
         let id2 = id_by_url_norm(&conn2, "https://a.com/1").unwrap().unwrap();
         push_into_brief(&conn2, id2, 40);
         assert!(
-            !pushed_within_days(&conn2, "https://a.com/1", &crate::arxiv::fingerprint("Paper A"), 30)
+            !pushed_within_days(&conn2, "https://a.com/1", &crate::providers::fingerprint("Paper A"), 30)
                 .unwrap(),
             "40 天前推送过，超出 30 天窗口，不应判定为重复"
         );
