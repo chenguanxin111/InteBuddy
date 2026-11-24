@@ -502,6 +502,7 @@ pub async fn run_task(
                 selected: Vec::new(),
                 filtered: Vec::new(),
                 degraded: false,
+                degrade_reason: None,
             },
             false,
         )
@@ -512,7 +513,9 @@ pub async fn run_task(
         .await
     };
     if rerank_degraded {
-        emit_progress(app, task_id, step::RERANK, status::WARN, "语义重排不可用，已降级为规则排序");
+        let reason = outcome.degrade_reason.clone().unwrap_or_else(|| "未知原因".to_string());
+        emit_progress(app, task_id, step::RERANK, status::WARN,
+            &format!("语义重排不可用，已降级为规则排序：{reason}"));
     } else {
         emit_progress(app, task_id, step::RERANK, status::DONE,
             &format!("语义审校完成：入选 {} 条，淘汰 {} 条", outcome.selected.len(), outcome.filtered.len()));
@@ -599,7 +602,9 @@ pub async fn run_task(
                 // 只有发生了第二轮重排才更新 rerank 进度，按第二轮降级标志决定 warn/done，
                 // 不重复覆盖第一轮的 rerank 状态。
                 if rerank2_degraded {
-                    emit_progress(app, task_id, step::RERANK, status::WARN, "补搜后语义重排不可用，已降级为规则排序");
+                    let reason = outcome2.degrade_reason.clone().unwrap_or_else(|| "未知原因".to_string());
+                    emit_progress(app, task_id, step::RERANK, status::WARN,
+                        &format!("补搜后语义重排不可用，已降级为规则排序：{reason}"));
                 } else {
                     emit_progress(app, task_id, step::RERANK, status::DONE, &format!("补搜后重排完成：入选 {} 条", selected.len()));
                 }

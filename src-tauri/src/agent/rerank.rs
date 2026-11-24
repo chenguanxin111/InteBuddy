@@ -140,6 +140,8 @@ pub struct RerankOutcome {
     pub filtered: Vec<(i64, String)>,
     /// true 表示模型故障/非法 JSON/全假 id，走了规则降级
     pub degraded: bool,
+    /// 降级具体原因（服务调用失败/JSON 解析失败/校验未通过），用于日志与前端进度展示
+    pub degrade_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -353,11 +355,23 @@ pub fn validate_decision(
     // 6) 故障判定：全假 id，或候选非空却 selected/filtered 全空（模型返回空对象/字段名写错），
     //    都判定为降级；只有真实候选 id 进了 rejected 导致 filtered 非空才是正常过滤。
     let empty_result = !candidates.is_empty() && selected.is_empty() && filtered.is_empty();
+    let degraded = all_fake || empty_result;
+    let degrade_reason = if all_fake {
+        Some("模型返回的全部条目 id 都不在候选列表中（疑似编造 id）".to_string())
+    } else if empty_result {
+        Some("模型返回为空对象或字段名不匹配，selected 与 rejected 均为空".to_string())
+    } else {
+        None
+    };
+    if degraded {
+        crate::logging::warn(&format!("语义重排校验未通过：{}", degrade_reason.as_deref().unwrap_or("未知")));
+    }
 
     RerankOutcome {
         selected,
         filtered,
-        degraded: all_fake || empty_result,
+        degraded,
+        degrade_reason,
     }
 }
 
@@ -439,41 +453,62 @@ pub async fn rerank_candidates(
     })
     .to_string();
 
-    match llm::json_completion(cfg, &system, &user).await {
-        Ok(content) => match parse_decision(&content) {
-            Ok(decision) => {
-                let outcome = validate_decision(decision, candidates, exploration_enabled);
-                if outcome.degraded {
-                    let picked = rule_based_selection(candidates, exploration_enabled);
-                    (
-                        RerankOutcome {
-                            selected: picked,
-                            filtered: Vec::new(),
-                            degraded: true,
-                        },
-                        true,
-                    )
-                } else {
-                    (outcome, false)
-                }
-            }
-            Err(_) => (
-                RerankOutcome {
-                    selected: rule_based_selection(candidates, exploration_enabled),
-                    filtered: Vec::new(),
-                    degraded: true,
-                },
-                true,
-            ),
-        },
-        Err(_) => (
+    // 降级时统一走这里：记全原因（服务调用失败 / JSON 解析失败 / 校验未通过），
+    // 并把原因回传给调用方展示在进度条上，绝不静默吞掉。
+    let fallback = |reason: String| {
+        crate::logging::warn(&format!("语义重排降级为规则排序，原因：{reason}"));
+        (
             RerankOutcome {
                 selected: rule_based_selection(candidates, exploration_enabled),
                 filtered: Vec::new(),
                 degraded: true,
+                degrade_reason: Some(reason),
             },
             true,
-        ),
+        )
+    };
+
+    match llm::json_completion(cfg, &system, &user).await {
+        Ok(content) => match parse_decision(&content) {
+            Ok(decision) => {
+                let mut outcome = validate_decision(decision, candidates, exploration_enabled);
+                if outcome.degraded {
+                    let reason = outcome.degrade_reason.clone().unwrap_or_else(|| "校验未通过".to_string());
+                    fallback(reason)
+                } else {
+                    // 记录模型返回的规模，便于核对是否按预期产出
+                    crate::logging::info(&format!(
+                        "语义重排成功：输入 {} 条候选，入选 {} 条，淘汰/合并 {} 条",
+                        candidates.len(), outcome.selected.len(), outcome.filtered.len()
+                    ));
+                    outcome.degrade_reason = None;
+                    (outcome, false)
+                }
+            }
+            Err(e) => {
+                // 打印模型原始输出的前 500 字，用于判断是 JSON 格式问题还是内容问题
+                crate::logging::warn(&format!(
+                    "语义重排失败：模型输出无法解析为 JSON - {e}；原始输出片段：{}",
+                    truncate(&content, 500)
+                ));
+                fallback(format!("模型输出 JSON 解析失败：{e}"))
+            }
+        },
+        Err(e) => {
+            // 这里区分服务不可用（网络/超时/HTTP 错误/API Key）与模型内容问题
+            crate::logging::warn(&format!("语义重排失败：模型服务调用异常 - {e}"));
+            fallback(format!("模型服务调用失败：{e}"))
+        }
+    }
+}
+
+/// 截断字符串（按字符），用于日志片段
+fn truncate(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() > max {
+        chars[..max].iter().collect::<String>() + "…"
+    } else {
+        s.to_string()
     }
 }
 
@@ -502,12 +537,23 @@ pub async fn reflect_queries(
     })
     .to_string();
 
-    let content = llm::json_completion(cfg, REFLECT_PROMPT, &user)
-        .await
-        .ok()?;
-    let plan = parse_reflection(&content).ok()?;
+    let content = match llm::json_completion(cfg, REFLECT_PROMPT, &user).await {
+        Ok(c) => c,
+        Err(e) => {
+            crate::logging::warn(&format!("反思补搜失败：模型服务调用异常 - {e}"));
+            return None;
+        }
+    };
+    let plan = match parse_reflection(&content) {
+        Ok(p) => p,
+        Err(e) => {
+            crate::logging::warn(&format!("反思补搜失败：模型输出 JSON 解析失败 - {e}；原始输出片段：{}", truncate(&content, 500)));
+            return None;
+        }
+    };
     let queries = validate_reflection_queries(plan, available);
     if queries.is_empty() {
+        crate::logging::warn("反思补搜：模型返回合法 JSON 但校验后没有任何有效查询（非法信源或 arXiv 清洗后为空）");
         None
     } else {
         Some(queries)

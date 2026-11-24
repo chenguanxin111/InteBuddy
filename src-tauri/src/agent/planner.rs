@@ -333,14 +333,31 @@ pub async fn plan_queries(
             Ok(plan) => {
                 let normalized = normalize_plan(plan, task, available);
                 if normalized.queries.is_empty() {
+                    crate::logging::warn("查询规划降级：模型返回合法 JSON 但校验后没有任何有效子查询（全为假 id 或不合法信源）");
                     (fallback(), true)
                 } else {
                     (normalized, false)
                 }
             }
-            Err(_) => (fallback(), true),
+            Err(e) => {
+                crate::logging::warn(&format!("查询规划降级：模型输出 JSON 解析失败 - {e}；原始输出片段：{}", truncate_plan(&content, 500)));
+                (fallback(), true)
+            }
         },
-        Err(_) => (fallback(), true),
+        Err(e) => {
+            crate::logging::warn(&format!("查询规划降级：模型服务调用异常 - {e}"));
+            (fallback(), true)
+        }
+    }
+}
+
+/// 截断字符串（按字符），用于日志片段
+fn truncate_plan(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() > max {
+        chars[..max].iter().collect::<String>() + "…"
+    } else {
+        s.to_string()
     }
 }
 
