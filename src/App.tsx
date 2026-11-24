@@ -20,6 +20,7 @@ import {
   updateTask,
   countItems,
   listenBriefOpen,
+  listenRunProgress,
   listenTasksChanged,
   refineDraft,
 } from "./api/tauri";
@@ -34,6 +35,7 @@ import type {
   FilteredItem,
   Item,
   ProviderMeta,
+  RunProgressEvent,
   Selection,
   TaskRow,
   Workspace,
@@ -79,6 +81,9 @@ export default function App() {
   const [briefError, setBriefError] = useState("");
   const [briefMessage, setBriefMessage] = useState("");
   const [running, setRunning] = useState(false);
+  const [runProgress, setRunProgress] = useState<RunProgressEvent[]>([]);
+  const [progressTaskId, setProgressTaskId] = useState<number | null>(null);
+  const activeRunTaskRef = useRef<number | null>(null);
   const [restoringId, setRestoringId] = useState<number | null>(null);
 
   const [messages, setMessages] = useState<ChatMessage[]>([
@@ -196,6 +201,7 @@ export default function App() {
     let disposed = false;
     let unlistenBrief: (() => void) | undefined;
     let unlistenTasks: (() => void) | undefined;
+    let unlistenProgress: (() => void) | undefined;
 
     void listenBriefOpen((id) => void openBriefById(id)).then((fn) => {
       if (disposed) fn();
@@ -205,11 +211,26 @@ export default function App() {
       if (disposed) fn();
       else unlistenTasks = fn;
     });
+    void listenRunProgress((event) => {
+      // 只记录当前窗口手动执行的任务进度，忽略调度器/托盘触发的其他任务
+      if (activeRunTaskRef.current !== event.taskId) return;
+      setRunProgress((prev) => {
+        const index = prev.findIndex((item) => item.step === event.step);
+        if (index < 0) return [...prev, event];
+        const next = prev.slice();
+        next[index] = event;
+        return next;
+      });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenProgress = fn;
+    });
 
     return () => {
       disposed = true;
       unlistenBrief?.();
       unlistenTasks?.();
+      unlistenProgress?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -427,6 +448,10 @@ export default function App() {
 
   async function runCurrentTask() {
     if (selection.kind !== "task" || running) return;
+    // 每次执行同一任务前清空上一次的进度记录
+    activeRunTaskRef.current = selection.taskId;
+    setProgressTaskId(selection.taskId);
+    setRunProgress([]);
     setRunning(true);
     setBriefError("");
     setBriefMessage("");
@@ -575,6 +600,13 @@ export default function App() {
             annotations={annotations}
             restoringId={restoringId}
             running={running}
+            runProgress={
+              progressTaskId !== null &&
+              selection.kind === "task" &&
+              progressTaskId === selection.taskId
+                ? runProgress
+                : []
+            }
             error={briefError}
             message={briefMessage}
             onRun={() => void runCurrentTask()}

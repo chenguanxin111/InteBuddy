@@ -20,6 +20,7 @@ import type {
   PreferenceRow,
   ProviderMeta,
   ProviderTestResult,
+  RunProgressEvent,
   RunSummary,
   RssFeed,
   SchedulerSettings,
@@ -181,3 +182,7 @@ export const listenBriefOpen = (handler: (briefId: number | null) => void) =>
 
 export const listenTasksChanged = (handler: () => void) =>
   listen("tasks://changed", () => handler());
+
+/** 订阅任务执行进度；返回 UnlistenFn 供组件卸载时清理 */
+export const listenRunProgress = (handler: (event: RunProgressEvent) => void) =>
+  listen<RunProgressEvent>("run://progress", (event) => handler(event.payload));

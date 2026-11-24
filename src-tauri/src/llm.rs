@@ -357,6 +357,15 @@ async fn chat(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, Strin
     post_chat(cfg, system, user, false).await
 }
 
+/// JSON 模式调用的薄封装：供 agent 层组装自己的 system/user prompt 使用。
+pub async fn json_completion(
+    cfg: &LlmConfig,
+    system: &str,
+    user: &str,
+) -> Result<String, String> {
+    post_chat(cfg, system, user, true).await
+}
+
 /// 解析任务配置；以 JSON 模式要求模型返回结构化结果。
 pub async fn parse_task(
     cfg: &LlmConfig,

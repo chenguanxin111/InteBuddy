@@ -1,5 +1,6 @@
 // InteBuddy 应用入口：日志、数据库、托盘与命令注册
 
+mod agent;
 mod config;
 mod db;
 mod items;
@@ -306,6 +307,7 @@ async fn chat_turn(
 
 #[tauri::command]
 async fn run_task_now(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: i64,
 ) -> Result<runner::RunSummary, String> {
@@ -314,7 +316,7 @@ async fn run_task_now(
         settings::load_llm(&conn)
     };
 
-    let summary = runner::run_task(&state.db, &cfg, id).await?;
+    let summary = runner::run_task(&state.db, &cfg, id, Some(&app), "manual").await?;
     logging::info(&format!(
         "任务 #{} 执行完成：抓取 {}，入选 {}，过滤 {}",
         id, summary.fetched, summary.included, summary.filtered

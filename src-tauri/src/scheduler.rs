@@ -50,7 +50,7 @@ async fn tick(app: &AppHandle) {
     let mut last_brief: Option<i64> = None;
 
     for id in ids {
-        match crate::runner::run_task(&db, &cfg, id).await {
+        match crate::runner::run_task(&db, &cfg, id, Some(app), "scheduled").await {
             Ok(summary) => {
                 ready += 1;
                 last_brief = Some(summary.brief.id);

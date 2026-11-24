@@ -135,6 +135,25 @@ export type RunSummary = {
   filtered: number;
 };
 
+export type RunStep =
+  | "plan"
+  | "search"
+  | "dedupe"
+  | "fetch"
+  | "rerank"
+  | "brief"
+  | "done";
+
+export type RunStepStatus = "running" | "done" | "warn";
+
+/** run://progress 事件载荷：任务执行过程中的单个实时步骤 */
+export type RunProgressEvent = {
+  taskId: number;
+  step: RunStep;
+  status: RunStepStatus;
+  detail: string;
+};
+
 export type PreferenceRow = {
   id: number;
   kind: string;

@@ -37,7 +37,9 @@ pub fn create(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
                     let db = handle.state::<crate::AppState>().db.clone();
                     for id in ids {
-                        if let Err(e) = crate::runner::run_task(&db, &cfg, id).await {
+                        if let Err(e) =
+                            crate::runner::run_task(&db, &cfg, id, Some(&handle), "manual").await
+                        {
                             crate::logging::warn(&format!("托盘执行任务 #{id} 失败: {e}"));
                         }
                     }

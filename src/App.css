@@ -1609,3 +1609,148 @@ body {
 .check.off {
   color: #8a8479;
 }
+
+/* ---------- 任务执行实时进度 ---------- */
+.run-progress {
+  margin-bottom: 14px;
+  padding: 0 14px 10px;
+  border: 1px solid #d7e6dd;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #f6fbf8 0%, #fbfdfb 100%);
+  overflow: hidden;
+}
+
+.run-progress.is-running {
+  border-color: #bcd8c9;
+  box-shadow: 0 2px 10px rgba(45, 92, 77, 0.08);
+}
+
+.rp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin: 0;
+  padding: 10px 0 8px;
+  border: none;
+  background: none;
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.rp-head-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 8px;
+  border-radius: 50%;
+  background: #4f9a76;
+}
+
+.rp-head-dot.pulse {
+  animation: rp-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes rp-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(79, 154, 118, 0.45); }
+  50% { box-shadow: 0 0 0 5px rgba(79, 154, 118, 0); }
+}
+
+.rp-head-title {
+  flex: 0 0 auto;
+  font-size: 13px;
+  font-weight: 700;
+  color: #2d5c4d;
+}
+
+.rp-head-detail {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: #6f6a61;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rp-chevron {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  color: #8a8479;
+  transition: transform 0.18s ease;
+}
+
+.rp-chevron.collapsed {
+  transform: rotate(-90deg);
+}
+
+.rp-bar {
+  height: 4px;
+  border-radius: 4px;
+  background: #e4efe9;
+  overflow: hidden;
+}
+
+.rp-bar-fill {
+  height: 100%;
+  border-radius: 4px;
+  background: linear-gradient(90deg, #4f9a76, #6fbf96);
+  transition: width 0.35s ease;
+}
+
+.rp-steps {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rp-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+  font-size: 12px;
+}
+
+.rp-icon {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+}
+
+.rp-spin {
+  animation: rp-spin 1s linear infinite;
+}
+
+@keyframes rp-spin {
+  to { transform: rotate(360deg); }
+}
+
+.rp-step-label {
+  flex: 0 0 96px;
+  color: #3b3933;
+}
+
+.rp-step-detail {
+  flex: 1;
+  min-width: 0;
+  color: #8a8479;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rp-running .rp-icon,
+.rp-step.rp-running .rp-icon { color: #4f9a76; }
+.rp-step.rp-done .rp-icon { color: #4f9a76; }
+.rp-step.rp-warn .rp-icon { color: #d08a3e; }
+.rp-step.rp-warn .rp-step-detail { color: #b5732a; }
+.rp-step.rp-skipped .rp-icon,
+.rp-step.rp-pending .rp-icon { color: #bbb5a8; }
+.rp-step.rp-skipped .rp-step-label,
+.rp-step.rp-pending .rp-step-label { color: #a7a196; }
+.rp-step.rp-pending { opacity: 0.7; }

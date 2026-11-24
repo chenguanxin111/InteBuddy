@@ -1,0 +1,472 @@
+// 查询策略规划与补抓候选筛选：把“怎么搜、补抓哪些”从 runner 中剥离出来。
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::json;
+
+use crate::providers;
+use crate::settings::LlmConfig;
+use crate::tasks::TaskConfig;
+
+use super::Candidate;
+
+/// 传给规划模型的单个可用情报源摘要（含能力与语言）
+#[derive(Debug, Clone)]
+pub struct PlannerProvider {
+    pub id: String,
+    pub name: String,
+    pub languages: Vec<String>,
+    pub supports_domain_filter: bool,
+}
+
+/// 单组子查询计划
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubQuery {
+    #[serde(default, deserialize_with = "de_string")]
+    pub provider_id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub query: String,
+    #[serde(default, deserialize_with = "de_vec_string")]
+    pub domains: Vec<String>,
+    #[serde(default, deserialize_with = "de_string")]
+    pub reason: String,
+}
+
+/// 一次执行的完整检索计划
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchPlan {
+    #[serde(default, deserialize_with = "de_string")]
+    pub rationale: String,
+    #[serde(default, deserialize_with = "de_queries")]
+    pub queries: Vec<SubQuery>,
+}
+
+fn de_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    })
+}
+
+fn de_vec_string<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                serde_json::Value::String(s) => Some(s),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
+        serde_json::Value::String(s) if !s.trim().is_empty() => vec![s],
+        _ => Vec::new(),
+    })
+}
+
+fn de_queries<'de, D>(deserializer: D) -> Result<Vec<SubQuery>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<SubQuery>(item).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+const PLANNER_PROMPT: &str = r#"你是 InteBuddy 的情报检索规划器。输入是一个情报任务和当前真实可用的情报源。
+只输出 JSON：
+{"rationale":"一句话说明你的规划思路","queries":[{"providerId":"tavily","query":"具体检索词","domains":["可选域名白名单"],"reason":"为什么这么搜"}]}
+
+规则：
+1. 输出 3 到 5 组互补的子查询，从不同维度覆盖任务主题，不要重复同一个词。
+2. providerId 必须来自输入 providers 的 id，禁止编造未提供的情报源。
+3. 给 arxiv 的 query 只能使用英文词（arXiv 是英文学术库），中文词不会被命中。
+4. 中文源（zhihu_site / zhihu_global）用中文检索词；tavily / exa 可用中英文；rss 用简短关键词。
+5. domains 只有在 provider 的 supportsDomainFilter 为 true 时才有意义，否则留空数组。
+6. rationale 和每条 reason 用简短中文说明，方便用户看懂 Agent 为什么这么搜。
+7. 只输出 JSON，不要解释或代码块标记。"#;
+
+/// 从模型输出中容错解析检索计划：支持围栏、前后叙述文字、字段缺失或类型异常。
+pub fn parse_plan(content: &str) -> Result<SearchPlan, String> {
+    let mut text = content.trim();
+    if let Some(rest) = text.strip_prefix("```json") {
+        text = rest.trim();
+    } else if let Some(rest) = text.strip_prefix("```") {
+        text = rest.trim();
+    }
+    if let Some(rest) = text.strip_suffix("```") {
+        text = rest.trim();
+    }
+
+    if let Ok(plan) = serde_json::from_str::<SearchPlan>(text) {
+        return Ok(plan);
+    }
+
+    let start = text.find('{').ok_or("规划结果中未找到 JSON 对象")?;
+    let end = text.rfind('}').ok_or("规划结果中未找到 JSON 结束括号")?;
+    if end <= start {
+        return Err("规划结果 JSON 结构异常".to_string());
+    }
+    serde_json::from_str::<SearchPlan>(&text[start..=end])
+        .map_err(|e| format!("解析检索计划失败: {e}"))
+}
+
+/// 代码兜底校验：非法信源丢弃、arXiv 只用英文词、域名白名单能力校验、最多 5 组。
+pub fn normalize_plan(
+    plan: SearchPlan,
+    task: &TaskConfig,
+    available: &[PlannerProvider],
+) -> SearchPlan {
+    let allowed: HashSet<&str> = available.iter().map(|p| p.id.as_str()).collect();
+    let mut queries: Vec<SubQuery> = Vec::new();
+
+    for mut query in plan.queries {
+        if queries.len() >= 5 {
+            break;
+        }
+        if !allowed.contains(query.provider_id.as_str()) {
+            continue;
+        }
+
+        if query.provider_id == "arxiv" {
+            let terms: Vec<String> = query
+                .query
+                .split_whitespace()
+                .filter(|word| word.chars().any(|c| c.is_ascii_alphabetic()))
+                .map(|word| {
+                    word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                        .to_string()
+                })
+                .filter(|word| !word.is_empty())
+                .take(5)
+                .collect();
+            let built = if terms.is_empty() {
+                providers::arxiv::build_query(&task.keywords)
+            } else {
+                providers::arxiv::build_query(&terms)
+            };
+            match built {
+                Some(valid) => query.query = valid,
+                None => continue,
+            }
+        }
+
+        let supports_domains = available
+            .iter()
+            .find(|p| p.id == query.provider_id)
+            .map(|p| p.supports_domain_filter)
+            .unwrap_or(false);
+        if !supports_domains {
+            query.domains.clear();
+        }
+
+        queries.push(query);
+    }
+
+    SearchPlan {
+        rationale: plan.rationale,
+        queries,
+    }
+}
+
+/// 降级规则规划：模型失败/超时/解析失败时按任务关键词为每个可用源生成一组子查询。
+pub fn fallback_plan(task: &TaskConfig, available: &[PlannerProvider]) -> SearchPlan {
+    let keyword_query = task
+        .keywords
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut queries = Vec::new();
+
+    for provider in available.iter().take(5) {
+        let query = if provider.id == "arxiv" {
+            match providers::arxiv::build_query(&task.keywords) {
+                Some(valid) => valid,
+                None => continue,
+            }
+        } else {
+            keyword_query.clone()
+        };
+        queries.push(SubQuery {
+            provider_id: provider.id.clone(),
+            query,
+            domains: Vec::new(),
+            reason: "模型规划不可用，按规则拆分关键词".to_string(),
+        });
+    }
+
+    SearchPlan {
+        rationale: "已降级为规则拆词检索".to_string(),
+        queries,
+    }
+}
+
+/// 调用模型生成检索计划；任何失败都降级为规则规划，返回 (计划, 是否降级)。
+pub async fn plan_queries(
+    cfg: &LlmConfig,
+    task: &TaskConfig,
+    available: &[PlannerProvider],
+    user_profile: &str,
+    task_preferences: &str,
+) -> (SearchPlan, bool) {
+    if available.is_empty() {
+        return (fallback_plan(task, available), false);
+    }
+
+    let providers_json: Vec<serde_json::Value> = available
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "languages": p.languages,
+                "supportsDomainFilter": p.supports_domain_filter,
+            })
+        })
+        .collect();
+    let user = json!({
+        "taskName": task.name,
+        "keywords": task.keywords,
+        "blocks": task.blocks,
+        "providers": providers_json,
+        "userProfile": user_profile,
+        "taskPreferences": task_preferences,
+    })
+    .to_string();
+
+    let fallback = || fallback_plan(task, available);
+    match crate::llm::json_completion(cfg, PLANNER_PROMPT, &user).await {
+        Ok(content) => match parse_plan(&content) {
+            Ok(plan) => {
+                let normalized = normalize_plan(plan, task, available);
+                if normalized.queries.is_empty() {
+                    (fallback(), true)
+                } else {
+                    (normalized, false)
+                }
+            }
+            Err(_) => (fallback(), true),
+        },
+        Err(_) => (fallback(), true),
+    }
+}
+
+/// 从已按初打分排序的候选中挑选最需要补抓正文的条目（最多 max 条）。
+/// 只检查前 10 条；排除 arXiv、非网页链接、摘要已足够完整的条目。
+pub fn pick_enrichment_candidates(scored: &[Candidate], max: usize) -> Vec<usize> {
+    let mut picked = Vec::new();
+    for (index, candidate) in scored.iter().take(10).enumerate() {
+        if picked.len() >= max {
+            break;
+        }
+        if candidate.item.source == "arxiv" {
+            continue;
+        }
+        let url = candidate.item.url.trim().to_lowercase();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            continue;
+        }
+        let snippet = candidate.item.snippet.trim_end();
+        let len = snippet.chars().count();
+        let truncated = snippet.ends_with("…")
+            || snippet.ends_with("...")
+            || snippet.ends_with("⋯")
+            || snippet.ends_with("•••");
+        if len < 80 || (truncated && len < 220) {
+            picked.push(index);
+        }
+    }
+    picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::items::NewItem;
+
+    fn sample_task() -> TaskConfig {
+        TaskConfig {
+            name: "AI 模型发布动向".to_string(),
+            keywords: vec![
+                "大模型".to_string(),
+                "GPT-5".to_string(),
+                "发布".to_string(),
+                "open source model".to_string(),
+            ],
+            blocks: Vec::new(),
+            sources: vec!["tavily".to_string(), "arxiv".to_string()],
+            window_days: 7,
+            max_per_source: 20,
+        }
+    }
+
+    fn sample_providers() -> Vec<PlannerProvider> {
+        vec![
+            PlannerProvider {
+                id: "tavily".to_string(),
+                name: "Tavily".to_string(),
+                languages: vec!["zh".to_string(), "en".to_string()],
+                supports_domain_filter: true,
+            },
+            PlannerProvider {
+                id: "arxiv".to_string(),
+                name: "arXiv".to_string(),
+                languages: vec!["en".to_string()],
+                supports_domain_filter: false,
+            },
+        ]
+    }
+
+    fn sample_item(source: &str, snippet: &str, url: &str) -> Candidate {
+        Candidate {
+            item: NewItem {
+                source: source.to_string(),
+                external_id: "test".to_string(),
+                title: "一条用于测试的行业新闻标题".to_string(),
+                url: url.to_string(),
+                url_norm: url.to_string(),
+                title_fp: providers::fingerprint("一条用于测试的行业新闻标题"),
+                author: "tester".to_string(),
+                published_at: "2026-11-22T08:00:00Z".to_string(),
+                snippet: snippet.to_string(),
+            },
+            id: 1,
+            score: 0.5,
+            detail: json!({}),
+            enriched_text: None,
+        }
+    }
+
+    #[test]
+    fn parse_plan_accepts_fences_and_surrounding_text() {
+        let raw = r#"以下是规划结果：
+```json
+{"rationale":"覆盖中英文来源","queries":[{"providerId":"tavily","query":"大模型 发布","domains":["openai.com"],"reason":"中文源"}]}
+```
+希望有帮助。"#;
+        let plan = parse_plan(raw).unwrap();
+        assert_eq!(plan.rationale, "覆盖中英文来源");
+        assert_eq!(plan.queries.len(), 1);
+        assert_eq!(plan.queries[0].provider_id, "tavily");
+        assert_eq!(plan.queries[0].domains, vec!["openai.com"]);
+    }
+
+    #[test]
+    fn parse_plan_tolerates_missing_and_wrong_typed_fields() {
+        let raw = r#"{"queries":[{"providerId":"tavily","query":null,"domains":false,"reason":123},{"query":"只剩查询词"}]}"#;
+        let plan = parse_plan(raw).unwrap();
+        assert_eq!(plan.rationale, "");
+        assert_eq!(plan.queries.len(), 2);
+        assert_eq!(plan.queries[0].query, "");
+        assert!(plan.queries[0].domains.is_empty());
+        assert_eq!(plan.queries[0].reason, "123");
+        assert_eq!(plan.queries[1].query, "只剩查询词");
+    }
+
+    #[test]
+    fn normalize_plan_filters_illegal_providers_and_caps_at_five() {
+        let raw = r#"{"rationale":"测试","queries":[
+            {"providerId":"tavily","query":"a"},
+            {"providerId":"unknown_source","query":"b"},
+            {"providerId":"exa","query":"c"},
+            {"providerId":"tavily","query":"d"},
+            {"providerId":"tavily","query":"e"},
+            {"providerId":"tavily","query":"f"},
+            {"providerId":"arxiv","query":"GPT-5 release"}
+        ]}"#;
+        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &sample_providers());
+        assert_eq!(plan.queries.len(), 5);
+        assert!(plan.queries.iter().all(|q| q.provider_id != "unknown_source"));
+        assert!(plan.queries.iter().all(|q| q.provider_id != "exa"));
+    }
+
+    #[test]
+    fn normalize_plan_arxiv_only_english_or_fallback() {
+        let raw = r#"{"rationale":"测试","queries":[
+            {"providerId":"arxiv","query":"固态电池 2026 量产 GPT-5 release"}
+        ]}"#;
+        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &sample_providers());
+        assert_eq!(plan.queries.len(), 1);
+        assert!(plan.queries[0].query.contains("all:\"GPT-5\""));
+        assert!(!plan.queries[0].query.contains("固态电池"));
+
+        let chinese_only = r#"{"rationale":"测试","queries":[
+            {"providerId":"arxiv","query":"固态电池 量产"}
+        ]}"#;
+        let plan =
+            normalize_plan(parse_plan(chinese_only).unwrap(), &sample_task(), &sample_providers());
+        assert_eq!(plan.queries.len(), 1);
+        assert!(plan.queries[0].query.contains("open source model"));
+
+        let no_english_task = TaskConfig {
+            keywords: vec!["固态电池".to_string(), "量产".to_string()],
+            ..sample_task()
+        };
+        let plan = normalize_plan(
+            parse_plan(chinese_only).unwrap(),
+            &no_english_task,
+            &sample_providers(),
+        );
+        assert!(plan.queries.is_empty());
+    }
+
+    #[test]
+    fn normalize_plan_clears_domains_for_unsupported_provider() {
+        let raw = r#"{"rationale":"测试","queries":[
+            {"providerId":"arxiv","query":"GPT-5","domains":["openai.com"]}
+        ]}"#;
+        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &sample_providers());
+        assert!(plan.queries[0].domains.is_empty());
+    }
+
+    #[test]
+    fn fallback_plan_covers_available_sources() {
+        let plan = fallback_plan(&sample_task(), &sample_providers());
+        assert_eq!(plan.queries.len(), 2);
+        assert_eq!(plan.queries[0].provider_id, "tavily");
+        assert_eq!(plan.queries[0].query, "大模型 GPT-5 发布");
+        assert!(plan.queries[1].query.contains("all:\""));
+    }
+
+    #[test]
+    fn pick_enrichment_candidates_filters_by_source_and_snippet() {
+        let candidates = vec![
+            sample_item("arxiv", "短摘要", "https://arxiv.org/abs/1"),
+            sample_item("tavily", "短摘要", "not-a-url"),
+            sample_item("tavily", &"完整摘要".repeat(30), "https://example.com/a"),
+            sample_item("tavily", "摘要被截断，后面还有更多内容……", "https://example.com/b"),
+            sample_item("tavily", "短摘要", "https://example.com/c"),
+        ];
+        let picked = pick_enrichment_candidates(&candidates, 3);
+        assert_eq!(picked, vec![3, 4]);
+    }
+
+    #[test]
+    fn pick_enrichment_candidates_respects_max_and_top_ten() {
+        let long = "完整摘要".repeat(30);
+        let mut candidates: Vec<Candidate> = (0..10)
+            .map(|i| sample_item("tavily", &long, &format!("https://example.com/{i}")))
+            .collect();
+        candidates.push(sample_item("tavily", "短摘要", "https://example.com/beyond-ten"));
+        let picked = pick_enrichment_candidates(&candidates, 3);
+        assert!(picked.is_empty(), "超过前 10 条的候选不应被选中");
+    }
+}

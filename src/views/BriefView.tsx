@@ -7,11 +7,13 @@ import type {
   BriefSummary,
   BriefView,
   FilteredItem,
+  RunProgressEvent,
   TaskRow,
 } from "../types";
 import { ACTION_LABEL, SOURCE_LABEL } from "../types";
 import BriefArticle from "../components/BriefArticle";
 import FilteredDrawer from "../components/FilteredDrawer";
+import RunProgressPanel from "../components/RunProgressPanel";
 
 type Props = {
   brief: BriefView | null;
@@ -22,6 +24,7 @@ type Props = {
   annotations: AnnotationRow[];
   restoringId: number | null;
   running: boolean;
+  runProgress: RunProgressEvent[];
   error: string;
   message: string;
   onRun: () => void;
@@ -48,6 +51,7 @@ export default function BriefView({
   annotations,
   restoringId,
   running,
+  runProgress,
   error,
   message,
   onRun,
@@ -99,6 +103,7 @@ export default function BriefView({
 
   return (
     <section className="brief-view">
+      <RunProgressPanel steps={runProgress} running={running} />
       {error ? <p className="err">{error}</p> : null}
       {message ? <p className="status">{message}</p> : null}
 
