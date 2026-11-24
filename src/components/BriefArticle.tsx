@@ -32,9 +32,10 @@ function recommendationReasons(item: BriefItem): string[] {
   if (detail.webFetched === true) reasons.push("已抓取原文核验，摘要含原文关键段落");
 
   const authority = Number(detail.authority ?? 0);
-  if (authority >= 0.99) reasons.push("来源权威度：arXiv 论文 1.00");
-  else if (authority >= 0.8) reasons.push("来源权威度：知乎站内 0.85");
-  else if (authority > 0) reasons.push("来源权威度：知乎全网 0.70");
+  if (authority > 0) {
+    const sourceName = SOURCE_LABEL[item.source] ?? item.source;
+    reasons.push(`来源权威度：${sourceName} ${authority.toFixed(2)}`);
+  }
 
   const freshness = Number(detail.freshness ?? 0);
   if (freshness >= 0.75) reasons.push("新鲜度：近期发布，衰减很小");
@@ -43,7 +44,7 @@ function recommendationReasons(item: BriefItem): string[] {
 
   const titleHits = Number(detail.titleHits ?? 0);
   if (titleHits > 0) reasons.push(`关键词：标题命中 ${titleHits} 个检索词`);
-  else if (detail.exploration) reasons.push("探索位：不含检索词，但用于避免信息茧房");
+  else if (isExplorationItem(item)) reasons.push("探索位：不含检索词，但用于避免信息茧房");
 
   const preference = Number(detail.preference ?? 0);
   if (preference > 0) reasons.push(`偏好加分：+${preference.toFixed(2)}（与你此前反馈一致）`);

@@ -300,15 +300,16 @@ fn write_rerank_run_items(
         .ok();
     }
     for (id, reason) in &outcome.filtered {
-        let detail = all_scored
+        // 保留原有规则分，方便已过滤列表按分数从高到低展示
+        let (score, detail) = all_scored
             .iter()
             .find(|c| c.id == *id)
-            .map(|c| c.detail.to_string())
-            .unwrap_or_else(|| "{}".to_string());
+            .map(|c| (c.score, c.detail.to_string()))
+            .unwrap_or((0.0, "{}".to_string()));
         conn.execute(
             "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
-             VALUES (?1, ?2, 0, ?3, 'filtered', ?4)",
-            params![run_id, id, detail, reason],
+             VALUES (?1, ?2, ?3, ?4, 'filtered', ?5)",
+            params![run_id, id, score, detail, reason],
         )
         .ok();
     }
@@ -467,7 +468,7 @@ pub async fn run_task(
             missing.push(source.clone());
         }
     }
-    let fetched_count = fetched.len();
+    let mut fetched_count = fetched.len();
 
     // Step 3 · 跨期去重 + 硬过滤 + 基础规则打分
     emit_progress(app, task_id, step::SEARCH, status::DONE, &format!("并发抓回 {} 条", fetched_count));
@@ -553,8 +554,15 @@ pub async fn run_task(
                 &reflect_subqueries, &provider_configs, &rss_feeds, reflect_since, task.max_per_source,
             )
             .await;
+            // 抓回条数累加，避免汇报里出现"抓回 < 入选"的穿帮
+            fetched_count += fetched2.len();
             for (source, (ok, fail)) in &results2 {
-                if *ok == 0 && *fail > 0 && !missing.contains(source) {
+                // 第一轮已成功抓到过该源的不再因第二轮失败误报 missing
+                let succeeded_in_round1 = source_results
+                    .get(source)
+                    .map(|(first_ok, _)| *first_ok > 0)
+                    .unwrap_or(false);
+                if *ok == 0 && *fail > 0 && !succeeded_in_round1 && !missing.contains(source) {
                     missing.push(source.clone());
                 }
             }
@@ -579,7 +587,7 @@ pub async fn run_task(
 
             if !combined.is_empty() {
                 let batch2: Vec<crate::agent::Candidate> = combined[..20.min(combined.len())].to_vec();
-                let (outcome2, _) = crate::agent::rerank::rerank_candidates(
+                let (outcome2, rerank2_degraded) = crate::agent::rerank::rerank_candidates(
                     cfg, &task, &prefs_summary, &batch2, exploration_enabled,
                 )
                 .await;
@@ -588,6 +596,13 @@ pub async fn run_task(
                     filtered_count += write_rerank_run_items(&conn, run_id, &combined, &outcome2);
                 }
                 selected = outcome2.selected;
+                // 只有发生了第二轮重排才更新 rerank 进度，按第二轮降级标志决定 warn/done，
+                // 不重复覆盖第一轮的 rerank 状态。
+                if rerank2_degraded {
+                    emit_progress(app, task_id, step::RERANK, status::WARN, "补搜后语义重排不可用，已降级为规则排序");
+                } else {
+                    emit_progress(app, task_id, step::RERANK, status::DONE, &format!("补搜后重排完成：入选 {} 条", selected.len()));
+                }
             }
             emit_progress(app, task_id, step::REFLECT, status::DONE,
                 &format!("反思补搜完成：最终入选 {} 条", selected.len()));
@@ -595,7 +610,6 @@ pub async fn run_task(
             emit_progress(app, task_id, step::REFLECT, status::DONE, "反思未产出有效新查询，沿用首轮结果");
         }
     }
-    emit_progress(app, task_id, step::RERANK, status::DONE, &format!("精选 {} 条进入简报", selected.len()));
 
     let (digest, degraded) = if selected.is_empty() {
         // 全部被过滤或近 30 天去重时不调模型，避免空数组触发幻觉

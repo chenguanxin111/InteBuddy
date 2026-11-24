@@ -11,7 +11,7 @@ use crate::llm;
 use crate::settings::LlmConfig;
 use crate::tasks::TaskConfig;
 
-use super::planner::PlannerProvider;
+use super::planner::{arxiv_english_phrases, PlannerProvider};
 
 // ---------- 容错反序列化 ----------
 
@@ -281,6 +281,8 @@ pub fn validate_decision(
         }
         selected_raw.push(item);
     }
+    // 代码层强制限制入选最多 8 条（在校验 mergedIds 前截断，避免被截掉的主条目带出合并项）
+    selected_raw.truncate(8);
     let selected_main_ids: HashSet<i64> = selected_raw.iter().map(|i| i.id).collect();
 
     // 2) 淘汰假 id 过滤 + 与入选互斥
@@ -329,23 +331,33 @@ pub fn validate_decision(
 
     // 5) 组装 selected 候选：把审校字段合并进原 score_detail，保留规则分
     let mut selected: Vec<Candidate> = Vec::new();
+    let mut exploration_used = false;
     for (item, clean_merged) in clean_selected {
         if let Some(base) = by_id.get(&item.id) {
             let mut c = (*base).clone();
             c.detail["recommendReason"] = json!(item.recommend_reason);
             c.detail["eventGroup"] = json!(item.event_group);
             c.detail["mergedIds"] = json!(clean_merged);
-            c.detail["isExploration"] = json!(item.is_exploration && exploration_enabled);
+            // 探索位最多 1 条：超出或开关关闭时强制为 false
+            let is_exploration = exploration_enabled && item.is_exploration && !exploration_used;
+            if is_exploration {
+                exploration_used = true;
+            }
+            c.detail["isExploration"] = json!(is_exploration);
             // 兼容旧键：写入统一的 isExploration，同时保留 exploration 供旧数据/前端读取
-            c.detail["exploration"] = json!(item.is_exploration && exploration_enabled);
+            c.detail["exploration"] = json!(is_exploration);
             selected.push(c);
         }
     }
 
+    // 6) 故障判定：全假 id，或候选非空却 selected/filtered 全空（模型返回空对象/字段名写错），
+    //    都判定为降级；只有真实候选 id 进了 rejected 导致 filtered 非空才是正常过滤。
+    let empty_result = !candidates.is_empty() && selected.is_empty() && filtered.is_empty();
+
     RerankOutcome {
         selected,
         filtered,
-        degraded: all_fake,
+        degraded: all_fake || empty_result,
     }
 }
 
@@ -494,22 +506,41 @@ pub async fn reflect_queries(
         .await
         .ok()?;
     let plan = parse_reflection(&content).ok()?;
+    let queries = validate_reflection_queries(plan, available);
+    if queries.is_empty() {
+        None
+    } else {
+        Some(queries)
+    }
+}
+
+/// 反思查询校验：最多 2 条、非法信源丢弃、arXiv 只保留英文短语（清洗后为空则丢弃）。
+/// 独立于 LLM 调用的纯函数，便于单元测试。
+pub fn validate_reflection_queries(
+    plan: ReflectionPlan,
+    available: &[PlannerProvider],
+) -> Vec<ReflectionQuery> {
     let allowed: HashSet<&str> = available.iter().map(|p| p.id.as_str()).collect();
     let mut queries: Vec<ReflectionQuery> = Vec::new();
-    for q in plan.queries {
+    for mut q in plan.queries {
         if queries.len() >= 2 {
             break;
         }
         if !allowed.contains(q.provider_id.as_str()) || q.query.trim().is_empty() {
             continue;
         }
+        if q.provider_id == "arxiv" {
+            // 复用 planner 的英文短语清洗：中文/非 ASCII 词一律丢弃
+            let phrases = arxiv_english_phrases(&q.query);
+            let built = crate::providers::arxiv::build_query(&phrases);
+            match built {
+                Some(valid) => q.query = valid,
+                None => continue, // 清洗后无有效英文词，丢弃该条
+            }
+        }
         queries.push(q);
     }
-    if queries.is_empty() {
-        None
-    } else {
-        Some(queries)
-    }
+    queries
 }
 
 #[cfg(test)]
@@ -654,5 +685,87 @@ mod tests {
         let without = rule_based_selection(&candidates, false);
         assert_eq!(without.len(), 8.min(candidates.len()));
         assert!(without.iter().all(|c| c.detail.get("isExploration").is_none()));
+    }
+
+    #[test]
+    fn validate_empty_result_marks_degraded() {
+        let candidates = vec![sample_candidate(1), sample_candidate(2)];
+        // 模型返回空对象（字段名写错）→ selected/filtered 全空 → 降级
+        let raw = r#"{"foo":"bar"}"#;
+        let d = parse_decision(raw).unwrap();
+        let out = validate_decision(d, &candidates, true);
+        assert!(out.degraded, "候选非空但结果全空应判定降级");
+        assert!(out.selected.is_empty());
+
+        // 候选为空时不算故障
+        let raw2 = r#"{"rejected":[],"selected":[]}"#;
+        let d2 = parse_decision(raw2).unwrap();
+        let out2 = validate_decision(d2, &[], true);
+        assert!(!out2.degraded, "候选为空时不算故障");
+    }
+
+    #[test]
+    fn validate_caps_selected_at_eight_and_exploration_at_one() {
+        let candidates: Vec<Candidate> = (1..=12).map(sample_candidate).collect();
+        // 12 条全部入选且全部标探索位
+        let sel: Vec<String> = (1..=12)
+            .map(|id| format!(r#"{{"id":{id},"recommendReason":"r","isExploration":true}}"#))
+            .collect();
+        let raw = format!(r#"{{"rejected":[],"selected":[{}]}}"#, sel.join(","));
+        let d = parse_decision(&raw).unwrap();
+        let out = validate_decision(d, &candidates, true);
+        assert_eq!(out.selected.len(), 8, "selected 最多 8 条");
+        let exploration_count = out
+            .selected
+            .iter()
+            .filter(|c| c.detail.get("isExploration") == Some(&json!(true)))
+            .count();
+        assert_eq!(exploration_count, 1, "探索位最多 1 条");
+    }
+
+    fn sample_available() -> Vec<PlannerProvider> {
+        vec![
+            PlannerProvider {
+                id: "tavily".to_string(),
+                name: "Tavily".to_string(),
+                languages: vec!["zh".to_string(), "en".to_string()],
+                supports_domain_filter: true,
+            },
+            PlannerProvider {
+                id: "arxiv".to_string(),
+                name: "arXiv".to_string(),
+                languages: vec!["en".to_string()],
+                supports_domain_filter: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn parse_reflection_tolerates_fences_and_bad_fields() {
+        let raw = "说明：\n```json\n{\"queries\":[{\"providerId\":\"tavily\",\"query\":\"固态电池 量产\",\"reason\":\"换角度\"},{\"providerId\":\"arxiv\",\"query\":123}]}\n```";
+        let plan = parse_reflection(raw).unwrap();
+        assert_eq!(plan.queries.len(), 2);
+        assert_eq!(plan.queries[0].query, "固态电池 量产");
+        assert_eq!(plan.queries[1].query, "123");
+    }
+
+    #[test]
+    fn validate_reflection_filters_illegal_and_cleans_arxiv() {
+        let raw = r#"{"queries":[
+            {"providerId":"tavily","query":"换角度的词"},
+            {"providerId":"unknown","query":"非法源"},
+            {"providerId":"arxiv","query":"固态电池 large language model 量产"},
+            {"providerId":"arxiv","query":"纯中文词"},
+            {"providerId":"exa","query":"第三条超限"}
+        ]}"#;
+        let plan = parse_reflection(raw).unwrap();
+        let queries = validate_reflection_queries(plan, &sample_available());
+        assert_eq!(queries.len(), 2, "最多 2 条且非法源/纯中文 arXiv 被丢弃");
+        assert_eq!(queries[0].provider_id, "tavily");
+        assert_eq!(queries[1].provider_id, "arxiv");
+        // arXiv 查询只保留英文短语
+        assert!(queries[1].query.contains("large language model"));
+        assert!(!queries[1].query.contains("固态电池"));
+        assert!(queries[1].query.contains("all:\""));
     }
 }
