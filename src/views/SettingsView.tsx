@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import {
+  getBriefSettings,
   getLlmSettings,
   getSchedulerSettings,
   listProviders,
   listRssFeeds,
+  saveBriefSettings,
   saveLlmSettings,
   saveSchedulerSettings,
   testLlm,
@@ -43,6 +45,7 @@ export default function SettingsView({ onProvidersChanged }: Props) {
   const [savingScheduler, setSavingScheduler] = useState(false);
   const [schedulerMsg, setSchedulerMsg] = useState("");
   const [schedulerError, setSchedulerError] = useState("");
+  const [explorationEnabled, setExplorationEnabled] = useState(true);
 
   const [providers, setProviders] = useState<ProviderMeta[]>([]);
   const [feeds, setFeeds] = useState<RssFeed[]>([]);
@@ -69,9 +72,10 @@ export default function SettingsView({ onProvidersChanged }: Props) {
     let cancelled = false;
     void (async () => {
       try {
-        const [llm, scheduler] = await Promise.all([
+        const [llm, scheduler, brief] = await Promise.all([
           getLlmSettings(),
           getSchedulerSettings(),
+          getBriefSettings(),
         ]);
         if (cancelled) return;
         setBaseUrl(llm.baseUrl);
@@ -81,6 +85,7 @@ export default function SettingsView({ onProvidersChanged }: Props) {
         setQuietEnabled(scheduler.quietEnabled);
         setQuietStart(scheduler.quietStart);
         setQuietEnd(scheduler.quietEnd);
+        setExplorationEnabled(brief.explorationEnabled);
       } catch (e) {
         if (!cancelled) setLlmError(String(e));
       }
@@ -131,7 +136,10 @@ export default function SettingsView({ onProvidersChanged }: Props) {
     setSchedulerMsg("");
     setSchedulerError("");
     try {
-      await saveSchedulerSettings(quietEnabled, quietStart, quietEnd);
+      await Promise.all([
+        saveSchedulerSettings(quietEnabled, quietStart, quietEnd),
+        saveBriefSettings(explorationEnabled),
+      ]);
       setSchedulerMsg("已保存");
     } catch (e) {
       setSchedulerError(String(e));
@@ -277,6 +285,15 @@ export default function SettingsView({ onProvidersChanged }: Props) {
             </select>
           </label>
         </div>
+
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={explorationEnabled}
+            onChange={(e) => setExplorationEnabled(e.currentTarget.checked)}
+          />
+          在简报中保留 1 个探索位（展示不完全匹配关键词但质量较高的延伸内容）
+        </label>
 
         {schedulerError ? <p className="err">{schedulerError}</p> : null}
         {schedulerMsg ? <p className="status">{schedulerMsg}</p> : null}

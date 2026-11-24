@@ -89,7 +89,15 @@ export type BriefItem = {
   publishedAt: string;
   summary: string;
   relation: string;
-  scoreDetail: Record<string, number | boolean | string> | Record<string, never>;
+  /** scoreDetail 里的 mergedIds 是数组，放宽值类型以容纳它 */
+  scoreDetail: Record<string, number | boolean | string | number[]>;
+  relatedLinks: RelatedLink[];
+};
+
+export type RelatedLink = {
+  title: string;
+  url: string;
+  source: string;
 };
 
 export type BriefSection = {
@@ -141,6 +149,7 @@ export type RunStep =
   | "dedupe"
   | "fetch"
   | "rerank"
+  | "reflect"
   | "brief"
   | "done";
 
@@ -186,6 +195,10 @@ export type SchedulerSettings = {
   quietEnabled: boolean;
   quietStart: number;
   quietEnd: number;
+};
+
+export type BriefSettings = {
+  explorationEnabled: boolean;
 };
 
 export type AnnotationRow = {

@@ -1,0 +1,658 @@
+// 批量语义审校重排 + 跨源同事件合并 + 自我反思补搜。
+// 降级与"正常过滤导致的空入选"严格区分：只有模型故障 / 非法 JSON / 全假 id 才降级规则排序。
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Deserializer};
+use serde_json::json;
+
+use crate::agent::Candidate;
+use crate::llm;
+use crate::settings::LlmConfig;
+use crate::tasks::TaskConfig;
+
+use super::planner::PlannerProvider;
+
+// ---------- 容错反序列化 ----------
+
+fn de_string<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    })
+}
+
+fn de_i64<'de, D>(d: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0),
+        serde_json::Value::String(s) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+fn de_vec_i64<'de, D>(d: D) -> Result<Vec<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|x| match x {
+                serde_json::Value::Number(n) => n.as_i64(),
+                serde_json::Value::String(s) => s.trim().parse().ok(),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+fn de_bool<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Bool(b) => b,
+        serde_json::Value::String(s) => s == "true" || s == "1",
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    })
+}
+
+fn de_rejected<'de, D>(d: D) -> Result<Vec<RejectedItem>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|x| serde_json::from_value::<RejectedItem>(x).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+fn de_selected<'de, D>(d: D) -> Result<Vec<SelectedItem>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|x| serde_json::from_value::<SelectedItem>(x).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+// ---------- 数据结构 ----------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedItem {
+    #[serde(default, deserialize_with = "de_i64")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_string")]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectedItem {
+    #[serde(default, deserialize_with = "de_i64")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_string")]
+    pub event_group: String,
+    #[serde(default, deserialize_with = "de_vec_i64")]
+    pub merged_ids: Vec<i64>,
+    #[serde(default, deserialize_with = "de_string")]
+    pub recommend_reason: String,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub is_exploration: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RerankDecision {
+    #[serde(default, deserialize_with = "de_rejected")]
+    pub rejected: Vec<RejectedItem>,
+    #[serde(default, deserialize_with = "de_selected")]
+    pub selected: Vec<SelectedItem>,
+}
+
+/// 重排最终结果：selected 带合并后的 score_detail，filtered 为需写入 run_items 的 (id, 原因)
+#[derive(Debug, Clone)]
+pub struct RerankOutcome {
+    pub selected: Vec<Candidate>,
+    pub filtered: Vec<(i64, String)>,
+    /// true 表示模型故障/非法 JSON/全假 id，走了规则降级
+    pub degraded: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflectionQuery {
+    #[serde(default, deserialize_with = "de_string")]
+    pub provider_id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub query: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflectionPlan {
+    #[serde(default, deserialize_with = "de_reflection_queries")]
+    pub queries: Vec<ReflectionQuery>,
+}
+
+fn de_reflection_queries<'de, D>(d: D) -> Result<Vec<ReflectionQuery>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|x| serde_json::from_value::<ReflectionQuery>(x).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+// ---------- Prompt ----------
+
+const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入是一个情报任务、生效偏好和一批候选条目（JSON，含 id/title/snippet/source/publishedAt，部分条目带 webFetched=true 表示已抓取原文核验）。
+只输出 JSON：
+{"rejected":[{"id":123,"reason":"一句简洁中文淘汰原因"}],"selected":[{"id":456,"eventGroup":"事件归组名","mergedIds":[789],"recommendReason":"一句给用户看的中文推荐理由","isExploration":false}]}
+
+规则：
+1. selected 按价值与相关性从高到低排序，最多 8 条；id 必须来自输入候选，禁止编造。
+2. rejected 放边界噪音、跑题、软文广告，每条给一句人话淘汰原因；同一 id 不能既在 selected 又在 rejected。
+3. mergedIds：若多条候选报道同一件事，保留信息最全的一条作主条目 id，其余次要条目 id 放入 mergedIds；mergedIds 不能是主条目自己，也不能是其他 selected 主条目。
+4. recommendReason 用一句中文说清"为什么推荐给你"，不超过 30 字。
+5. isExploration：仅当该条不完全匹配关键词但质量较高、值得作为延伸阅读时设为 true，其余为 false。（若输入明确要求不留探索位，则全部为 false）
+6. eventGroup 用简短中文概括该条所属事件/主题。
+7. 严禁编造日期、数字、链接；只输出 JSON，不要解释或代码块标记。"#;
+
+const REFLECT_PROMPT: &str = r#"你是 InteBuddy 的检索策略反思器。某情报任务首轮检索后有效条目偏少或大多重复。请换角度或放宽维度，给出 1 到 2 条新的检索词建议。
+只输出 JSON：
+{"queries":[{"providerId":"tavily","query":"新检索词","reason":"一句中文说明为何换这个角度"}]}
+
+规则：
+1. 最多 2 条，providerId 必须来自输入可用源 id。
+2. 新 query 要与首轮已用查询明显不同（换说法、换子主题、放宽限定），不要原样重复。
+3. 中文源用中文词，arXiv 用英文词。
+4. 只输出 JSON，不要解释或代码块标记。"#;
+
+// ---------- JSON 容错解析 ----------
+
+fn extract_json(text: &str) -> &str {
+    let mut t = text.trim();
+    if let Some(rest) = t.strip_prefix("```json") {
+        t = rest.trim();
+    } else if let Some(rest) = t.strip_prefix("```") {
+        t = rest.trim();
+    }
+    if let Some(rest) = t.strip_suffix("```") {
+        t = rest.trim();
+    }
+    t
+}
+
+/// 从模型输出容错解析重排结果：围栏、前后叙述文字、字段异常均兜底
+pub fn parse_decision(content: &str) -> Result<RerankDecision, String> {
+    let text = extract_json(content);
+    if let Ok(d) = serde_json::from_str::<RerankDecision>(text) {
+        return Ok(d);
+    }
+    let start = text.find('{').ok_or("重排结果中未找到 JSON 对象")?;
+    let end = text.rfind('}').ok_or("重排结果中未找到 JSON 结束括号")?;
+    if end <= start {
+        return Err("重排结果 JSON 结构异常".to_string());
+    }
+    serde_json::from_str::<RerankDecision>(&text[start..=end])
+        .map_err(|e| format!("解析重排结果失败: {e}"))
+}
+
+/// 从模型输出容错解析反思补搜计划
+pub fn parse_reflection(content: &str) -> Result<ReflectionPlan, String> {
+    let text = extract_json(content);
+    if let Ok(p) = serde_json::from_str::<ReflectionPlan>(text) {
+        return Ok(p);
+    }
+    let start = text.find('{').ok_or("反思结果中未找到 JSON 对象")?;
+    let end = text.rfind('}').ok_or("反思结果中未找到 JSON 结束括号")?;
+    if end <= start {
+        return Err("反思结果 JSON 结构异常".to_string());
+    }
+    serde_json::from_str::<ReflectionPlan>(&text[start..=end])
+        .map_err(|e| format!("解析反思结果失败: {e}"))
+}
+
+// ---------- 校验与组装 ----------
+
+const MERGED_REASON: &str = "已合并至同事件主条目";
+
+/// 严格校验模型结果并组装候选：
+/// - 假 id 丢弃；入选/淘汰互斥（入选优先）
+/// - mergedIds 必须是真实候选 id，排除主条目自身、其他入选主条目，且不跨条目重复引用
+/// - 探索位关闭时强制 isExploration=false
+/// - 若模型返回了 id 但全部是假 id，判定为故障（degraded=true）
+pub fn validate_decision(
+    decision: RerankDecision,
+    candidates: &[Candidate],
+    exploration_enabled: bool,
+) -> RerankOutcome {
+    let valid_ids: HashSet<i64> = candidates.iter().map(|c| c.id).collect();
+    let by_id: std::collections::HashMap<i64, &Candidate> =
+        candidates.iter().map(|c| (c.id, c)).collect();
+
+    // 全假 id 判定基准：模型原始返回的任何 id 是否命中真实候选
+    let model_selected_ids: Vec<i64> = decision.selected.iter().map(|i| i.id).collect();
+    let model_rejected_ids: Vec<i64> = decision.rejected.iter().map(|i| i.id).collect();
+    let model_any_id = !model_selected_ids.is_empty() || !model_rejected_ids.is_empty();
+    let any_real_id = model_selected_ids
+        .iter()
+        .chain(model_rejected_ids.iter())
+        .any(|id| valid_ids.contains(id));
+    let all_fake = model_any_id && !any_real_id;
+
+    // 1) 入选假 id 过滤 + 按 id 去重（保留首次出现顺序）
+    let mut selected_raw: Vec<SelectedItem> = Vec::new();
+    let mut selected_seen: HashSet<i64> = HashSet::new();
+    for item in decision.selected {
+        if !valid_ids.contains(&item.id) || !selected_seen.insert(item.id) {
+            continue;
+        }
+        selected_raw.push(item);
+    }
+    let selected_main_ids: HashSet<i64> = selected_raw.iter().map(|i| i.id).collect();
+
+    // 2) 淘汰假 id 过滤 + 与入选互斥
+    let mut filtered: Vec<(i64, String)> = Vec::new();
+    let mut filtered_seen: HashSet<i64> = HashSet::new();
+    for rej in decision.rejected {
+        if !valid_ids.contains(&rej.id)
+            || selected_main_ids.contains(&rej.id)
+            || !filtered_seen.insert(rej.id)
+        {
+            continue;
+        }
+        let reason = if rej.reason.trim().is_empty() {
+            "语义审校判定为边界噪音".to_string()
+        } else {
+            rej.reason.trim().to_string()
+        };
+        filtered.push((rej.id, reason));
+    }
+
+    // 3) mergedIds 严格校验：真实候选、非自身、非其他主条目、不跨条目重复引用
+    let mut used_secondary: HashSet<i64> = HashSet::new();
+    let mut merged_pairs: Vec<(i64, i64)> = Vec::new(); // (secondary_id, main_id)
+    let mut clean_selected: Vec<(SelectedItem, Vec<i64>)> = Vec::new();
+    for item in selected_raw {
+        let mut clean_merged: Vec<i64> = Vec::new();
+        for mid in item.merged_ids.iter().copied() {
+            if mid == item.id
+                || !valid_ids.contains(&mid)
+                || selected_main_ids.contains(&mid)
+                || !used_secondary.insert(mid)
+            {
+                continue;
+            }
+            clean_merged.push(mid);
+            merged_pairs.push((mid, item.id));
+        }
+        clean_selected.push((item, clean_merged));
+    }
+
+    // 4) 被合并的次要条目写入 filtered（原因固定），并移除此前可能存在的同 id 淘汰项
+    for (secondary, _main) in &merged_pairs {
+        filtered.retain(|(id, _)| id != secondary);
+        filtered.push((*secondary, MERGED_REASON.to_string()));
+    }
+
+    // 5) 组装 selected 候选：把审校字段合并进原 score_detail，保留规则分
+    let mut selected: Vec<Candidate> = Vec::new();
+    for (item, clean_merged) in clean_selected {
+        if let Some(base) = by_id.get(&item.id) {
+            let mut c = (*base).clone();
+            c.detail["recommendReason"] = json!(item.recommend_reason);
+            c.detail["eventGroup"] = json!(item.event_group);
+            c.detail["mergedIds"] = json!(clean_merged);
+            c.detail["isExploration"] = json!(item.is_exploration && exploration_enabled);
+            // 兼容旧键：写入统一的 isExploration，同时保留 exploration 供旧数据/前端读取
+            c.detail["exploration"] = json!(item.is_exploration && exploration_enabled);
+            selected.push(c);
+        }
+    }
+
+    RerankOutcome {
+        selected,
+        filtered,
+        degraded: all_fake,
+    }
+}
+
+/// 规则降级排序：保留原有 score 排序 + 探索位逻辑，供模型故障时使用。
+/// 探索位关闭时不过度预留。
+pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool) -> Vec<Candidate> {
+    let total_keep = 8.min(candidates.len());
+    let keep_count = if exploration_enabled && candidates.len() > 3 {
+        total_keep.saturating_sub(1)
+    } else {
+        total_keep
+    };
+
+    let mut picked: Vec<Candidate> = candidates.iter().take(keep_count).cloned().collect();
+    if exploration_enabled && candidates.len() > keep_count {
+        let mut explore: Option<Candidate> = None;
+        for c in candidates.iter().skip(keep_count) {
+            let title_hits = c.detail.get("titleHits").and_then(|v| v.as_i64()).unwrap_or(0);
+            if title_hits == 0 {
+                let mut e = c.clone();
+                e.detail["exploration"] = json!(true);
+                e.detail["isExploration"] = json!(true);
+                explore = Some(e);
+                break;
+            }
+        }
+        if explore.is_none() {
+            let mut e = candidates[keep_count].clone();
+            e.detail["exploration"] = json!(true);
+            e.detail["isExploration"] = json!(true);
+            explore = Some(e);
+        }
+        if let Some(e) = explore {
+            picked.push(e);
+        }
+    }
+    picked
+}
+
+// ---------- LLM 调用 ----------
+
+/// 一次调用 DeepSeek 做批量审校重排；返回 (Outcome, 是否降级)
+pub async fn rerank_candidates(
+    cfg: &LlmConfig,
+    task: &TaskConfig,
+    prefs_summary: &str,
+    candidates: &[Candidate],
+    exploration_enabled: bool,
+) -> (RerankOutcome, bool) {
+    let payload = serde_json::json!(
+        candidates
+            .iter()
+            .map(|c| serde_json::json!({
+                "id": c.id,
+                "title": c.item.title,
+                "snippet": c.brief_snippet(),
+                "source": c.item.source,
+                "publishedAt": c.item.published_at,
+                "webFetched": c.detail.get("webFetched").cloned().unwrap_or(json!(false)),
+            }))
+            .collect::<Vec<_>>()
+    );
+    let exploration_hint = if exploration_enabled {
+        ""
+    } else {
+        "\n额外要求：本次禁止设置探索位，所有 selected 的 isExploration 必须为 false。"
+    };
+    let system = format!(
+        "{}{}",
+        RERANK_PROMPT,
+        exploration_hint
+    );
+    let user = serde_json::json!({
+        "taskName": task.name,
+        "topics": task.topics,
+        "blocks": task.blocks,
+        "preferences": prefs_summary,
+        "candidates": payload,
+    })
+    .to_string();
+
+    match llm::json_completion(cfg, &system, &user).await {
+        Ok(content) => match parse_decision(&content) {
+            Ok(decision) => {
+                let outcome = validate_decision(decision, candidates, exploration_enabled);
+                if outcome.degraded {
+                    let picked = rule_based_selection(candidates, exploration_enabled);
+                    (
+                        RerankOutcome {
+                            selected: picked,
+                            filtered: Vec::new(),
+                            degraded: true,
+                        },
+                        true,
+                    )
+                } else {
+                    (outcome, false)
+                }
+            }
+            Err(_) => (
+                RerankOutcome {
+                    selected: rule_based_selection(candidates, exploration_enabled),
+                    filtered: Vec::new(),
+                    degraded: true,
+                },
+                true,
+            ),
+        },
+        Err(_) => (
+            RerankOutcome {
+                selected: rule_based_selection(candidates, exploration_enabled),
+                filtered: Vec::new(),
+                degraded: true,
+            },
+            true,
+        ),
+    }
+}
+
+/// 反思补搜：调用模型给出 1-2 条新查询。失败返回 None（调用方跳过补搜）
+pub async fn reflect_queries(
+    cfg: &LlmConfig,
+    task: &TaskConfig,
+    first_queries: &[String],
+    situation: &str,
+    available: &[PlannerProvider],
+) -> Option<Vec<ReflectionQuery>> {
+    if available.is_empty() {
+        return None;
+    }
+    let providers_json: Vec<serde_json::Value> = available
+        .iter()
+        .map(|p| json!({ "id": p.id, "languages": p.languages }))
+        .collect();
+    let user = serde_json::json!({
+        "taskName": task.name,
+        "topics": task.topics,
+        "keywords": task.keywords,
+        "firstRoundQueries": first_queries,
+        "situation": situation,
+        "providers": providers_json,
+    })
+    .to_string();
+
+    let content = llm::json_completion(cfg, REFLECT_PROMPT, &user)
+        .await
+        .ok()?;
+    let plan = parse_reflection(&content).ok()?;
+    let allowed: HashSet<&str> = available.iter().map(|p| p.id.as_str()).collect();
+    let mut queries: Vec<ReflectionQuery> = Vec::new();
+    for q in plan.queries {
+        if queries.len() >= 2 {
+            break;
+        }
+        if !allowed.contains(q.provider_id.as_str()) || q.query.trim().is_empty() {
+            continue;
+        }
+        queries.push(q);
+    }
+    if queries.is_empty() {
+        None
+    } else {
+        Some(queries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::items::NewItem;
+    use crate::providers;
+
+    fn sample_candidate(id: i64) -> Candidate {
+        Candidate {
+            item: NewItem {
+                source: "tavily".to_string(),
+                external_id: id.to_string(),
+                title: format!("测试条目标题 {id}"),
+                url: format!("https://example.com/{id}"),
+                url_norm: format!("https://example.com/{id}"),
+                title_fp: providers::fingerprint(&format!("测试条目标题 {id}")),
+                author: "tester".to_string(),
+                published_at: "2026-11-22T08:00:00Z".to_string(),
+                snippet: "一段用于测试的摘要内容".to_string(),
+            },
+            id,
+            score: 0.7,
+            detail: json!({"authority": 0.75, "titleHits": 1}),
+            enriched_text: None,
+        }
+    }
+
+    #[test]
+    fn parse_decision_tolerates_fences_and_bad_fields() {
+        let raw = r#"说明如下：
+```json
+{"rejected":[{"id":1,"reason":"跑题"},{"id":"oops","reason":null}],"selected":[{"id":2,"eventGroup":"某事件","mergedIds":["3"],"recommendReason":"相关","isExploration":"false"}]}
+```"#;
+        let d = parse_decision(raw).unwrap();
+        assert_eq!(d.rejected.len(), 2);
+        assert_eq!(d.selected.len(), 1);
+        assert_eq!(d.selected[0].merged_ids, vec![3]);
+        assert!(!d.selected[0].is_exploration);
+    }
+
+    #[test]
+    fn validate_filters_fake_ids_and_mutual_exclusion() {
+        let candidates = vec![sample_candidate(1), sample_candidate(2), sample_candidate(3)];
+        let raw = r#"{"rejected":[{"id":2,"reason":"噪音"},{"id":999,"reason":"假id"}],"selected":[{"id":1,"recommendReason":"好"}]}"#;
+        let d = parse_decision(raw).unwrap();
+        let out = validate_decision(d, &candidates, true);
+        assert_eq!(out.selected.len(), 1);
+        assert_eq!(out.selected[0].id, 1);
+        // id=2 既在 rejected 又不在 selected，应作为 filtered 保留；假 id 999 丢弃
+        assert_eq!(out.filtered.len(), 1);
+        assert_eq!(out.filtered[0].0, 2);
+        assert!(!out.degraded);
+    }
+
+    #[test]
+    fn validate_all_fake_ids_marks_degraded() {
+        let candidates = vec![sample_candidate(1), sample_candidate(2)];
+        let raw = r#"{"rejected":[{"id":999,"reason":"假"}],"selected":[{"id":888,"recommendReason":"假"}]}"#;
+        let d = parse_decision(raw).unwrap();
+        let out = validate_decision(d, &candidates, true);
+        assert!(out.degraded);
+        assert!(out.selected.is_empty());
+    }
+
+    #[test]
+    fn validate_empty_selected_normal_filter_not_degraded() {
+        let candidates = vec![sample_candidate(1), sample_candidate(2)];
+        let raw = r#"{"rejected":[{"id":1,"reason":"跑题"},{"id":2,"reason":"低质"}],"selected":[]}"#;
+        let d = parse_decision(raw).unwrap();
+        let out = validate_decision(d, &candidates, true);
+        assert!(!out.degraded, "全部 rejected 属正常过滤，不应降级");
+        assert!(out.selected.is_empty());
+        assert_eq!(out.filtered.len(), 2);
+    }
+
+    #[test]
+    fn validate_merged_ids_strict_rules() {
+        let candidates = vec![
+            sample_candidate(1),
+            sample_candidate(2),
+            sample_candidate(3),
+            sample_candidate(4),
+        ];
+        // 主1 合并 2、3；主4 也想合并 2（重复引用，应被拒）；主条目自身 1 也应被排除
+        let raw = r#"{"rejected":[],"selected":[
+            {"id":1,"eventGroup":"E1","mergedIds":[1,2,3,999],"recommendReason":"r1"},
+            {"id":4,"eventGroup":"E2","mergedIds":[2,3],"recommendReason":"r2"}
+        ]}"#;
+        let d = parse_decision(raw).unwrap();
+        let out = validate_decision(d, &candidates, true);
+        assert_eq!(out.selected.len(), 2);
+        let e1 = out.selected.iter().find(|c| c.id == 1).unwrap();
+        let merged = e1.detail["mergedIds"].as_array().unwrap();
+        let merged_ids: Vec<i64> = merged.iter().map(|v| v.as_i64().unwrap()).collect();
+        assert_eq!(merged_ids, vec![2, 3]); // 排除自身 1、假 id 999
+        let e4 = out.selected.iter().find(|c| c.id == 4).unwrap();
+        assert_eq!(e4.detail["mergedIds"].as_array().unwrap().len(), 0); // 2、3 已被引用
+        // 被合并的 2、3 应写入 filtered，原因为"已合并至同事件主条目"
+        assert!(out.filtered.iter().all(|(_, r)| r == MERGED_REASON));
+        assert_eq!(out.filtered.len(), 2);
+    }
+
+    #[test]
+    fn validate_exploration_disabled_forces_false() {
+        let candidates = vec![sample_candidate(1)];
+        let raw = r#"{"rejected":[],"selected":[{"id":1,"recommendReason":"r","isExploration":true}]}"#;
+        let d = parse_decision(raw).unwrap();
+        let out = validate_decision(d, &candidates, false);
+        assert_eq!(out.selected[0].detail["isExploration"], json!(false));
+        assert_eq!(out.selected[0].detail["exploration"], json!(false));
+    }
+
+    #[test]
+    fn validate_keeps_rule_scores_when_merging_fields() {
+        let candidates = vec![sample_candidate(1)];
+        let raw = r#"{"rejected":[],"selected":[{"id":1,"eventGroup":"E","recommendReason":"r"}]}"#;
+        let d = parse_decision(raw).unwrap();
+        let out = validate_decision(d, &candidates, true);
+        let c = &out.selected[0];
+        assert_eq!(c.detail["authority"], json!(0.75));
+        assert_eq!(c.detail["titleHits"], json!(1));
+        assert_eq!(c.detail["eventGroup"], json!("E"));
+        assert_eq!(c.detail["recommendReason"], json!("r"));
+    }
+
+    #[test]
+    fn rule_based_respects_exploration_toggle() {
+        let mut candidates: Vec<Candidate> = (1..=6)
+            .map(|id| {
+                let mut c = sample_candidate(id);
+                c.detail["titleHits"] = json!(1);
+                c
+            })
+            .collect();
+        candidates[4].detail["titleHits"] = json!(0);
+
+        let with = rule_based_selection(&candidates, true);
+        assert_eq!(with.len(), 8.min(candidates.len()));
+        assert!(with.iter().any(|c| c.detail.get("isExploration") == Some(&json!(true))));
+
+        let without = rule_based_selection(&candidates, false);
+        assert_eq!(without.len(), 8.min(candidates.len()));
+        assert!(without.iter().all(|c| c.detail.get("isExploration").is_none()));
+    }
+}

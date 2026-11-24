@@ -58,6 +58,13 @@ pub fn llm_supports_vision(conn: &Connection) -> bool {
         .unwrap_or(false)
 }
 
+/// 简报探索位开关：默认开启
+pub fn brief_exploration_enabled(conn: &Connection) -> bool {
+    get(conn, "brief.explorationEnabled")
+        .map(|value| value == "true" || value == "1")
+        .unwrap_or(true)
+}
+
 /// 知乎 Access Secret：SQLite 优先，其次环境变量 / .env.local
 pub fn zhihu_secret(conn: &Connection) -> Option<String> {
     get(conn, "zhihu.accessSecret")

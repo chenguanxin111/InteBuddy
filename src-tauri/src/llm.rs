@@ -477,16 +477,17 @@ pub struct BriefDigest {
     pub sections: Vec<BriefSection>,
 }
 
-const BRIEF_PROMPT: &str = r#"你是 InteBuddy 的情报简报编辑。输入包含任务名称和一批已筛选的条目（JSON，含 id、title、snippet、source、publishedAt）。
+const BRIEF_PROMPT: &str = r#"你是 InteBuddy 的情报简报编辑。输入包含任务名称和一批已筛选的条目（JSON，含 id、title、snippet、source、publishedAt，部分条目含 eventGroup 事件归组名、recommendReason 推荐理由、webFetched 是否已抓原文核验）。snippet 中若含"补抓正文"段，是已核验的原文关键段落，请优先据此归纳。
 只输出 JSON：
 {"keyPoints":["3-5 条要点"],"sections":[{"topic":"主题","items":[{"id":123,"summary":"一句话摘要","relation":"与用户关注点的关系"}]}]}
 
 规则：
 1. 只能使用输入条目中的信息，不得编造日期、数字、报名入口或链接。
-2. 每条 summary 不超过 60 字，用中文陈述事实。
-3. 按主题分组，主题不超过 4 个；每条至少归入一个主题。
-4. keyPoints 用 3-5 条概括本期最重要的信息。
-5. 只输出 JSON，不要解释或代码块标记。"#;
+2. 每条 summary 不超过 60 字，用中文陈述事实；有 eventGroup 时优先以事件为单位归纳，避免同一事件在多个 section 重复。
+3. relation 参考该条的 recommendReason，用一句话说清"与用户关注点的关系"。
+4. 按主题分组，主题不超过 4 个；每条至少归入一个主题。
+5. keyPoints 用 3-5 条概括本期最重要的信息。
+6. 只输出 JSON，不要解释或代码块标记。"#;
 
 /// 根据入选条目生成简报结构
 pub async fn generate_brief(

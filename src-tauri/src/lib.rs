@@ -226,6 +226,29 @@ fn save_scheduler_settings(
 }
 
 #[tauri::command]
+fn get_brief_settings(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "explorationEnabled": settings::brief_exploration_enabled(&conn),
+    }))
+}
+
+#[tauri::command]
+fn save_brief_settings(
+    state: State<'_, AppState>,
+    exploration_enabled: bool,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    settings::set(
+        &conn,
+        "brief.explorationEnabled",
+        if exploration_enabled { "true" } else { "false" },
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
 async fn parse_task_intent(
     state: State<'_, AppState>,
     text: String,
@@ -1186,6 +1209,8 @@ pub fn run() {
             fetch_webpage,
             get_scheduler_settings,
             save_scheduler_settings,
+            get_brief_settings,
+            save_brief_settings,
             submit_feedback,
             list_preferences,
             confirm_preference,

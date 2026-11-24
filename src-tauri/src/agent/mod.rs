@@ -2,6 +2,7 @@
 // runner.rs 只负责串联主流程，具体“怎么规划、怎么筛补抓”收敛在这里。
 
 pub mod planner;
+pub mod rerank;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -25,6 +26,7 @@ pub mod step {
     pub const DEDUPE: &str = "dedupe";
     pub const FETCH: &str = "fetch";
     pub const RERANK: &str = "rerank";
+    pub const REFLECT: &str = "reflect";
     pub const BRIEF: &str = "brief";
     pub const DONE: &str = "done";
 }

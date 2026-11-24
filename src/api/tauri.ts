@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AnnotationRow,
+  BriefSettings,
   BriefSummary,
   BriefView,
   ChatContext,
@@ -168,6 +169,11 @@ export const saveSchedulerSettings = (
     quietStart,
     quietEnd,
   });
+
+export const getBriefSettings = () =>
+  invoke<BriefSettings>("get_brief_settings");
+export const saveBriefSettings = (explorationEnabled: boolean) =>
+  invoke<void>("save_brief_settings", { explorationEnabled });
 
 export const chatTurn = (text: string, context: ChatContext[]) =>
   invoke<ChatResult>("chat_turn", {

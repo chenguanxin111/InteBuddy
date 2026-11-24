@@ -15,9 +15,21 @@ type Props = {
   onShowAnnotations: (item: BriefItem) => void;
 };
 
+/** 兼容新旧探索位键名：优先 isExploration，其次旧版 exploration */
+function isExplorationItem(item: BriefItem): boolean {
+  const detail = item.scoreDetail ?? {};
+  return detail.isExploration === true || detail.exploration === true;
+}
+
 function recommendationReasons(item: BriefItem): string[] {
   const detail = item.scoreDetail ?? {};
   const reasons: string[] = [];
+
+  // 模型生成的推荐理由优先放第一行
+  const modelReason = typeof detail.recommendReason === "string" ? detail.recommendReason.trim() : "";
+  if (modelReason) reasons.push(`✦ ${modelReason}`);
+  // 已抓取原文核验标记
+  if (detail.webFetched === true) reasons.push("已抓取原文核验，摘要含原文关键段落");
 
   const authority = Number(detail.authority ?? 0);
   if (authority >= 0.99) reasons.push("来源权威度：arXiv 论文 1.00");
@@ -187,6 +199,9 @@ export default function BriefArticle({
               <div className="meta">
                 <span className="badge">{SOURCE_LABEL[item.source] ?? item.source}</span>
                 <span>{item.publishedAt.slice(0, 10)}</span>
+                {isExplorationItem(item) ? (
+                  <span className="explore-tag">探索发现</span>
+                ) : null}
               </div>
               {item.summary ? <p className="snippet">{item.summary}</p> : null}
               {item.relation ? (
@@ -202,6 +217,23 @@ export default function BriefArticle({
                     <li key={reason}>{reason}</li>
                   ))}
                 </ul>
+              ) : null}
+
+              {item.relatedLinks && item.relatedLinks.length > 0 ? (
+                <div className="related-links">
+                  <span className="related-links-label">同事件其他报道</span>
+                  {item.relatedLinks.map((link) => (
+                    <button
+                      className="related-link"
+                      key={link.url}
+                      title={link.url}
+                      onClick={() => void openExternal(link.url)}
+                    >
+                      <span className="badge muted">{SOURCE_LABEL[link.source] ?? link.source}</span>
+                      <span className="related-link-title">{link.title}</span>
+                    </button>
+                  ))}
+                </div>
               ) : null}
 
               <div className="brief-actions">

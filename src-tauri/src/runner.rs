@@ -6,9 +6,12 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
+use tauri::AppHandle;
+
+use crate::agent::planner::SubQuery;
 use crate::items::{self, NewItem};
 use crate::llm::{self, BriefDigest};
-use crate::providers::{self, rss, SearchRequest};
+use crate::providers::{self, rss, ProviderConfig, SearchRequest};
 use crate::settings::LlmConfig;
 use crate::tasks;
 
@@ -33,6 +36,14 @@ const CLICKBAIT: &[&str] = &["震惊", "必看", "速看", "惊了", "太可怕"
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RelatedLink {
+    pub title: String,
+    pub url: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BriefItemView {
     pub id: i64,
     pub title: String,
@@ -42,6 +53,7 @@ pub struct BriefItemView {
     pub summary: String,
     pub relation: String,
     pub score_detail: serde_json::Value,
+    pub related_links: Vec<RelatedLink>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,6 +109,246 @@ pub struct RunSummary {
     pub filtered: usize,
 }
 
+/// 并发执行一组子查询；返回抓回条目与每个源的 (成功, 失败) 计数
+async fn fetch_queries(
+    queries: &[SubQuery],
+    provider_configs: &HashMap<String, ProviderConfig>,
+    rss_feeds: &[rss::RssFeed],
+    since: i64,
+    limit: u32,
+) -> (Vec<NewItem>, HashMap<String, (usize, usize)>) {
+    let mut fetched: Vec<NewItem> = Vec::new();
+    let mut source_results: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut join_set = tokio::task::JoinSet::new();
+    // JoinSet 要求 'static，克隆出 owned 的订阅源列表供各任务共享
+    let feeds_owned: Vec<rss::RssFeed> = rss_feeds.to_vec();
+    for sub in queries {
+        let source = sub.provider_id.clone();
+        let Some(pcfg) = provider_configs.get(&source).cloned() else {
+            continue;
+        };
+        let domains = if sub.domains.is_empty() {
+            pcfg.domains.clone()
+        } else {
+            sub.domains.clone()
+        };
+        let request = SearchRequest {
+            query: sub.query.clone(),
+            limit,
+            since_secs: Some(since),
+            domains,
+            search_db: if pcfg.search_db.is_empty() {
+                None
+            } else {
+                Some(pcfg.search_db.clone())
+            },
+        };
+        let feeds = feeds_owned.clone();
+        join_set.spawn(async move {
+            let result = providers::search(&source, &request, &pcfg, &feeds).await;
+            (source, result)
+        });
+    }
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((source, Ok(mut list))) => {
+                source_results.entry(source).or_insert((0, 0)).0 += 1;
+                fetched.append(&mut list);
+            }
+            Ok((source, Err(e))) => {
+                crate::logging::warn(&format!("信源 {source} 失败: {e}"));
+                source_results.entry(source).or_insert((0, 0)).1 += 1;
+            }
+            Err(e) => crate::logging::warn(&format!("检索任务异常: {e}")),
+        }
+    }
+    (fetched, source_results)
+}
+
+/// 条目入库 + 跨期去重 + 硬过滤 + 规则初打分；seen_ids 跨轮累计避免重复条目回流
+fn ingest_and_score(
+    conn: &Connection,
+    run_id: i64,
+    task: &tasks::TaskConfig,
+    prefs: &[crate::preferences::ActivePreference],
+    fetched: &[NewItem],
+    seen_ids: &mut HashSet<i64>,
+) -> Result<(Vec<crate::agent::Candidate>, usize), String> {
+    let mut with_ids: Vec<(NewItem, i64)> = Vec::new();
+    for item in fetched {
+        if items::id_by_url_norm(conn, &item.url_norm)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            items::insert_many(conn, std::slice::from_ref(item))
+                .map_err(|e| format!("入库失败: {e}"))?;
+        }
+        if let Some(id) = items::id_by_url_norm(conn, &item.url_norm).map_err(|e| e.to_string())? {
+            if seen_ids.insert(id) {
+                with_ids.push(((*item).clone(), id));
+            }
+        }
+    }
+
+    let mut filtered_count = 0usize;
+    let mut scored: Vec<crate::agent::Candidate> = Vec::new();
+    for (item, id) in with_ids {
+        if items::pushed_within_days(conn, &item.url_norm, &item.title_fp, DEDUP_DAYS)
+            .map_err(|e| format!("检查历史推送失败: {e}"))?
+        {
+            filtered_count += 1;
+            conn.execute(
+                "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
+                 VALUES (?1, ?2, 0, '{}', 'filtered', ?3)",
+                params![run_id, id, "近30天已推送，自动去重"],
+            )
+            .ok();
+            continue;
+        }
+        if let Some(reason) = filter_reason(&item, &task.blocks) {
+            filtered_count += 1;
+            conn.execute(
+                "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
+                 VALUES (?1, ?2, 0, '{}', 'filtered', ?3)",
+                params![run_id, id, reason],
+            )
+            .ok();
+            continue;
+        }
+        let (score, detail) = score_item(&item, &task.keywords, prefs);
+        scored.push(crate::agent::Candidate {
+            item,
+            id,
+            score,
+            detail,
+            enriched_text: None,
+        });
+    }
+    scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    Ok((scored, filtered_count))
+}
+
+/// 对候选做自主网页补抓，成功则挂 enriched_text 并标记 webFetched
+async fn enrich_candidates(
+    scored: &mut [crate::agent::Candidate],
+    app: Option<&AppHandle>,
+    task_id: i64,
+) {
+    use crate::agent::{emit_progress, step, status};
+    let indices = crate::agent::planner::pick_enrichment_candidates(scored, 3);
+    if indices.is_empty() {
+        return;
+    }
+    let target = indices.len();
+    emit_progress(app, task_id, step::FETCH, status::RUNNING, &format!("正在自主抓取 {target} 篇原文补充细节"));
+    let mut fetch_set = tokio::task::JoinSet::new();
+    for index in indices {
+        let url = scored[index].item.url.clone();
+        fetch_set.spawn(async move {
+            let result = crate::tools::web_fetch::fetch_webpage(&url, 1500).await;
+            (index, result)
+        });
+    }
+    let mut enriched = 0;
+    let mut failed = 0;
+    while let Some(joined) = fetch_set.join_next().await {
+        match joined {
+            Ok((index, Ok(page))) if !page.text.trim().is_empty() => {
+                scored[index].detail["webFetched"] = serde_json::json!(true);
+                scored[index].enriched_text = Some(page.text);
+                enriched += 1;
+            }
+            Ok((_index, Ok(_page))) => {
+                crate::logging::warn("自主抓取返回空正文，保留原摘要");
+                failed += 1;
+            }
+            Ok((_index, Err(e))) => {
+                crate::logging::warn(&format!("自主抓取原文失败: {e}，保留原摘要"));
+                failed += 1;
+            }
+            Err(e) => {
+                crate::logging::warn(&format!("自主抓取任务异常: {e}"));
+                failed += 1;
+            }
+        }
+    }
+    if enriched == 0 {
+        emit_progress(app, task_id, step::FETCH, status::WARN, &format!("自主抓取 {target} 篇原文全部失败，已回退原摘要"));
+    } else if failed > 0 {
+        emit_progress(app, task_id, step::FETCH, status::DONE, &format!("已抓取 {enriched} 篇原文，{failed} 篇失败已回退原摘要"));
+    } else {
+        emit_progress(app, task_id, step::FETCH, status::DONE, &format!("已自主抓取 {enriched} 篇原文补充细节"));
+    }
+}
+
+/// 把重排结果写入 run_items：入选带合并字段，淘汰带中文原因，其余标"超出本期条数"；返回过滤计数增量
+fn write_rerank_run_items(
+    conn: &Connection,
+    run_id: i64,
+    all_scored: &[crate::agent::Candidate],
+    outcome: &crate::agent::rerank::RerankOutcome,
+) -> usize {
+    let selected_ids: HashSet<i64> = outcome.selected.iter().map(|c| c.id).collect();
+    let filtered_map: HashMap<i64, String> = outcome.filtered.iter().cloned().collect();
+
+    for c in &outcome.selected {
+        conn.execute(
+            "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state)
+             VALUES (?1, ?2, ?3, ?4, 'included')",
+            params![run_id, c.id, c.score, c.detail.to_string()],
+        )
+        .ok();
+    }
+    for (id, reason) in &outcome.filtered {
+        let detail = all_scored
+            .iter()
+            .find(|c| c.id == *id)
+            .map(|c| c.detail.to_string())
+            .unwrap_or_else(|| "{}".to_string());
+        conn.execute(
+            "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
+             VALUES (?1, ?2, 0, ?3, 'filtered', ?4)",
+            params![run_id, id, detail, reason],
+        )
+        .ok();
+    }
+    let mut extra_filtered = 0usize;
+    for c in all_scored {
+        if selected_ids.contains(&c.id) || filtered_map.contains_key(&c.id) {
+            continue;
+        }
+        extra_filtered += 1;
+        conn.execute(
+            "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
+             VALUES (?1, ?2, ?3, ?4, 'filtered', '超出本期条数')",
+            params![run_id, c.id, c.score, c.detail.to_string()],
+        )
+        .ok();
+    }
+    extra_filtered + outcome.filtered.len()
+}
+
+/// 按 score_detail.mergedIds 查出同事件其他信源报道
+fn related_links_for(conn: &Connection, detail: &serde_json::Value) -> Result<Vec<RelatedLink>, String> {
+    let ids: Vec<i64> = detail
+        .get("mergedIds")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = items::get_by_ids(conn, &ids).map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|row| RelatedLink {
+            title: row.title,
+            url: row.url,
+            source: row.source,
+        })
+        .collect())
+}
+
 pub async fn run_task(
     db: &Mutex<Connection>,
     cfg: &LlmConfig,
@@ -107,7 +359,7 @@ pub async fn run_task(
     use crate::agent::planner::{self, PlannerProvider};
     use crate::agent::{emit_progress, step, status};
 
-    let (task, provider_configs, rss_feeds, metas, prefs, prefs_summary) = {
+    let (task, provider_configs, rss_feeds, metas, prefs, prefs_summary, exploration_enabled) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let task = tasks::load_config(&conn, task_id)
             .map_err(|e| format!("读取任务失败: {e}"))?
@@ -116,13 +368,14 @@ pub async fn run_task(
         let feeds = rss::list_enabled(&conn).unwrap_or_default();
         let metas = providers::metas(&conn);
         let prefs = crate::preferences::active_weighted(&conn).unwrap_or_default();
+        let exploration_enabled = crate::settings::brief_exploration_enabled(&conn);
         // 任务级品味规则目前先用全局生效偏好摘要，画像表就绪后替换为个人画像文本
         let prefs_summary = prefs
             .iter()
             .map(|p| format!("{}:{}", p.kind, p.target))
             .collect::<Vec<_>>()
             .join("；");
-        (task, configs, feeds, metas, prefs, prefs_summary)
+        (task, configs, feeds, metas, prefs, prefs_summary, exploration_enabled)
     };
 
     let since = chrono::Utc::now().timestamp() - task.window_days.max(1) * 86400;
@@ -204,49 +457,11 @@ pub async fn run_task(
 
     // Step 2 · 多源并发抓取：每路子查询独立容错，单源全部失败才记入 missing
     emit_progress(app, task_id, step::SEARCH, status::RUNNING, &format!("并发抓取 {} 路子查询", plan.queries.len()));
-    let mut fetched: Vec<NewItem> = Vec::new();
-    let mut source_results: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut join_set = tokio::task::JoinSet::new();
-    for sub in &plan.queries {
-        let source = sub.provider_id.clone();
-        let Some(pcfg) = provider_configs.get(&source).cloned() else {
-            continue;
-        };
-        let domains = if sub.domains.is_empty() {
-            pcfg.domains.clone()
-        } else {
-            sub.domains.clone()
-        };
-        let request = SearchRequest {
-            query: sub.query.clone(),
-            limit: task.max_per_source,
-            since_secs: Some(since),
-            domains,
-            search_db: if pcfg.search_db.is_empty() {
-                None
-            } else {
-                Some(pcfg.search_db.clone())
-            },
-        };
-        let feeds = rss_feeds.clone();
-        join_set.spawn(async move {
-            let result = providers::search(&source, &request, &pcfg, &feeds).await;
-            (source, result)
-        });
-    }
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok((source, Ok(mut list))) => {
-                source_results.entry(source).or_insert((0, 0)).0 += 1;
-                fetched.append(&mut list);
-            }
-            Ok((source, Err(e))) => {
-                crate::logging::warn(&format!("信源 {source} 失败: {e}"));
-                source_results.entry(source).or_insert((0, 0)).1 += 1;
-            }
-            Err(e) => crate::logging::warn(&format!("检索任务异常: {e}")),
-        }
-    }
+    let first_queries: Vec<String> = plan.queries.iter().map(|q| q.query.clone()).collect();
+    let (mut fetched, source_results) = fetch_queries(
+        &plan.queries, &provider_configs, &rss_feeds, since, task.max_per_source,
+    )
+    .await;
     for (source, (ok, fail)) in &source_results {
         if *ok == 0 && *fail > 0 && !missing.contains(source) {
             missing.push(source.clone());
@@ -257,184 +472,129 @@ pub async fn run_task(
     // Step 3 · 跨期去重 + 硬过滤 + 基础规则打分
     emit_progress(app, task_id, step::SEARCH, status::DONE, &format!("并发抓回 {} 条", fetched_count));
     emit_progress(app, task_id, step::DEDUPE, status::RUNNING, "正在跨期去重与基础过滤");
-    let (run_id, mut scored, mut filtered_count) = {
+    let run_id = {
         let conn = db.lock().map_err(|e| e.to_string())?;
-
         conn.execute(
             "INSERT INTO runs (task_id, trigger, status) VALUES (?1, ?2, 'running')",
             params![task_id, trigger],
         )
         .map_err(|e| format!("创建执行记录失败: {e}"))?;
-        let run_id = conn.last_insert_rowid();
-
-        // 入库并取得条目 id（同一批次内多源命中同一条目只保留一次）
-        let mut with_ids: Vec<(NewItem, i64)> = Vec::new();
-        let mut seen_ids: HashSet<i64> = HashSet::new();
-        for item in &fetched {
-            if items::id_by_url_norm(&conn, &item.url_norm)
-                .map_err(|e| e.to_string())?
-                .is_none()
-            {
-                items::insert_many(&conn, std::slice::from_ref(item))
-                    .map_err(|e| format!("入库失败: {e}"))?;
-            }
-            if let Some(id) =
-                items::id_by_url_norm(&conn, &item.url_norm).map_err(|e| e.to_string())?
-            {
-                if seen_ids.insert(id) {
-                    with_ids.push(((*item).clone(), id));
-                }
-            }
-        }
-
-        let mut filtered_count = 0;
-        let mut scored: Vec<crate::agent::Candidate> = Vec::new();
-        for (item, id) in with_ids {
-            // 跨期去重：近 30 天已经进过简报的内容，本轮不再推送
-            if items::pushed_within_days(&conn, &item.url_norm, &item.title_fp, DEDUP_DAYS)
-                .map_err(|e| format!("检查历史推送失败: {e}"))?
-            {
-                filtered_count += 1;
-                conn.execute(
-                    "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
-                     VALUES (?1, ?2, 0, '{}', 'filtered', ?3)",
-                    params![run_id, id, "近30天已推送，自动去重"],
-                )
-                .ok();
-                continue;
-            }
-
-            if let Some(reason) = filter_reason(&item, &task.blocks) {
-                filtered_count += 1;
-                conn.execute(
-                    "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
-                     VALUES (?1, ?2, 0, '{}', 'filtered', ?3)",
-                    params![run_id, id, reason],
-                )
-                .ok();
-                continue;
-            }
-            let (score, detail) = score_item(&item, &task.keywords, &prefs);
-            scored.push(crate::agent::Candidate {
-                item,
-                id,
-                score,
-                detail,
-                enriched_text: None,
-            });
-        }
-        scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        (run_id, scored, filtered_count)
+        conn.last_insert_rowid()
+    };
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    let (mut scored, mut filtered_count) = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        ingest_and_score(&conn, run_id, &task, &prefs, &fetched, &mut seen_ids)?
     };
     emit_progress(app, task_id, step::DEDUPE, status::DONE, &format!("去重与基础过滤后剩 {} 条候选", scored.len()));
 
     // Step 4 · Agent 自主网页正文补抓（并发，失败只跳过不中断）
-    let enrich_indices = planner::pick_enrichment_candidates(&scored, 3);
-    if !enrich_indices.is_empty() {
-        let target = enrich_indices.len();
-        emit_progress(app, task_id, step::FETCH, status::RUNNING, &format!("正在自主抓取 {target} 篇原文补充细节"));
-        let mut fetch_set = tokio::task::JoinSet::new();
-        for index in enrich_indices {
-            let url = scored[index].item.url.clone();
-            fetch_set.spawn(async move {
-                let result = crate::tools::web_fetch::fetch_webpage(&url, 1500).await;
-                (index, result)
-            });
-        }
-        let mut enriched = 0;
-        let mut failed = 0;
-        while let Some(joined) = fetch_set.join_next().await {
-            match joined {
-                Ok((index, Ok(page))) if !page.text.trim().is_empty() => {
-                    scored[index].detail["webFetched"] = serde_json::json!(true);
-                    scored[index].enriched_text = Some(page.text);
-                    enriched += 1;
-                }
-                Ok((_index, Ok(_page))) => {
-                    crate::logging::warn("自主抓取返回空正文，保留原摘要");
-                    failed += 1;
-                }
-                Ok((_index, Err(e))) => {
-                    crate::logging::warn(&format!("自主抓取原文失败: {e}，保留原摘要"));
-                    failed += 1;
-                }
-                Err(e) => {
-                    crate::logging::warn(&format!("自主抓取任务异常: {e}"));
-                    failed += 1;
+    enrich_candidates(&mut scored, app, task_id).await;
+
+    // Step 5 · LLM 批量语义审校 + 跨源合并重排
+    emit_progress(app, task_id, step::RERANK, status::RUNNING, "正在语义审校与跨源合并重排");
+    let top_n = 20.min(scored.len());
+    let batch: Vec<crate::agent::Candidate> = scored[..top_n].to_vec();
+    let (mut outcome, rerank_degraded) = if batch.is_empty() {
+        (
+            crate::agent::rerank::RerankOutcome {
+                selected: Vec::new(),
+                filtered: Vec::new(),
+                degraded: false,
+            },
+            false,
+        )
+    } else {
+        crate::agent::rerank::rerank_candidates(
+            cfg, &task, &prefs_summary, &batch, exploration_enabled,
+        )
+        .await
+    };
+    if rerank_degraded {
+        emit_progress(app, task_id, step::RERANK, status::WARN, "语义重排不可用，已降级为规则排序");
+    } else {
+        emit_progress(app, task_id, step::RERANK, status::DONE,
+            &format!("语义审校完成：入选 {} 条，淘汰 {} 条", outcome.selected.len(), outcome.filtered.len()));
+    }
+    {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        filtered_count += write_rerank_run_items(&conn, run_id, &scored, &outcome);
+    }
+    let mut selected: Vec<crate::agent::Candidate> = outcome.selected.clone();
+
+    // Step 6 · 自我反思补搜：入选过少且非全源故障时才触发，最多 1 轮
+    let all_sources_failed = !available.is_empty()
+        && available.iter().all(|p| missing.contains(&p.id));
+    if selected.len() < 2 && !all_sources_failed && !available.is_empty() {
+        emit_progress(app, task_id, step::REFLECT, status::RUNNING,
+            "首轮有效情报偏少，Agent 正在反思放宽策略补搜（最多 1 轮）");
+        let situation = format!(
+            "首轮并行检索 {} 路、抓回 {} 条，去重过滤与语义审校后仅 {} 条入选，内容偏少或大多重复",
+            first_queries.len(), fetched_count, selected.len()
+        );
+        let reflect = crate::agent::rerank::reflect_queries(
+            cfg, &task, &first_queries, &situation, &available,
+        )
+        .await;
+        if let Some(reflect_queries) = reflect {
+            // 时间窗放宽到 2 倍，最长 30 天
+            let reflect_days = (task.window_days.max(1) * 2).min(30);
+            let reflect_since = chrono::Utc::now().timestamp() - reflect_days * 86400;
+            let reflect_subqueries: Vec<SubQuery> = reflect_queries
+                .iter()
+                .map(|q| SubQuery {
+                    provider_id: q.provider_id.clone(),
+                    query: q.query.clone(),
+                    domains: Vec::new(),
+                    reason: q.reason.clone(),
+                })
+                .collect();
+            let (fetched2, results2) = fetch_queries(
+                &reflect_subqueries, &provider_configs, &rss_feeds, reflect_since, task.max_per_source,
+            )
+            .await;
+            for (source, (ok, fail)) in &results2 {
+                if *ok == 0 && *fail > 0 && !missing.contains(source) {
+                    missing.push(source.clone());
                 }
             }
-        }
-        if enriched == 0 {
-            emit_progress(app, task_id, step::FETCH, status::WARN, &format!("自主抓取 {target} 篇原文全部失败，已回退原摘要"));
-        } else if failed > 0 {
-            emit_progress(app, task_id, step::FETCH, status::DONE, &format!("已抓取 {enriched} 篇原文，{failed} 篇失败已回退原摘要"));
+            let (scored2, filtered2) = {
+                let conn = db.lock().map_err(|e| e.to_string())?;
+                ingest_and_score(&conn, run_id, &task, &prefs, &fetched2, &mut seen_ids)?
+            };
+            filtered_count += filtered2;
+            let mut scored2 = scored2;
+            enrich_candidates(&mut scored2, app, task_id).await;
+
+            // 合并候选：第一轮已入选的 0/1 条 + 第二轮新候选（seen_ids 已排除第一轮出现过的 id）
+            let first_kept: Vec<crate::agent::Candidate> = selected.clone();
+            let first_kept_ids: HashSet<i64> = first_kept.iter().map(|c| c.id).collect();
+            let mut combined: Vec<crate::agent::Candidate> = first_kept;
+            for c in scored2 {
+                if !first_kept_ids.contains(&c.id) {
+                    combined.push(c);
+                }
+            }
+            combined.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+
+            if !combined.is_empty() {
+                let batch2: Vec<crate::agent::Candidate> = combined[..20.min(combined.len())].to_vec();
+                let (outcome2, _) = crate::agent::rerank::rerank_candidates(
+                    cfg, &task, &prefs_summary, &batch2, exploration_enabled,
+                )
+                .await;
+                {
+                    let conn = db.lock().map_err(|e| e.to_string())?;
+                    filtered_count += write_rerank_run_items(&conn, run_id, &combined, &outcome2);
+                }
+                selected = outcome2.selected;
+            }
+            emit_progress(app, task_id, step::REFLECT, status::DONE,
+                &format!("反思补搜完成：最终入选 {} 条", selected.len()));
         } else {
-            emit_progress(app, task_id, step::FETCH, status::DONE, &format!("已自主抓取 {enriched} 篇原文补充细节"));
+            emit_progress(app, task_id, step::REFLECT, status::DONE, "反思未产出有效新查询，沿用首轮结果");
         }
     }
-
-    // Step 5 · 精选入选（规则排序 + 探索位）
-    emit_progress(app, task_id, step::RERANK, status::RUNNING, "正在精选本期条目");
-    let selected: Vec<crate::agent::Candidate> = {
-        let conn = db.lock().map_err(|e| e.to_string())?;
-
-        let total_keep = 8.min(scored.len());
-        let base_keep = if scored.len() > 3 {
-            total_keep.saturating_sub(1)
-        } else {
-            total_keep
-        };
-        let mut keep_flags = vec![false; scored.len()];
-        for flag in keep_flags.iter_mut().take(base_keep) {
-            *flag = true;
-        }
-
-        // 探索位：优先选不含检索词但排序靠前的条目，避免信息茧房
-        let mut explore_index = None;
-        for index in base_keep..scored.len() {
-            let title_hits = scored[index]
-                .detail
-                .get("titleHits")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            if title_hits == 0 {
-                explore_index = Some(index);
-                break;
-            }
-        }
-        if let Some(index) = explore_index {
-            keep_flags[index] = true;
-        } else if base_keep < scored.len() {
-            keep_flags[base_keep] = true;
-        }
-
-        let mut selected: Vec<crate::agent::Candidate> = Vec::new();
-        for (index, mut candidate) in scored.into_iter().enumerate() {
-            let score = candidate.score;
-            let detail = candidate.detail.clone();
-            if keep_flags[index] {
-                if Some(index) == explore_index {
-                    candidate.detail["exploration"] = serde_json::json!(true);
-                }
-                conn.execute(
-                    "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state)
-                     VALUES (?1, ?2, ?3, ?4, 'included')",
-                    params![run_id, candidate.id, score, candidate.detail.to_string()],
-                )
-                .ok();
-                selected.push(candidate);
-            } else {
-                filtered_count += 1;
-                conn.execute(
-                    "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
-                     VALUES (?1, ?2, ?3, ?4, 'filtered', '超出本期条数')",
-                    params![run_id, candidate.id, score, detail.to_string()],
-                )
-                .ok();
-            }
-        }
-        selected
-    };
     emit_progress(app, task_id, step::RERANK, status::DONE, &format!("精选 {} 条进入简报", selected.len()));
 
     let (digest, degraded) = if selected.is_empty() {
@@ -459,6 +619,9 @@ pub async fn run_task(
                     "snippet": candidate.brief_snippet(),
                     "source": candidate.item.source,
                     "publishedAt": candidate.item.published_at,
+                    "eventGroup": candidate.detail.get("eventGroup").cloned().unwrap_or(serde_json::Value::Null),
+                    "recommendReason": candidate.detail.get("recommendReason").cloned().unwrap_or(serde_json::Value::Null),
+                    "webFetched": candidate.detail.get("webFetched").cloned().unwrap_or(serde_json::Value::Bool(false)),
                 }))
                 .collect::<Vec<_>>()
         );
@@ -536,6 +699,11 @@ pub async fn run_task(
                     .iter()
                     .filter_map(|ref_item| {
                         let row = by_id.get(&ref_item.id)?;
+                        let detail = details
+                            .get(&row.id)
+                            .cloned()
+                            .unwrap_or(serde_json::json!({}));
+                        let related_links = related_links_for(&conn, &detail).unwrap_or_default();
                         Some(BriefItemView {
                             id: row.id,
                             title: row.title.clone(),
@@ -544,10 +712,8 @@ pub async fn run_task(
                             published_at: row.published_at.clone(),
                             summary: ref_item.summary.clone(),
                             relation: ref_item.relation.clone(),
-                            score_detail: details
-                                .get(&row.id)
-                                .cloned()
-                                .unwrap_or(serde_json::json!({})),
+                            score_detail: detail,
+                            related_links,
                         })
                     })
                     .collect(),
@@ -803,6 +969,11 @@ fn build_brief_view(
                 .iter()
                 .filter_map(|ref_item| {
                     let row = by_id.get(&ref_item.id)?;
+                    let detail = details
+                        .get(&row.id)
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    let related_links = related_links_for(conn, &detail).unwrap_or_default();
                     Some(BriefItemView {
                         id: row.id,
                         title: row.title.clone(),
@@ -811,10 +982,8 @@ fn build_brief_view(
                         published_at: row.published_at.clone(),
                         summary: ref_item.summary.clone(),
                         relation: ref_item.relation.clone(),
-                        score_detail: details
-                            .get(&row.id)
-                            .cloned()
-                            .unwrap_or_else(|| serde_json::json!({})),
+                        score_detail: detail,
+                        related_links,
                     })
                 })
                 .collect(),
@@ -843,6 +1012,11 @@ fn build_brief_view(
             .iter()
             .filter_map(|item_id| {
                 let row = restored_map.get(item_id)?;
+                let detail = details
+                    .get(&row.id)
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let related_links = related_links_for(conn, &detail).unwrap_or_default();
                 Some(BriefItemView {
                     id: row.id,
                     title: row.title.clone(),
@@ -851,10 +1025,8 @@ fn build_brief_view(
                     published_at: row.published_at.clone(),
                     summary: row.snippet.clone(),
                     relation: "手动恢复到本期".to_string(),
-                    score_detail: details
-                        .get(&row.id)
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!({})),
+                    score_detail: detail,
+                    related_links,
                 })
             })
             .collect::<Vec<_>>();
