@@ -88,7 +88,17 @@ export default function RunProgressPanel({ steps, running }: Props) {
   );
   const rows = STEP_ORDER.map((step, index): { step: RunStep; status: DisplayStatus; detail: string } => {
     const event = byStep.get(step);
-    if (event) return { step, status: event.status, detail: event.detail };
+    if (event) {
+      // 任务中途报错中断、外层已停止运行时，仍停留在 running 的步骤标记为 warn，
+      // 避免转圈动画在中断后一直空转。
+      const status: DisplayStatus =
+        !running && event.status === "running" ? "warn" : event.status;
+      const detail =
+        status === "warn" && event.status === "running"
+          ? `${event.detail}（已中断）`
+          : event.detail;
+      return { step, status, detail };
+    }
     const status: DisplayStatus = index < lastArrivedIndex ? "skipped" : "pending";
     return { step, status, detail: status === "skipped" ? "本轮无需此步骤" : "等待中" };
   });

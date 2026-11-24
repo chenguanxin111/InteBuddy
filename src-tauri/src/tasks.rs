@@ -412,6 +412,7 @@ pub fn set_all_status(conn: &Connection, status: &str) -> rusqlite::Result<usize
 #[derive(Debug, Clone)]
 pub struct TaskConfig {
     pub name: String,
+    pub topics: Vec<String>,
     pub keywords: Vec<String>,
     pub blocks: Vec<String>,
     pub sources: Vec<String>,
@@ -444,6 +445,7 @@ pub fn load_config(conn: &Connection, id: i64) -> rusqlite::Result<Option<TaskCo
 
     Ok(Some(TaskConfig {
         name,
+        topics: draft.topics,
         keywords: draft.keywords,
         blocks: draft.blocks,
         sources: draft.sources,

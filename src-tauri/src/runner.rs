@@ -141,11 +141,8 @@ pub async fn run_task(
             missing.push(source.clone());
             continue;
         }
-        if source == "arxiv" && providers::arxiv::build_query(&task.keywords).is_none() {
-            crate::logging::warn("任务关键词不含英文，跳过 arXiv 检索");
-            missing.push(source.clone());
-            continue;
-        }
+        // arXiv 不在这里提前跳过：即使任务关键词是纯中文，也要交给规划器生成英文检索词；
+        // 只有规划与降级后仍无有效 arXiv 查询时，才在下方记入 missing。
         if matches!(source.as_str(), "zhihu_site" | "zhihu_global" | "tavily" | "exa")
             && pcfg.api_key.trim().is_empty()
         {
@@ -170,13 +167,40 @@ pub async fn run_task(
 
     // Step 1 · 查询策略规划
     emit_progress(app, task_id, step::PLAN, status::RUNNING, "正在规划多路检索策略");
-    let (plan, degraded) =
+    if available.is_empty() {
+        emit_progress(app, task_id, step::PLAN, status::WARN, "任务没有可用的情报源，请检查信源开关与密钥配置");
+    }
+    let (mut plan, degraded) =
         planner::plan_queries(cfg, &task, &available, "", &prefs_summary).await;
+
+    // arXiv 延迟判定：规划与降级后若仍无有效的 arXiv 英文查询，才记入 missing
+    if available.iter().any(|p| p.id == "arxiv")
+        && !plan.queries.iter().any(|q| q.provider_id == "arxiv")
+    {
+        crate::logging::warn("规划后仍无有效的 arXiv 英文检索词，跳过 arXiv 检索");
+        if !missing.iter().any(|s| s == "arxiv") {
+            missing.push("arxiv".to_string());
+        }
+    }
+
     if degraded {
         emit_progress(app, task_id, step::PLAN, status::WARN, "模型规划不可用，已降级为规则拆词检索");
-    } else {
-        emit_progress(app, task_id, step::PLAN, status::DONE, &format!("规划完成：{}", plan.rationale));
+    } else if !available.is_empty() {
+        let sources: Vec<String> = {
+            let mut seen: Vec<String> = Vec::new();
+            for q in &plan.queries {
+                if !seen.contains(&q.provider_id) {
+                    seen.push(q.provider_id.clone());
+                }
+            }
+            seen
+        };
+        emit_progress(app, task_id, step::PLAN, status::DONE,
+            &format!("规划 {} 路检索（{}）：{}", plan.queries.len(), sources.join("、"), plan.rationale));
     }
+
+    // 若规划产出了针对已记入 missing 的源的查询，移除该查询避免无效抓取
+    plan.queries.retain(|q| !missing.contains(&q.provider_id));
 
     // Step 2 · 多源并发抓取：每路子查询独立容错，单源全部失败才记入 missing
     emit_progress(app, task_id, step::SEARCH, status::RUNNING, &format!("并发抓取 {} 路子查询", plan.queries.len()));
@@ -307,7 +331,8 @@ pub async fn run_task(
     // Step 4 · Agent 自主网页正文补抓（并发，失败只跳过不中断）
     let enrich_indices = planner::pick_enrichment_candidates(&scored, 3);
     if !enrich_indices.is_empty() {
-        emit_progress(app, task_id, step::FETCH, status::RUNNING, &format!("正在自主抓取 {} 篇原文补充细节", enrich_indices.len()));
+        let target = enrich_indices.len();
+        emit_progress(app, task_id, step::FETCH, status::RUNNING, &format!("正在自主抓取 {target} 篇原文补充细节"));
         let mut fetch_set = tokio::task::JoinSet::new();
         for index in enrich_indices {
             let url = scored[index].item.url.clone();
@@ -317,14 +342,35 @@ pub async fn run_task(
             });
         }
         let mut enriched = 0;
+        let mut failed = 0;
         while let Some(joined) = fetch_set.join_next().await {
-            if let Ok((index, Ok(page))) = joined {
-                scored[index].detail["webFetched"] = serde_json::json!(true);
-                scored[index].enriched_text = Some(page.text);
-                enriched += 1;
+            match joined {
+                Ok((index, Ok(page))) if !page.text.trim().is_empty() => {
+                    scored[index].detail["webFetched"] = serde_json::json!(true);
+                    scored[index].enriched_text = Some(page.text);
+                    enriched += 1;
+                }
+                Ok((_index, Ok(_page))) => {
+                    crate::logging::warn("自主抓取返回空正文，保留原摘要");
+                    failed += 1;
+                }
+                Ok((_index, Err(e))) => {
+                    crate::logging::warn(&format!("自主抓取原文失败: {e}，保留原摘要"));
+                    failed += 1;
+                }
+                Err(e) => {
+                    crate::logging::warn(&format!("自主抓取任务异常: {e}"));
+                    failed += 1;
+                }
             }
         }
-        emit_progress(app, task_id, step::FETCH, status::DONE, &format!("已自主抓取 {enriched} 篇原文补充细节"));
+        if enriched == 0 {
+            emit_progress(app, task_id, step::FETCH, status::WARN, &format!("自主抓取 {target} 篇原文全部失败，已回退原摘要"));
+        } else if failed > 0 {
+            emit_progress(app, task_id, step::FETCH, status::DONE, &format!("已抓取 {enriched} 篇原文，{failed} 篇失败已回退原摘要"));
+        } else {
+            emit_progress(app, task_id, step::FETCH, status::DONE, &format!("已自主抓取 {enriched} 篇原文补充细节"));
+        }
     }
 
     // Step 5 · 精选入选（规则排序 + 探索位）
