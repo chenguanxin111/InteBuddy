@@ -134,8 +134,11 @@ pub fn parse_docx(bytes: &[u8]) -> Result<ParsedDocument, String> {
     Ok(ParsedDocument::from_lines(extract_docx_text(&xml)))
 }
 
-/// 从 OOXML document.xml 提取文本：
-/// <w:p> 为段落边界，<w:tab/> 转制表符，<w:t> 为文本节点；表格单元格 <w:tc> 也按段落处理。
+/// 从 OOXML document.xml 提取文本，按语义组织为「一行一条赛事」：
+/// - 表格行 <w:tr>：把同一行内各单元格 <w:tc> 的文字用制表符拼接成一整行再输出，
+///   避免把同一赛事的名称/级别/主办方拆成多行、分片时被撕裂。
+/// - 非表格正文 <w:p>：每个段落照常输出为一行。
+/// - <w:t> 为文本节点，<w:tab/> 转制表符，<w:br/> 在单元格内视为空格（不拆行）。
 pub fn extract_docx_text(xml: &str) -> Vec<String> {
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
@@ -143,47 +146,88 @@ pub fn extract_docx_text(xml: &str) -> Vec<String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
+
+    // 表格状态
+    let mut table_depth: usize = 0;    // 当前是否在表格内（嵌套表格计数）
+    let mut in_row = false;            // 是否在 <w:tr> 内
+    let mut row_cells: Vec<String> = Vec::new(); // 当前行的单元格文本
+    let mut cell = String::new();      // 当前单元格/段落累积文本
     let mut in_text = false;
-    // WPS/Word 的段落标签为 w:p（含 w:pPr 等属性），用本地名判断
+
+    fn flush_line(buf: &mut String, out: &mut Vec<String>) {
+        let line = buf.trim().to_string();
+        if !line.is_empty() {
+            out.push(line);
+        }
+        buf.clear();
+    }
+
+    // 本地名工具
+    fn local_name(e: &quick_xml::events::BytesStart<'_>) -> String {
+        let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+        raw.rsplit(':').next().unwrap_or(&raw).to_string()
+    }
+    fn local_name_end(e: &quick_xml::events::BytesEnd<'_>) -> String {
+        let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+        raw.rsplit(':').next().unwrap_or(&raw).to_string()
+    }
+
     loop {
         match reader.read_event() {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                let name = e.name();
-                let local = String::from_utf8_lossy(name.as_ref()).to_string();
-                let local = local.rsplit(':').next().unwrap_or(&local).to_string();
-                match local.as_str() {
-                    "t" => in_text = true,
-                    "tab" => current.push('\t'),
-                    "br" | "cr" => {
-                        let line = current.trim().to_string();
-                        if !line.is_empty() {
-                            lines.push(line);
-                        }
-                        current.clear();
+            Ok(Event::Start(ref e)) => {
+                match local_name(e).as_str() {
+                    "tbl" => table_depth += 1,
+                    "tr" => {
+                        in_row = true;
+                        row_cells.clear();
                     }
+                    "tc" => cell.clear(),
+                    "t" => in_text = true,
+                    "tab" => cell.push('\t'),
+                    "br" | "cr" => cell.push(' '),
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                match local_name(e).as_str() {
+                    "t" => {} // 空文本节点
+                    "tab" => cell.push('\t'),
+                    "br" | "cr" => cell.push(' '),
                     _ => {}
                 }
             }
             Ok(Event::End(ref e)) => {
-                let name = e.name();
-                let raw = String::from_utf8_lossy(name.as_ref()).to_string();
-                let local = raw.rsplit(':').next().unwrap_or(&raw).to_string();
-                match local.as_str() {
+                match local_name_end(e).as_str() {
                     "t" => in_text = false,
-                    "p" | "tc" => {
-                        let line = current.trim().to_string();
-                        if !line.is_empty() {
-                            lines.push(line);
+                    "tc" => {
+                        let text = cell.trim().to_string();
+                        row_cells.push(text);
+                        cell.clear();
+                    }
+                    "tr" => {
+                        // 同一行单元格拼成一行输出；保留空单元格以维持列对齐
+                        let line = row_cells.join("\t");
+                        if !line.trim().is_empty() {
+                            lines.push(line.trim_end().to_string());
                         }
-                        current.clear();
+                        row_cells.clear();
+                        in_row = false;
+                    }
+                    "tbl" => {
+                        table_depth = table_depth.saturating_sub(1);
+                    }
+                    "p" => {
+                        // 仅非表格段落按行输出；表格内段落由 tc/tr 负责
+                        if table_depth == 0 && !in_row {
+                            flush_line(&mut cell, &mut lines);
+                        }
                     }
                     _ => {}
                 }
             }
             Ok(Event::Text(e)) => {
                 if in_text {
-                    current.push_str(&e.unescape().unwrap_or_default());
+                    cell.push_str(&e.unescape().unwrap_or_default());
                 }
             }
             Ok(Event::Eof) => break,
@@ -191,10 +235,7 @@ pub fn extract_docx_text(xml: &str) -> Vec<String> {
             _ => {}
         }
     }
-    let tail = current.trim().to_string();
-    if !tail.is_empty() {
-        lines.push(tail);
-    }
+    flush_line(&mut cell, &mut lines);
     lines
 }
 
@@ -248,7 +289,25 @@ mod tests {
 </w:tr></w:tbl>
 </w:body></w:document>"#;
         let lines = extract_docx_text(xml);
-        assert_eq!(lines, vec!["竞赛名单", "蓝桥杯", "国家级"]);
+        // 非表格段落单独一行；表格同一行单元格用制表符拼成完整一行
+        assert_eq!(lines, vec!["竞赛名单", "蓝桥杯\t国家级"]);
+    }
+
+    #[test]
+    fn extract_docx_keeps_table_row_together() {
+        let xml = r#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:tbl>
+<w:tr><w:tc><w:p><w:r><w:t>名称</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>级别</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>主办方</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:p><w:r><w:t>挑战杯</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>国家级A类</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>共青团中央</w:t></w:r></w:p></w:tc></w:tr>
+</w:tbl>
+<w:p><w:r><w:t>备注说明</w:t></w:r></w:p>
+</w:body></w:document>"#;
+        let lines = extract_docx_text(xml);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "名称\t级别\t主办方");
+        assert_eq!(lines[1], "挑战杯\t国家级A类\t共青团中央");
+        assert_eq!(lines[2], "备注说明");
     }
 
     #[test]

@@ -20,15 +20,64 @@ const EXTRACT_SYSTEM: &str = r#"你是赛事清单结构化助手。输入是一
 4. triageReason 用一句简短中文说明为何给这个分级，须结合个人背景。
 5. 严禁编造输入中不存在的赛事；只输出 JSON，不要解释或代码块标记。"#;
 
-const REFINE_SYSTEM: &str = r#"你在帮用户微调一份赛事追踪清单草稿。输入包含当前精简条目列表（索引、名称、类别、当前分级、理由）与用户最新一句话。
+const REFINE_SYSTEM: &str = r#"你在帮用户微调一份赛事追踪清单草稿。输入包含：用户画像、上传文件时的背景说明、最近几轮对话历史、当前条目的精简信息（索引、名称、类别、级别、主办方、预计窗口、备注、当前分级、理由）与用户最新一句话。
+你要结合画像和历史准确理解指代（如"刚才提到的那两个"）与条件（如"国家级赛事""上半年报名的"）。
 只输出 JSON：
-{"reply":"一句中文回复","updates":[{"index":0,"priority":"P0","triageReason":"新理由"}],"removeIndices":[2]}
+{"reply":"一句中文回复，自然说明改了什么","updates":[{"index":0,"priority":"P0","triageReason":"新理由","notes":"可选新备注","estimatedWindow":"可选新窗口"}],"removeIndices":[2]}
 
 规则：
-1. 若用户只是提问/探讨（如"为什么把蓝桥杯标成P1"），reply 正常回答，updates 与 removeIndices 必须为空数组。
-2. 若用户要求调整分级或删除条目，updates 只列需要改动的条目索引与新分级；removeIndices 只列要删除的索引。绝对不要输出所有条目。
-3. index 必须来自输入条目，禁止编造；priority 只能是 P0/P1/P2。
-4. 只输出 JSON，不要解释或代码块标记。"#;
+1. 若用户只是提问/探讨（如"为什么把蓝桥杯标成P1""结合我的专业为什么这个是P1"），reply 正常回答，updates 与 removeIndices 必须为空数组。
+2. 若用户要求调整分级、备注、时间窗或删除条目，updates 只列需要改动的条目索引及要改的字段（不需要改的字段省略）；removeIndices 只列要删除的索引。绝对不要输出所有条目。
+3. index 必须来自输入条目，禁止编造；priority 只能是 P0/P1/P2；notes 与 estimatedWindow 可选。
+4. reply 里用一句话说明本次改动（如"已把国家级赛事提到 P0，移除 1 项"），纯探讨时正常作答即可。
+5. 只输出 JSON，不要解释或代码块标记。"#;
+
+/// 严格校验模型返回的补丁：过滤越界 index、非法分级（忽略整条），可选字段仅在合法时保留。
+/// 供单测与 refine_watchlist_draft 调用，确保脏数据不污染前端状态。
+pub fn validate_refine_result(raw: RefineResult, item_count: usize) -> RefineResult {
+    let mut updates: Vec<DraftUpdate> = Vec::new();
+    let mut used = std::collections::HashSet::new();
+    for u in raw.updates {
+        if u.index >= item_count {
+            crate::logging::warn(&format!("微调补丁 index {} 越界（共 {item_count} 项），已忽略", u.index));
+            continue;
+        }
+        // 分级可选：填了就必须是合法值，非法则整条忽略；不填表示只改备注/窗口/理由
+        let priority = match u.priority {
+            Some(p) => {
+                let p = p.trim().to_uppercase();
+                if !matches!(p.as_str(), "P0" | "P1" | "P2") {
+                    crate::logging::warn(&format!("微调补丁 index {} 分级非法「{p}」，已忽略该条", u.index));
+                    continue;
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        if !used.insert(u.index) {
+            continue;
+        }
+        updates.push(DraftUpdate {
+            index: u.index,
+            priority,
+            triage_reason: u.triage_reason.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            notes: u.notes.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            estimated_window: u.estimated_window.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        });
+    }
+    let mut remove_indices: Vec<usize> = raw
+        .remove_indices
+        .into_iter()
+        .filter(|i| *i < item_count)
+        .collect();
+    remove_indices.sort_unstable();
+    remove_indices.dedup();
+    RefineResult {
+        reply: raw.reply,
+        updates,
+        remove_indices,
+    }
+}
 
 // ---------- JSON 容错解析 ----------
 
@@ -117,11 +166,14 @@ pub fn parse_refine_json(content: &str) -> RefineResult {
             arr.iter()
                 .filter_map(|u| {
                     let index = u.get("index").and_then(|x| x.as_u64())? as usize;
-                    let priority = normalize_priority(&as_string(u.get("priority")));
+                    // 保留原始值交 validate_refine_result 严格校验；缺失为 None（只改其它字段）
+                    let priority = optional_string(u.get("priority")).map(|s| s.to_uppercase());
                     Some(DraftUpdate {
                         index,
                         priority,
                         triage_reason: optional_string(u.get("triageReason")),
+                        notes: optional_string(u.get("notes")),
+                        estimated_window: optional_string(u.get("estimatedWindow")),
                     })
                 })
                 .collect()
@@ -227,49 +279,59 @@ where
     (all, ok, failed)
 }
 
-/// 异步分块抽取：小并发（2）调用 DeepSeek，顺序汇总保证稳定顺序
+/// 抽取并发上限：避免大表格一次性把所有分片打进接口触发限流
+pub const EXTRACT_CONCURRENCY: usize = 2;
+
+/// 异步分块抽取：真正限制并发数为 2（Semaphore 控制），顺序汇总保证稳定顺序。
+/// 所有批次都失败时返回明确错误，避免静默产出 0 项空草稿卡。
 pub async fn extract_async(
     cfg: &crate::settings::LlmConfig,
     lines: &[String],
     background: &str,
-) -> (Vec<PreviewItem>, usize, usize) {
+) -> Result<(Vec<PreviewItem>, usize, usize), String> {
     let chunks = chunk_lines(lines);
-    let mut results: Vec<Option<String>> = Vec::with_capacity(chunks.len());
-    // 简单两路并发：用 JoinSet 保序收集
+    if chunks.is_empty() {
+        return Err("没有可解析的文本内容".to_string());
+    }
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(EXTRACT_CONCURRENCY));
     let mut set = tokio::task::JoinSet::new();
     for (idx, chunk) in chunks.iter().enumerate() {
         let cfg = cfg.clone();
         let bg = background.to_string();
         let content = chunk.clone();
+        let permit = semaphore.clone();
         set.spawn(async move {
+            // 获取信号量许可后才发起请求，同时最多 EXTRACT_CONCURRENCY 个在飞
+            let _guard = permit.acquire_owned().await.map_err(|e| e.to_string())?;
             let user = serde_json::json!({ "background": bg, "content": content }).to_string();
             let out = crate::llm::json_completion(&cfg, EXTRACT_SYSTEM, &user).await;
-            (idx, out)
+            Ok::<_, String>((idx, out))
         });
     }
     let mut buffer: Vec<(usize, Option<String>)> = Vec::new();
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((idx, Ok(content))) => buffer.push((idx, Some(content))),
-            Ok((idx, Err(e))) => {
+            Ok(Ok((idx, Ok(content)))) => buffer.push((idx, Some(content))),
+            Ok(Ok((idx, Err(e)))) => {
                 crate::logging::warn(&format!("抽取批次 {idx} 调用失败：{e}"));
                 buffer.push((idx, None));
             }
+            Ok(Err(e)) => crate::logging::warn(&format!("抽取任务许可获取失败：{e}")),
             Err(e) => crate::logging::warn(&format!("抽取任务异常：{e}")),
         }
     }
     buffer.sort_by_key(|(idx, _)| *idx);
-    results.extend(buffer.into_iter().map(|(_, content)| content));
 
     let mut all = Vec::new();
     let mut ok = 0;
     let mut failed = 0;
-    for content in results {
+    for (idx, content) in buffer {
         match content {
             Some(text) => {
                 let items = parse_extract_json(&text);
                 if items.is_empty() {
                     failed += 1;
+                    crate::logging::warn(&format!("抽取批次 {idx} 解析出 0 项，视为失败"));
                 } else {
                     ok += 1;
                     all.extend(items);
@@ -278,35 +340,66 @@ pub async fn extract_async(
             None => failed += 1,
         }
     }
-    (all, ok, failed)
+    if ok == 0 {
+        return Err(format!("全部 {failed} 个批次均抽取失败，未得到任何赛事条目；请检查模型配置或换一份清单再试"));
+    }
+    Ok((all, ok, failed))
 }
 
-/// 异步草稿微调
+/// 异步草稿微调：带上用户画像、背景说明、最近对话历史与条目完整字段。
+/// 返回经过严格校验的局部补丁（越界/非法分级已过滤）。
 pub async fn refine_async(
     cfg: &crate::settings::LlmConfig,
     draft: &[super::PreviewItem],
     user_text: &str,
+    history: &[super::ChatTurn],
+    background: &str,
+    profile_hint: &str,
 ) -> Result<RefineResult, String> {
-    let brief: Vec<Value> = draft
+    // 条目精简但保留全部关键字段；为空的省略以省 token
+    let items: Vec<Value> = draft
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "index": i,
                 "name": item.name,
-                "category": item.category,
                 "priority": item.priority,
-                "triageReason": item.triage_reason,
-            })
+            });
+            // 只放非空的补充字段
+            macro_rules! put_if {
+                ($key:expr, $val:expr) => {
+                    if let Some(v) = $val {
+                        if !v.trim().is_empty() {
+                            obj[$key] = Value::String(v.trim().to_string());
+                        }
+                    }
+                };
+            }
+            put_if!("category", item.category.as_ref());
+            put_if!("level", item.level.as_ref());
+            put_if!("organizer", item.organizer.as_ref());
+            put_if!("estimatedWindow", item.estimated_window.as_ref());
+            put_if!("notes", item.notes.as_ref());
+            put_if!("triageReason", item.triage_reason.as_ref());
+            obj
         })
         .collect();
+    let history_value: Vec<Value> = history
+        .iter()
+        .map(|turn| serde_json::json!({ "role": turn.role, "text": turn.text }))
+        .collect();
     let user = serde_json::json!({
-        "items": brief,
+        "profile": profile_hint,
+        "background": background,
+        "history": history_value,
+        "items": items,
         "userMessage": user_text,
     })
     .to_string();
     let content = crate::llm::json_completion(cfg, REFINE_SYSTEM, &user).await?;
-    Ok(parse_refine_json(&content))
+    let parsed = parse_refine_json(&content);
+    Ok(validate_refine_result(parsed, draft.len()))
 }
 
 #[cfg(test)]
@@ -384,12 +477,44 @@ mod tests {
         assert_eq!(r.reply, "已调整");
         assert_eq!(r.updates.len(), 1);
         assert_eq!(r.updates[0].index, 1);
-        assert_eq!(r.updates[0].priority, "P0");
+        assert_eq!(r.updates[0].priority.as_deref(), Some("P0"));
         assert_eq!(r.remove_indices, vec![3]);
 
         let question = r#"{"reply":"因为与你背景匹配度一般","updates":[],"removeIndices":[]}"#;
         let r2 = parse_refine_json(question);
         assert!(r2.updates.is_empty());
         assert!(r2.remove_indices.is_empty());
+    }
+
+    #[test]
+    fn parse_refine_reads_optional_fields() {
+        let raw = r#"{"reply":"改好了","updates":[{"index":0,"priority":"P2","notes":"改成区级","estimatedWindow":"每年9月"}]}"#;
+        let r = parse_refine_json(raw);
+        assert_eq!(r.updates[0].notes.as_deref(), Some("改成区级"));
+        assert_eq!(r.updates[0].estimated_window.as_deref(), Some("每年9月"));
+    }
+
+    #[test]
+    fn validate_refine_filters_bad_index_priority_and_optional_fields() {
+        let raw = RefineResult {
+            reply: "done".to_string(),
+            updates: vec![
+                DraftUpdate { index: 0, priority: Some("p0".to_string()), triage_reason: None, notes: None, estimated_window: None },
+                DraftUpdate { index: 9, priority: Some("P0".to_string()), triage_reason: None, notes: None, estimated_window: None }, // 越界
+                DraftUpdate { index: 1, priority: Some("P9".to_string()), triage_reason: None, notes: None, estimated_window: None }, // 非法
+                DraftUpdate { index: 2, priority: Some(" P1 ".to_string()), triage_reason: Some("  ".to_string()), notes: Some("备注".to_string()), estimated_window: None },
+                DraftUpdate { index: 2, priority: Some("P2".to_string()), triage_reason: None, notes: None, estimated_window: None }, // 重复 index
+            ],
+            remove_indices: vec![1, 9, 1], // 9 越界，1 重复
+        };
+        let v = validate_refine_result(raw, 3);
+        assert_eq!(v.updates.len(), 2);
+        assert_eq!(v.updates[0].index, 0);
+        assert_eq!(v.updates[0].priority.as_deref(), Some("P0"));
+        assert_eq!(v.updates[1].index, 2);
+        assert_eq!(v.updates[1].priority.as_deref(), Some("P1"));
+        assert_eq!(v.updates[1].notes.as_deref(), Some("备注"));
+        assert!(v.updates[1].triage_reason.is_none());
+        assert_eq!(v.remove_indices, vec![1]);
     }
 }

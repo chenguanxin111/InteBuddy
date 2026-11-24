@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
-import type { ParseWatchlistResult, PreviewItem } from "../types";
+import type { ReactNode } from "react";
+import type { ParseWatchlistResult, PreviewItem, Priority } from "../types";
 import { parseWatchlistInput } from "../api/tauri";
 import { prepareFile } from "../api/fileReader";
 
@@ -13,10 +14,25 @@ type Props = {
   }) => Promise<number>;
 };
 
+function icon(name: "upload" | "paste" | "file" | "close"): ReactNode {
+  const paths: Record<string, ReactNode> = {
+    upload: <><path d="M12 16V4m0 0L7 9m5-5 5 5" /><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3" /></>,
+    paste: <><path d="M9 4h6v3H9z" /><path d="M7 6H5a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1h-2" /><path d="M8 12h8M8 16h5" /></>,
+    file: <><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10Z" /><path d="M13 3v7h7" /></>,
+    close: <path d="M6 6l12 12M18 6 6 18" />,
+  };
+  return (
+    <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      {paths[name]}
+    </svg>
+  );
+}
+
 export default function WatchlistImportModal({ onClose, onImported, onConfirm }: Props) {
   const [name, setName] = useState("");
   const [background, setBackground] = useState("");
   const [pasteText, setPasteText] = useState("");
+  const [tab, setTab] = useState<"file" | "paste">("file");
   const [preview, setPreview] = useState<ParseWatchlistResult | null>(null);
   const [editing, setEditing] = useState<PreviewItem[]>([]);
   const [parsing, setParsing] = useState(false);
@@ -58,7 +74,7 @@ export default function WatchlistImportModal({ onClose, onImported, onConfirm }:
     setParsing(true);
     try {
       const result = await parseWatchlistInput({
-        fileName: "粘贴清单.txt",
+        fileName: name.trim() || "粘贴清单.txt",
         text: pasteText,
         background: background.trim() || null,
       });
@@ -77,6 +93,12 @@ export default function WatchlistImportModal({ onClose, onImported, onConfirm }:
 
   function removeItem(index: number) {
     setEditing((rows) => rows.filter((_, i) => i !== index));
+  }
+
+  function reselect() {
+    setPreview(null);
+    setEditing([]);
+    setSourceFileName(null);
   }
 
   async function confirmImport() {
@@ -112,8 +134,11 @@ export default function WatchlistImportModal({ onClose, onImported, onConfirm }:
 
   return (
     <div className="overlay" onClick={onClose}>
-      <div className="modal wide" onClick={(e) => e.stopPropagation()}>
-        <h2>导入时刻表清单</h2>
+      <div className="modal wide wl-import-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h2>导入时刻表清单</h2>
+          <button className="ghost modal-x" onClick={onClose} title="关闭">{icon("close")}</button>
+        </div>
         <p className="modal-sub">支持 Excel / CSV / PDF / Word / 文本 / 图片，自动结构化并按你的背景预分级。</p>
 
         {error ? <p className="err">{error}</p> : null}
@@ -133,43 +158,55 @@ export default function WatchlistImportModal({ onClose, onImported, onConfirm }:
           </label>
         </div>
 
-        <div
-          className={`wl-dropzone ${dragOver ? "drag-over" : ""}`}
-          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragOver(false);
-            const file = e.dataTransfer.files[0];
-            if (file) void handleFile(file);
-          }}
-          onClick={() => fileRef.current?.click()}
-        >
-          {parsing ? "正在解析文件…" : "拖入文件，或点击选择（单个文件 ≤ 10MB）"}
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".xlsx,.xls,.csv,.md,.txt,.docx,.pdf,.jpg,.jpeg,.png"
-            hidden
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void handleFile(file);
-              e.target.value = "";
-            }}
-          />
+        <div className="wl-tabs">
+          <button className={`wl-tab ${tab === "file" ? "on" : ""}`} onClick={() => setTab("file")}>{icon("upload")} 上传文件</button>
+          <button className={`wl-tab ${tab === "paste" ? "on" : ""}`} onClick={() => setTab("paste")}>{icon("paste")} 粘贴文本</button>
         </div>
 
-        <div className="wl-paste">
-          <textarea
-            value={pasteText}
-            onChange={(e) => setPasteText(e.target.value)}
-            placeholder="也可以直接粘贴一段清单文本，每行一项…"
-            rows={3}
-          />
-          <button onClick={() => void handlePasteParse()} disabled={parsing || !pasteText.trim()}>
-            解析文本
-          </button>
-        </div>
+        {tab === "file" ? (
+          <div
+            className={`wl-dropzone ${dragOver ? "drag-over" : ""}`}
+            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+              const file = e.dataTransfer.files[0];
+              if (file) void handleFile(file);
+            }}
+            onClick={() => fileRef.current?.click()}
+          >
+            <div className="wl-drop-icon">{icon("upload")}</div>
+            <div className="wl-drop-title">拖入文件，或点击选择</div>
+            <div className="wl-drop-sub">支持 xlsx / xls / csv / md / txt / docx / pdf / jpg / png · 单个文件 ≤ 10MB</div>
+            {sourceFileName ? <div className="wl-drop-file">{icon("file")} {sourceFileName}</div> : null}
+            <input
+              ref={fileRef}
+              type="file"
+              hidden
+              accept=".xlsx,.xls,.csv,.md,.txt,.docx,.pdf,.jpg,.jpeg,.png"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleFile(file);
+                e.target.value = "";
+              }}
+            />
+          </div>
+        ) : (
+          <div className="wl-paste">
+            <textarea
+              value={pasteText}
+              onChange={(e) => setPasteText(e.target.value)}
+              placeholder="直接粘贴一段清单文本，每行一项…"
+              rows={6}
+            />
+            <button className="primary" onClick={() => void handlePasteParse()} disabled={parsing || !pasteText.trim()}>
+              {parsing ? "解析中…" : "解析文本"}
+            </button>
+          </div>
+        )}
+
+        {parsing ? <p className="status">正在解析文件…</p> : null}
 
         {preview ? (
           <div className="wl-preview">
@@ -178,6 +215,7 @@ export default function WatchlistImportModal({ onClose, onImported, onConfirm }:
               {preview.batchesFailed > 0 ? `，失败 ${preview.batchesFailed} 批` : ""}
               {preview.usedVision ? "（视觉模型）" : ""} ·
               当前 P0 {counts.P0} / P1 {counts.P1} / P2 {counts.P2}
+              <button className="ghost wl-reselect" onClick={reselect}>重新选择</button>
             </div>
             <div className="wl-table">
               <div className="wl-row wl-head">
@@ -188,8 +226,9 @@ export default function WatchlistImportModal({ onClose, onImported, onConfirm }:
                   <input value={item.name} onChange={(e) => patchItem(index, { name: e.target.value })} />
                   <span className="wl-cell">{item.level ?? "—"}</span>
                   <select
+                    className={`wl-pri-select pri-${item.priority}`}
                     value={item.priority}
-                    onChange={(e) => patchItem(index, { priority: e.target.value as PreviewItem["priority"] })}
+                    onChange={(e) => patchItem(index, { priority: e.target.value as Priority })}
                   >
                     <option value="P0">P0</option>
                     <option value="P1">P1</option>
@@ -204,7 +243,7 @@ export default function WatchlistImportModal({ onClose, onImported, onConfirm }:
         ) : null}
 
         <div className="row">
-          <button onClick={onClose}>取消</button>
+          <button className="ghost" onClick={onClose}>取消</button>
           <button className="primary" onClick={() => void confirmImport()} disabled={saving || editing.length === 0}>
             {saving ? "导入中…" : "确认导入"}
           </button>

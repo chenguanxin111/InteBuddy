@@ -82,12 +82,19 @@ export type ItemDraft = {
   verifiedUrl?: string | null;
 };
 
-export type DraftUpdate = { index: number; priority: Priority; triageReason?: string | null };
+export type DraftUpdate = {
+  index: number;
+  priority?: Priority | null;
+  triageReason?: string | null;
+  notes?: string | null;
+  estimatedWindow?: string | null;
+};
 export type RefineWatchlistResult = {
   reply: string;
   updates: DraftUpdate[];
   removeIndices: number[];
 };
+export type ChatTurn = { role: string; text: string };
 
 export type Item = {
   id: number;
@@ -153,6 +160,8 @@ export type ChatMessage = {
     confirmed?: boolean;
     discarded?: boolean;
   };
+  /** 微调后的变更小标签（挂在助手回复气泡下） */
+  watchlistChange?: { updated: number; removed: number; draftId: number };
 };
 
 export type PlanResult = {

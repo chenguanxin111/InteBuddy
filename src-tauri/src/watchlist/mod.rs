@@ -74,14 +74,30 @@ impl From<PreviewItem> for ItemDraft {
     }
 }
 
+/// 对话历史中的一轮纯文本消息（去掉草稿体，避免 token 爆炸）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTurn {
+    pub role: String,
+    pub text: String,
+}
+
 /// refine_watchlist_draft 的局部修改项
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftUpdate {
     pub index: usize,
-    pub priority: String,
+    /// 可选：新分级；不填表示只改其它字段、保留原分级
+    #[serde(default)]
+    pub priority: Option<String>,
     #[serde(default)]
     pub triage_reason: Option<String>,
+    /// 可选：修改备注
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// 可选：修改预计报名窗口
+    #[serde(default)]
+    pub estimated_window: Option<String>,
 }
 
 /// refine_watchlist_draft 返回：模型回复 + 局部补丁

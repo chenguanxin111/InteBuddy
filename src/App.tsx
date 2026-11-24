@@ -113,6 +113,8 @@ export default function App() {
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [chatContext, setChatContext] = useState<ChatContext[]>([]);
   const [refineTargetId, setRefineTargetId] = useState<number | null>(null);
+  /** 显式追踪计划探讨态：指向当前正在探讨的追踪计划草稿卡消息 id */
+  const [watchlistRefineId, setWatchlistRefineId] = useState<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
 
@@ -347,18 +349,42 @@ export default function App() {
     addContext("task", brief.taskName, content);
   }
 
+  /** 把当前追踪清单带进对话继续问 AI */
+  function addWatchlistContext() {
+    if (!selectedWatchlist) return;
+    const p0 = watchlistItems.filter((item) => item.priority === "P0").slice(0, 20);
+    const content = [
+      `清单：${selectedWatchlist.name}`,
+      `共 ${watchlistItems.length} 项，P0 ${watchlistItems.filter((i) => i.priority === "P0").length} 项`,
+      ...p0.map((item) => `· [P0] ${item.name}${item.level ? `（${item.level}）` : ""}${item.estimatedWindow ? ` · ${item.estimatedWindow}` : ""}`),
+    ].join("\n");
+    addContext("task", `追踪清单 · ${selectedWatchlist.name}`, content);
+  }
+
   /** 对话栏：文件随一句话发送 → 解析并生成追踪计划草稿卡 */
   async function handleFilesAttached(files: import("./api/fileReader").PreparedFile[], text: string) {
     if (sending) return;
     const background = text.trim();
     const labels = files.map((f) => `📎 ${f.fileName}`);
+    // 每次只解析一个清单文件：多传时明确告知，避免静默丢弃后面的文件
+    if (files.length > 1) {
+      setMessages((current) => [
+        ...current,
+        {
+          id: nextId(),
+          role: "assistant",
+          text: `你一次传了 ${files.length} 个文件，本次只解析第一个「${files[0].fileName}」；如需解析其它文件，请逐个上传。`,
+          failed: false,
+        },
+      ]);
+    }
     setMessages((current) => [
       ...current,
       { id: nextId(), role: "user", text: background || "请解析我上传的清单文件", contexts: labels },
     ]);
     setSending(true);
     try {
-      // 取第一个文件解析（多文件时可后续扩展）
+      // 取第一个文件解析（多文件时已在上面明确提示）
       const file = files[0];
       const result = await parseWatchlistInput({
         fileName: file.fileName,
@@ -368,10 +394,11 @@ export default function App() {
         background: background || null,
       });
       const counts = (p: string) => result.items.filter((i) => i.priority === p).length;
+      const draftMessageId = nextId();
       setMessages((current) => [
         ...current,
         {
-          id: nextId(),
+          id: draftMessageId,
           role: "assistant",
           text: `已从「${file.fileName}」解析出 ${result.items.length} 项赛事（P0 ${counts("P0")} / P1 ${counts("P1")} / P2 ${counts("P2")}）。你可以展开预览、调整分级，或直接确认导入。`,
           watchlistDraft: {
@@ -382,6 +409,8 @@ export default function App() {
           },
         },
       ]);
+      // 生成草稿后自动进入探讨态，输入框上方会出现提示条
+      setWatchlistRefineId(draftMessageId);
     } catch (e) {
       setMessages((current) => [
         ...current,
@@ -427,6 +456,40 @@ export default function App() {
     );
   }
 
+  /** 草稿卡标题处直接改清单名称 */
+  function renameWatchlistDraft(messageId: number, name: string) {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setMessages((current) =>
+      current.map((message) =>
+        message.id === messageId && message.watchlistDraft
+          ? { ...message, watchlistDraft: { ...message.watchlistDraft, name: trimmed } }
+          : message
+      )
+    );
+  }
+
+  /** 进入 / 退出探讨态：退出后消息走普通对话流程 */
+  function startWatchlistRefine(messageId: number) {
+    setWatchlistRefineId(messageId);
+    setChatOpen(true);
+    requestAnimationFrame(() => composerRef.current?.focus());
+  }
+  function exitWatchlistRefine() {
+    setWatchlistRefineId(null);
+  }
+
+  /** 组装最近若干轮纯文本对话历史（去掉草稿体），供微调时带上下文 */
+  function watchlistChatHistory(): import("./types").ChatTurn[] {
+    return messages
+      .filter((m) => m.text.trim() && !m.superseded && !m.failed)
+      .slice(-8)
+      .map((m) => ({
+        role: m.role === "user" ? "user" : "assistant",
+        text: m.text.trim().slice(0, 400),
+      }));
+  }
+
   async function confirmWatchlist(message: ChatMessage) {
     const draft = message.watchlistDraft;
     if (!draft || draft.items.length === 0) return;
@@ -453,6 +516,7 @@ export default function App() {
             : m
         )
       );
+      if (watchlistRefineId === message.id) setWatchlistRefineId(null);
       await refreshWatchlists();
       await selectWatchlist(id);
     } catch (e) {
@@ -469,6 +533,14 @@ export default function App() {
       )
     );
     if (refineTargetId === message.id) setRefineTargetId(null);
+    if (watchlistRefineId === message.id) setWatchlistRefineId(null);
+  }
+
+  /** 多轮聊天后一键滚回草稿卡 */
+  function locateDraft(draftId: number) {
+    setExpandedId(draftId);
+    const el = document.getElementById(`wl-draft-${draftId}`);
+    el?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
   async function send() {
@@ -492,14 +564,14 @@ export default function App() {
       refineTargetId != null
         ? messages.find((message) => message.id === refineTargetId && message.draft)
         : undefined;
-    // 追踪计划草稿就在对话里：只要还有未确认/未放弃的草稿，
-    // 下一条文本消息默认就是对它的探讨或微调，无需先点按钮进入“微调模式”。
-    // 显式任务草稿微调（refineTargetId）优先，避免两种草稿互相抢占。
+    // 显式探讨态：只有点过「继续探讨」/刚解析生成草稿，消息才送去微调追踪计划。
+    // 退出探讨后消息走普通对话；任务草稿微调（refineTargetId）优先。
     const activeWatchlist =
-      refineTarget != null || chatContext.length > 0
+      refineTarget != null || chatContext.length > 0 || watchlistRefineId == null
         ? undefined
-        : [...messages].reverse().find(
+        : messages.find(
             (message) =>
+              message.id === watchlistRefineId &&
               message.watchlistDraft &&
               !message.watchlistDraft.confirmed &&
               !message.watchlistDraft.discarded
@@ -508,29 +580,45 @@ export default function App() {
     try {
       if (activeWatchlist && activeWatchlist.watchlistDraft) {
         const draft = activeWatchlist.watchlistDraft;
-        const result = await refineWatchlistDraft(draft.items, text);
-        // 按局部补丁就地更新原草稿卡（绝不重输出整份、不新增卡片）：先应用 updates，再按索引移除
+        // 带上最近对话历史 + 上传时背景，后端再拼 profile.hint，模型能接上多轮指代
+        const result = await refineWatchlistDraft(draft.items, text, watchlistChatHistory(), draft.summary);
+        // 按局部补丁就地更新原草稿卡：先应用 updates，再按索引移除。
+        // priority 缺省表示保留原值；可选字段 notes / estimatedWindow 按需覆盖。
         const patched = draft.items.map((item, index) => {
           const update = result.updates.find((u) => u.index === index);
-          return update
-            ? { ...item, priority: update.priority as PreviewItem["priority"], triageReason: update.triageReason ?? item.triageReason }
-            : item;
+          if (!update) return item;
+          return {
+            ...item,
+            priority: update.priority ?? item.priority,
+            triageReason: update.triageReason ?? item.triageReason,
+            notes: update.notes ?? item.notes,
+            estimatedWindow: update.estimatedWindow ?? item.estimatedWindow,
+          };
         });
         const updatedItems = patched.filter((_, index) => !result.removeIndices.includes(index));
+        const changed = result.updates.length > 0 || result.removeIndices.length > 0;
         setMessages((current) => [
           ...current.map((message) =>
             message.id === activeWatchlist.id && message.watchlistDraft
               ? { ...message, watchlistDraft: { ...message.watchlistDraft, items: updatedItems } }
               : message
           ),
-          // 助手回复单独成一条气泡，草稿卡保持唯一一份
+          // 助手回复单独成一条气泡；有改动才挂变更小标签，纯探讨不打断草稿卡阅读状态
           {
             id: nextId(),
             role: "assistant",
-            text: result.reply || "已按你的要求更新追踪计划草稿。",
+            text: result.reply || (changed ? "已按你的要求更新追踪计划草稿。" : "已记录你的问题。"),
+            ...(changed
+              ? {
+                  watchlistChange: {
+                    updated: result.updates.length,
+                    removed: result.removeIndices.length,
+                    draftId: activeWatchlist.id,
+                  },
+                }
+              : {}),
           },
         ]);
-        setExpandedId(activeWatchlist.id);
       } else if (refineTarget && refineTarget.draft) {
         const updated = await refineDraft(refineTarget.draft, text);
         setMessages((current) => [
@@ -642,6 +730,7 @@ export default function App() {
     ]);
     setExpandedId(null);
     setRefineTargetId(null);
+    setWatchlistRefineId(null);
     setChatContext([]);
     setChatOpen(true);
   }
@@ -773,6 +862,8 @@ export default function App() {
 
   const refineName =
     messages.find((message) => message.id === refineTargetId)?.draft?.name ?? "";
+  const watchlistRefineName =
+    messages.find((message) => message.id === watchlistRefineId)?.watchlistDraft?.name ?? "";
 
   return (
     <div className={`app${viewportWidth < 1000 ? " narrow" : ""}`}>
@@ -853,13 +944,12 @@ export default function App() {
                 })
                 .catch((e) => setBriefError(String(e)));
             }}
-            onAddItem={() => {
-              const name = window.prompt("竞赛名称：");
-              if (!name?.trim()) return;
-              void addWatchlistItem(selectedWatchlist.id, { name: name.trim() })
-                .then(() => selectWatchlist(selectedWatchlist.id))
-                .catch((e) => setBriefError(String(e)));
-            }}
+            onAddItem={(item) =>
+              addWatchlistItem(selectedWatchlist.id, item).then(() =>
+                selectWatchlist(selectedWatchlist.id)
+              )
+            }
+            onAddToChat={addWatchlistContext}
           />
         ) : null}
 
@@ -899,8 +989,14 @@ export default function App() {
           onFilesAttached={(files, text) => void handleFilesAttached(files, text)}
           onPatchWatchlistItem={patchWatchlistItem}
           onRemoveWatchlistItem={removeWatchlistItem}
+          onRenameWatchlistDraft={renameWatchlistDraft}
           onConfirmWatchlist={(message) => void confirmWatchlist(message)}
           onDiscardWatchlist={discardWatchlist}
+          watchlistRefineId={watchlistRefineId}
+          watchlistRefineName={watchlistRefineName}
+          onStartWatchlistRefine={startWatchlistRefine}
+          onExitWatchlistRefine={exitWatchlistRefine}
+          onLocateDraft={locateDraft}
         />
       </main>
 

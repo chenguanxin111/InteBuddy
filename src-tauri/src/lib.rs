@@ -327,7 +327,7 @@ async fn parse_watchlist_input(
     }
     let total_lines = lines.len();
     let (items, batches_ok, batches_failed) =
-        watchlist::extract::extract_async(&cfg, &lines, &effective_bg).await;
+        watchlist::extract::extract_async(&cfg, &lines, &effective_bg).await?;
     Ok(watchlist::ParseResult {
         items,
         batches_ok,
@@ -436,21 +436,39 @@ fn delete_watchlist_item(state: State<'_, AppState>, item_id: i64) -> Result<(),
     watchlist::store::delete_item(&conn, item_id).map_err(|e| e.to_string())
 }
 
-/// 草稿微调：只返回局部补丁，绝不重输出整份草稿
+/// 草稿微调：带完整上下文（画像 + 上传背景 + 最近对话），只返回严格校验后的局部补丁
 #[tauri::command]
 async fn refine_watchlist_draft(
     state: State<'_, AppState>,
     draft: Vec<watchlist::PreviewItem>,
     user_message: String,
+    history: Option<Vec<watchlist::ChatTurn>>,
+    background: Option<String>,
 ) -> Result<watchlist::RefineResult, String> {
-    let cfg = {
+    let (cfg, profile_hint) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        settings::load_llm(&conn)
+        (settings::load_llm(&conn), settings::profile_hint(&conn))
     };
     if cfg.api_key.trim().is_empty() {
         return Err("未配置模型 API Key".to_string());
     }
-    watchlist::extract::refine_async(&cfg, &draft, &user_message).await
+    // 对话历史最多取最近 8 条，避免 token 膨胀
+    let history = history.unwrap_or_default();
+    let history = if history.len() > 8 {
+        history[history.len() - 8..].to_vec()
+    } else {
+        history
+    };
+    let background = background.unwrap_or_default();
+    watchlist::extract::refine_async(
+        &cfg,
+        &draft,
+        &user_message,
+        &history,
+        &background,
+        &profile_hint,
+    )
+    .await
 }
 
 #[tauri::command]

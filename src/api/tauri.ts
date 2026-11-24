@@ -17,6 +17,7 @@ import type {
   BriefView,
   ChatContext,
   ChatResult,
+  ChatTurn,
   DeepDive,
   Draft,
   FeedbackOutcome,
@@ -227,8 +228,12 @@ export const addWatchlistItem = (watchlistId: number, item: ItemDraft) =>
   invoke<number>("add_watchlist_item", { watchlistId, item });
 export const deleteWatchlistItem = (itemId: number) =>
   invoke<void>("delete_watchlist_item", { itemId });
-export const refineWatchlistDraft = (draft: PreviewItem[], userMessage: string) =>
-  invoke<RefineWatchlistResult>("refine_watchlist_draft", { draft, userMessage });
+export const refineWatchlistDraft = (
+  draft: PreviewItem[],
+  userMessage: string,
+  history: ChatTurn[] = [],
+  background: string = ""
+) => invoke<RefineWatchlistResult>("refine_watchlist_draft", { draft, userMessage, history, background });
 
 export const listenBriefOpen = (handler: (briefId: number | null) => void) =>
   listen<number | null>("brief://open", (event) => handler(event.payload));
