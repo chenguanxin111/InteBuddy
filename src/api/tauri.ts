@@ -6,6 +6,13 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AnnotationRow,
   BriefSettings,
+  ItemDraft,
+  ParseWatchlistResult,
+  PreviewItem,
+  Priority,
+  RefineWatchlistResult,
+  Watchlist,
+  WatchlistItem,
   BriefSummary,
   BriefView,
   ChatContext,
@@ -182,6 +189,46 @@ export const chatTurn = (text: string, context: ChatContext[]) =>
   });
 export const refineDraft = (draft: Draft, instruction: string) =>
   invoke<Draft>("refine_draft", { draft, instruction });
+
+// ---------- 1.3 追踪清单 ----------
+export const parseWatchlistInput = (args: {
+  fileName?: string | null;
+  text?: string | null;
+  fileBase64?: string | null;
+  imageDataUrl?: string | null;
+  background?: string | null;
+}) => invoke<ParseWatchlistResult>("parse_watchlist_input", args);
+
+export const listWatchlists = () => invoke<Watchlist[]>("list_watchlists");
+export const getWatchlistItems = (watchlistId: number) =>
+  invoke<WatchlistItem[]>("get_watchlist_items", { watchlistId });
+export const createWatchlistWithItems = (args: {
+  name: string;
+  sourceFile?: string | null;
+  description?: string | null;
+  items: ItemDraft[];
+}) => invoke<number>("create_watchlist_with_items", args);
+export const deleteWatchlist = (watchlistId: number) =>
+  invoke<void>("delete_watchlist", { watchlistId });
+export const toggleWatchlistStatus = (watchlistId: number) =>
+  invoke<string>("toggle_watchlist_status", { watchlistId });
+export const updateWatchlistItem = (args: {
+  itemId: number;
+  name?: string | null;
+  priority?: string | null;
+  notes?: string | null;
+  estimatedWindow?: string | null;
+  verifiedUrl?: string | null;
+  triageReason?: string | null;
+}) => invoke<void>("update_watchlist_item", args);
+export const batchUpdatePriority = (itemIds: number[], priority: Priority) =>
+  invoke<number>("batch_update_priority", { itemIds, priority });
+export const addWatchlistItem = (watchlistId: number, item: ItemDraft) =>
+  invoke<number>("add_watchlist_item", { watchlistId, item });
+export const deleteWatchlistItem = (itemId: number) =>
+  invoke<void>("delete_watchlist_item", { itemId });
+export const refineWatchlistDraft = (draft: PreviewItem[], userMessage: string) =>
+  invoke<RefineWatchlistResult>("refine_watchlist_draft", { draft, userMessage });
 
 export const listenBriefOpen = (handler: (briefId: number | null) => void) =>
   listen<number | null>("brief://open", (event) => handler(event.payload));

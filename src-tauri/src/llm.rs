@@ -317,8 +317,16 @@ async fn post_chat(
         body["response_format"] = serde_json::json!({ "type": "json_object" });
     }
 
+    post_body(cfg, body).await
+}
+
+/// 发送已组装好的请求体并返回模型文本输出（post_chat / vision_completion 共用）
+async fn post_body(cfg: &LlmConfig, body: serde_json::Value) -> Result<String, String> {
+    if cfg.api_key.trim().is_empty() {
+        return Err("未配置 API Key，请在设置中填写模型服务的密钥".to_string());
+    }
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(90))
         .build()
         .map_err(|e| format!("创建请求客户端失败: {e}"))?;
 
@@ -351,6 +359,29 @@ async fn post_chat(
         .as_str()
         .map(|s| s.to_string())
         .ok_or_else(|| "响应中缺少模型输出".to_string())
+}
+
+/// 多模态调用：同一条用户消息里同时放文字与图片（OpenAI 兼容 image_url 格式）。
+/// 供图片清单提取使用，调用方需先确认模型 supportsVision。
+pub async fn vision_completion(
+    cfg: &LlmConfig,
+    system: &str,
+    user_text: &str,
+    image_data_url: &str,
+) -> Result<String, String> {
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": [
+                { "type": "text", "text": user_text },
+                { "type": "image_url", "image_url": { "url": image_data_url } }
+            ]}
+        ],
+        "temperature": 0.2,
+        "response_format": { "type": "json_object" }
+    });
+    post_body(cfg, body).await
 }
 
 async fn chat(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, String> {

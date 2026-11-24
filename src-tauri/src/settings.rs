@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-chat";
 
+#[derive(Clone)]
 pub struct LlmConfig {
     pub base_url: String,
     pub model: String,
@@ -56,6 +57,15 @@ pub fn llm_supports_vision(conn: &Connection) -> bool {
     get(conn, "llm.supportsVision")
         .map(|value| value == "true" || value == "1")
         .unwrap_or(false)
+}
+
+/// 用户个人背景提示（供追踪清单预分级与后续画像使用）
+pub fn profile_hint(conn: &Connection) -> String {
+    get(conn, "profile.hint").unwrap_or_default()
+}
+
+pub fn set_profile_hint(conn: &Connection, value: &str) -> rusqlite::Result<()> {
+    set(conn, "profile.hint", value.trim())
 }
 
 /// 简报探索位开关：默认开启

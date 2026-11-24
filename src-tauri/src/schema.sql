@@ -154,3 +154,41 @@ CREATE TABLE IF NOT EXISTS rss_feeds (
   enabled     INTEGER NOT NULL DEFAULT 1,
   created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- 1.3：节点事件追踪 —— 追踪清单
+CREATE TABLE IF NOT EXISTS watchlists (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  name         TEXT NOT NULL,
+  source_file  TEXT,                                  -- 原始文件名（可空）
+  description  TEXT,
+  status       TEXT NOT NULL DEFAULT 'active',        -- active / paused
+  created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 1.3：节点事件追踪 —— 清单条目（赛事时刻表）
+CREATE TABLE IF NOT EXISTS watchlist_items (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  watchlist_id     INTEGER NOT NULL REFERENCES watchlists(id) ON DELETE CASCADE,
+  name             TEXT NOT NULL,                     -- 事件/竞赛名称
+  category         TEXT,                              -- 类别：学科竞赛 / 创新创业 等
+  level            TEXT,                              -- 级别：国家级A类 / 省级 / 校级 等
+  organizer        TEXT,                              -- 主办方
+  notes            TEXT,                              -- 备注
+  priority         TEXT NOT NULL DEFAULT 'P1',        -- P0 重点盯防 / P1 一般关注 / P2 暂不关注
+  triage_reason    TEXT,                              -- AI 分级理由（一句话中文）
+  state            TEXT NOT NULL DEFAULT 'UNLOCATED', -- UNLOCATED / DORMANT / APPROACHING / CONFIRMED / URGENT / EXPIRED
+  estimated_window TEXT,                              -- 往年大致时间窗，如“每年 3-4 月”
+  estimated_month  INTEGER,                           -- 大致月份 1-12（可空）
+  exact_start_at   TEXT,                              -- 精确报名开始日 YYYY-MM-DD（可空）
+  exact_deadline   TEXT,                              -- 精确报名截止日 YYYY-MM-DD（可空）
+  verified_url     TEXT,                              -- 权威官网 / 通知链接
+  latest_update    TEXT,                              -- 最新核验进展摘要
+  last_checked_at  TEXT,
+  next_check_at    TEXT,
+  reminded_stage   INTEGER NOT NULL DEFAULT 0,        -- 已提醒阶段 0/7/3/1
+  created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_watchlist_items_watchlist ON watchlist_items(watchlist_id);
+CREATE INDEX IF NOT EXISTS idx_watchlist_items_state ON watchlist_items(state);

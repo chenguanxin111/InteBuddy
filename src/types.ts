@@ -1,8 +1,93 @@
 // 前端共享类型：与 Rust 命令的 camelCase 输出保持一致
 
-export type Workspace = "brief" | "items" | "memory" | "settings";
+export type Workspace = "brief" | "items" | "memory" | "settings" | "watchlist";
 
-export type Selection = { kind: "today" } | { kind: "task"; taskId: number };
+export type Selection =
+  | { kind: "today" }
+  | { kind: "task"; taskId: number }
+  | { kind: "watchlist"; watchlistId: number };
+
+// ---------- 1.3 追踪清单 ----------
+
+export type Priority = "P0" | "P1" | "P2";
+
+export type Watchlist = {
+  id: number;
+  name: string;
+  sourceFile: string | null;
+  description: string | null;
+  status: string;
+  createdAt: string;
+  p0Count: number;
+  itemCount: number;
+};
+
+export type WatchlistItem = {
+  id: number;
+  watchlistId: number;
+  name: string;
+  category: string | null;
+  level: string | null;
+  organizer: string | null;
+  notes: string | null;
+  priority: Priority;
+  triageReason: string | null;
+  state: string;
+  estimatedWindow: string | null;
+  estimatedMonth: number | null;
+  exactStartDate: string | null;
+  exactDeadline: string | null;
+  verifiedUrl: string | null;
+  latestUpdate: string | null;
+  lastCheckedAt: string | null;
+  nextCheckAt: string | null;
+  remindedStage: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** AI 抽取预览条目（导入前可编辑） */
+export type PreviewItem = {
+  name: string;
+  category: string | null;
+  level: string | null;
+  organizer: string | null;
+  notes: string | null;
+  estimatedWindow: string | null;
+  estimatedMonth: number | null;
+  priority: Priority;
+  triageReason: string | null;
+};
+
+export type ParseWatchlistResult = {
+  items: PreviewItem[];
+  batchesOk: number;
+  batchesFailed: number;
+  usedVision: boolean;
+  totalLines: number;
+};
+
+export type ItemDraft = {
+  name: string;
+  category?: string | null;
+  level?: string | null;
+  organizer?: string | null;
+  notes?: string | null;
+  priority?: string | null;
+  triageReason?: string | null;
+  estimatedWindow?: string | null;
+  estimatedMonth?: number | null;
+  exactStartDate?: string | null;
+  exactDeadline?: string | null;
+  verifiedUrl?: string | null;
+};
+
+export type DraftUpdate = { index: number; priority: Priority; triageReason?: string | null };
+export type RefineWatchlistResult = {
+  reply: string;
+  updates: DraftUpdate[];
+  removeIndices: number[];
+};
 
 export type Item = {
   id: number;
@@ -59,6 +144,15 @@ export type ChatMessage = {
   failed?: boolean;
   superseded?: boolean;
   contexts?: string[];
+  /** 追踪计划草稿卡（对话里上传文件解析后生成） */
+  watchlistDraft?: {
+    name: string;
+    sourceFile: string | null;
+    items: PreviewItem[];
+    summary: string;
+    confirmed?: boolean;
+    discarded?: boolean;
+  };
 };
 
 export type PlanResult = {

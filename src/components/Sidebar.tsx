@@ -1,30 +1,38 @@
-import type { TaskRow, Workspace } from "../types";
+import type { TaskRow, Watchlist, Workspace } from "../types";
 import { SOURCE_LABEL, taskFreqText } from "../types";
 
 type Props = {
   workspace: Workspace;
-  selectionKind: "today" | "task";
+  selectionKind: "today" | "task" | "watchlist";
   selectedTaskId: number | null;
+  selectedWatchlistId: number | null;
   tasks: TaskRow[];
+  watchlists: Watchlist[];
   taskbarOpen: boolean;
   onWorkspaceChange: (workspace: Workspace) => void;
   onToggleTaskbar: () => void;
   onSelectToday: () => void;
   onSelectTask: (task: TaskRow) => void;
   onAddTaskContext: (task: TaskRow) => void;
+  onSelectWatchlist: (id: number) => void;
+  onOpenWatchlistImport: () => void;
 };
 
 export default function Sidebar({
   workspace,
   selectionKind,
   selectedTaskId,
+  selectedWatchlistId,
   tasks,
+  watchlists,
   taskbarOpen,
   onWorkspaceChange,
   onToggleTaskbar,
   onSelectToday,
   onSelectTask,
   onAddTaskContext,
+  onSelectWatchlist,
+  onOpenWatchlistImport,
 }: Props) {
   return (
     <>
@@ -154,6 +162,37 @@ export default function Sidebar({
                   {task.status === "paused" ? "已暂停 · " : ""}
                   {taskFreqText(task)} ·{" "}
                   {task.sources.map((source) => SOURCE_LABEL[source] ?? source).join(" / ")}
+                </div>
+              </button>
+            ))
+          )}
+
+          <div className="group-title group-title-split">
+            <span>时刻表清单</span>
+            <button className="group-add" title="导入清单" onClick={onOpenWatchlistImport}>
+              ＋
+            </button>
+          </div>
+          {watchlists.length === 0 ? (
+            <p className="hint">还没有清单，点 ＋ 导入</p>
+          ) : (
+            watchlists.map((wl) => (
+              <button
+                className={
+                  workspace === "watchlist" && selectedWatchlistId === wl.id
+                    ? "task clickable on"
+                    : "task clickable"
+                }
+                key={wl.id}
+                onClick={() => onSelectWatchlist(wl.id)}
+              >
+                <div className="task-row">
+                  <span className="task-name">{wl.name}</span>
+                  <span className="wl-count">{wl.itemCount}</span>
+                </div>
+                <div className="task-meta">
+                  {wl.status === "paused" ? "已暂停 · " : ""}
+                  P0 {wl.p0Count} / 共 {wl.itemCount} 项
                 </div>
               </button>
             ))

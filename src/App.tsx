@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import {
   chatTurn,
+  createWatchlistWithItems,
   createTask,
+  addWatchlistItem,
+  deleteWatchlist,
+  getWatchlistItems,
+  listWatchlists,
+  parseWatchlistInput,
+  refineWatchlistDraft,
   deleteTask,
   getBrief,
   getLatestBrief,
@@ -34,10 +41,13 @@ import type {
   Draft,
   FilteredItem,
   Item,
+  PreviewItem,
   ProviderMeta,
   RunProgressEvent,
   Selection,
   TaskRow,
+  Watchlist,
+  WatchlistItem,
   Workspace,
 } from "./types";
 import { SOURCE_LABEL } from "./types";
@@ -50,6 +60,8 @@ import BriefWorkspace from "./views/BriefView";
 import ItemsView from "./views/ItemsView";
 import MemoryView from "./views/MemoryView";
 import SettingsView from "./views/SettingsView";
+import WatchlistView from "./views/WatchlistView";
+import WatchlistImportModal from "./components/WatchlistImportModal";
 import "./App.css";
 
 export default function App() {
@@ -70,6 +82,9 @@ export default function App() {
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
 
   const [tasks, setTasks] = useState<TaskRow[]>([]);
+  const [watchlists, setWatchlists] = useState<Watchlist[]>([]);
+  const [watchlistItems, setWatchlistItems] = useState<WatchlistItem[]>([]);
+  const [importOpen, setImportOpen] = useState(false);
   const [providers, setProviders] = useState<ProviderMeta[]>([]);
   const [items, setItems] = useState<Item[]>([]);
   const [total, setTotal] = useState(0);
@@ -112,6 +127,29 @@ export default function App() {
     selection.kind === "task"
       ? tasks.find((task) => task.id === selection.taskId) ?? null
       : null;
+  const selectedWatchlist =
+    selection.kind === "watchlist"
+      ? watchlists.find((w) => w.id === selection.watchlistId) ?? null
+      : null;
+
+  async function refreshWatchlists() {
+    try {
+      setWatchlists(await listWatchlists());
+    } catch (e) {
+      setBriefError(String(e));
+    }
+  }
+
+  async function selectWatchlist(id: number) {
+    setWorkspace("watchlist");
+    setSelection({ kind: "watchlist", watchlistId: id });
+    try {
+      setWatchlistItems(await getWatchlistItems(id));
+    } catch (e) {
+      setBriefError(String(e));
+    }
+    await refreshWatchlists();
+  }
 
   async function refreshAll() {
     try {
@@ -123,6 +161,7 @@ export default function App() {
         listAnnotations(),
       ]);
       setTasks(taskList);
+      setWatchlists(await listWatchlists());
       setProviders(providerList);
       setItems(list);
       setTotal(count);
@@ -151,7 +190,7 @@ export default function App() {
         setBrief(merged);
         setHistory(summaries);
         setFiltered([]);
-      } else {
+      } else if (target.kind === "task") {
         const summaries = await listBriefs(target.taskId, 30);
         setHistory(summaries);
         const first = summaries[0]?.id;
@@ -308,6 +347,130 @@ export default function App() {
     addContext("task", brief.taskName, content);
   }
 
+  /** 对话栏：文件随一句话发送 → 解析并生成追踪计划草稿卡 */
+  async function handleFilesAttached(files: import("./api/fileReader").PreparedFile[], text: string) {
+    if (sending) return;
+    const background = text.trim();
+    const labels = files.map((f) => `📎 ${f.fileName}`);
+    setMessages((current) => [
+      ...current,
+      { id: nextId(), role: "user", text: background || "请解析我上传的清单文件", contexts: labels },
+    ]);
+    setSending(true);
+    try {
+      // 取第一个文件解析（多文件时可后续扩展）
+      const file = files[0];
+      const result = await parseWatchlistInput({
+        fileName: file.fileName,
+        text: file.text ?? null,
+        fileBase64: file.fileBase64 ?? null,
+        imageDataUrl: file.imageDataUrl ?? null,
+        background: background || null,
+      });
+      const counts = (p: string) => result.items.filter((i) => i.priority === p).length;
+      setMessages((current) => [
+        ...current,
+        {
+          id: nextId(),
+          role: "assistant",
+          text: `已从「${file.fileName}」解析出 ${result.items.length} 项赛事（P0 ${counts("P0")} / P1 ${counts("P1")} / P2 ${counts("P2")}）。你可以展开预览、调整分级，或直接确认导入。`,
+          watchlistDraft: {
+            name: file.fileName.replace(/\.[^.]+$/, ""),
+            sourceFile: file.fileName,
+            items: result.items,
+            summary: background || "",
+          },
+        },
+      ]);
+    } catch (e) {
+      setMessages((current) => [
+        ...current,
+        { id: nextId(), role: "assistant", text: `解析失败：${String(e)}`, failed: true },
+      ]);
+    } finally {
+      setSending(false);
+      setChatOpen(true);
+    }
+  }
+
+  function patchWatchlistItem(messageId: number, index: number, patch: Partial<PreviewItem>) {
+    setMessages((current) =>
+      current.map((message) =>
+        message.id === messageId && message.watchlistDraft
+          ? {
+              ...message,
+              watchlistDraft: {
+                ...message.watchlistDraft,
+                items: message.watchlistDraft.items.map((item, i) =>
+                  i === index ? { ...item, ...patch } : item
+                ),
+              },
+            }
+          : message
+      )
+    );
+  }
+
+  function removeWatchlistItem(messageId: number, index: number) {
+    setMessages((current) =>
+      current.map((message) =>
+        message.id === messageId && message.watchlistDraft
+          ? {
+              ...message,
+              watchlistDraft: {
+                ...message.watchlistDraft,
+                items: message.watchlistDraft.items.filter((_, i) => i !== index),
+              },
+            }
+          : message
+      )
+    );
+  }
+
+  async function confirmWatchlist(message: ChatMessage) {
+    const draft = message.watchlistDraft;
+    if (!draft || draft.items.length === 0) return;
+    try {
+      const id = await createWatchlistWithItems({
+        name: draft.name,
+        sourceFile: draft.sourceFile,
+        items: draft.items.map((item) => ({
+          name: item.name,
+          category: item.category,
+          level: item.level,
+          organizer: item.organizer,
+          notes: item.notes,
+          priority: item.priority,
+          triageReason: item.triageReason,
+          estimatedWindow: item.estimatedWindow,
+          estimatedMonth: item.estimatedMonth,
+        })),
+      });
+      setMessages((current) =>
+        current.map((m) =>
+          m.id === message.id && m.watchlistDraft
+            ? { ...m, watchlistDraft: { ...m.watchlistDraft, confirmed: true } }
+            : m
+        )
+      );
+      await refreshWatchlists();
+      await selectWatchlist(id);
+    } catch (e) {
+      setBriefError(String(e));
+    }
+  }
+
+  function discardWatchlist(message: ChatMessage) {
+    setMessages((current) =>
+      current.map((m) =>
+        m.id === message.id && m.watchlistDraft
+          ? { ...m, watchlistDraft: { ...m.watchlistDraft, discarded: true } }
+          : m
+      )
+    );
+    if (refineTargetId === message.id) setRefineTargetId(null);
+  }
+
   async function send() {
     const raw = input.trim();
     const text =
@@ -329,9 +492,46 @@ export default function App() {
       refineTargetId != null
         ? messages.find((message) => message.id === refineTargetId && message.draft)
         : undefined;
+    // 追踪计划草稿就在对话里：只要还有未确认/未放弃的草稿，
+    // 下一条文本消息默认就是对它的探讨或微调，无需先点按钮进入“微调模式”。
+    // 显式任务草稿微调（refineTargetId）优先，避免两种草稿互相抢占。
+    const activeWatchlist =
+      refineTarget != null || chatContext.length > 0
+        ? undefined
+        : [...messages].reverse().find(
+            (message) =>
+              message.watchlistDraft &&
+              !message.watchlistDraft.confirmed &&
+              !message.watchlistDraft.discarded
+          );
 
     try {
-      if (refineTarget && refineTarget.draft) {
+      if (activeWatchlist && activeWatchlist.watchlistDraft) {
+        const draft = activeWatchlist.watchlistDraft;
+        const result = await refineWatchlistDraft(draft.items, text);
+        // 按局部补丁就地更新原草稿卡（绝不重输出整份、不新增卡片）：先应用 updates，再按索引移除
+        const patched = draft.items.map((item, index) => {
+          const update = result.updates.find((u) => u.index === index);
+          return update
+            ? { ...item, priority: update.priority as PreviewItem["priority"], triageReason: update.triageReason ?? item.triageReason }
+            : item;
+        });
+        const updatedItems = patched.filter((_, index) => !result.removeIndices.includes(index));
+        setMessages((current) => [
+          ...current.map((message) =>
+            message.id === activeWatchlist.id && message.watchlistDraft
+              ? { ...message, watchlistDraft: { ...message.watchlistDraft, items: updatedItems } }
+              : message
+          ),
+          // 助手回复单独成一条气泡，草稿卡保持唯一一份
+          {
+            id: nextId(),
+            role: "assistant",
+            text: result.reply || "已按你的要求更新追踪计划草稿。",
+          },
+        ]);
+        setExpandedId(activeWatchlist.id);
+      } else if (refineTarget && refineTarget.draft) {
         const updated = await refineDraft(refineTarget.draft, text);
         setMessages((current) => [
           ...current.map((message) =>
@@ -580,13 +780,17 @@ export default function App() {
         workspace={workspace}
         selectionKind={selection.kind}
         selectedTaskId={selection.kind === "task" ? selection.taskId : null}
+        selectedWatchlistId={selection.kind === "watchlist" ? selection.watchlistId : null}
         tasks={tasks}
+        watchlists={watchlists}
         taskbarOpen={taskbarOpen}
         onWorkspaceChange={setWorkspace}
         onToggleTaskbar={() => setTaskbarOpen((current) => !current)}
         onSelectToday={selectToday}
         onSelectTask={selectTask}
         onAddTaskContext={addTaskContext}
+        onSelectWatchlist={(id) => void selectWatchlist(id)}
+        onOpenWatchlistImport={() => setImportOpen(true)}
       />
 
       <main className="main">
@@ -594,7 +798,7 @@ export default function App() {
           <BriefWorkspace
             brief={brief}
             task={selectedTask}
-            selectionKind={selection.kind}
+            selectionKind={selection.kind === "watchlist" ? "today" : selection.kind}
             history={history}
             filtered={filtered}
             annotations={annotations}
@@ -634,6 +838,31 @@ export default function App() {
           <SettingsView onProvidersChanged={() => void refreshProviders()} />
         ) : null}
 
+        {workspace === "watchlist" && selectedWatchlist ? (
+          <WatchlistView
+            watchlist={selectedWatchlist}
+            items={watchlistItems}
+            onChanged={() => void selectWatchlist(selectedWatchlist.id)}
+            onDeleted={() => {
+              if (!window.confirm(`删除清单「${selectedWatchlist.name}」及其所有条目？`)) return;
+              void deleteWatchlist(selectedWatchlist.id)
+                .then(() => {
+                  setSelection({ kind: "today" });
+                  setWorkspace("brief");
+                  return refreshWatchlists();
+                })
+                .catch((e) => setBriefError(String(e)));
+            }}
+            onAddItem={() => {
+              const name = window.prompt("竞赛名称：");
+              if (!name?.trim()) return;
+              void addWatchlistItem(selectedWatchlist.id, { name: name.trim() })
+                .then(() => selectWatchlist(selectedWatchlist.id))
+                .catch((e) => setBriefError(String(e)));
+            }}
+          />
+        ) : null}
+
         <ChatPanel
           open={chatOpen}
           messages={messages}
@@ -667,6 +896,11 @@ export default function App() {
             requestAnimationFrame(() => composerRef.current?.focus());
           }}
           onDiscardDraft={discardDraft}
+          onFilesAttached={(files, text) => void handleFilesAttached(files, text)}
+          onPatchWatchlistItem={patchWatchlistItem}
+          onRemoveWatchlistItem={removeWatchlistItem}
+          onConfirmWatchlist={(message) => void confirmWatchlist(message)}
+          onDiscardWatchlist={discardWatchlist}
         />
       </main>
 
@@ -686,6 +920,34 @@ export default function App() {
           providers={providers}
           onClose={() => setEditorTask(null)}
           onSaved={(task) => void onEditorSaved(task)}
+        />
+      ) : null}
+
+      {importOpen ? (
+        <WatchlistImportModal
+          onClose={() => setImportOpen(false)}
+          onImported={(id) => {
+            setImportOpen(false);
+            void refreshWatchlists();
+            void selectWatchlist(id);
+          }}
+          onConfirm={(args) =>
+            createWatchlistWithItems({
+              name: args.name,
+              sourceFile: args.sourceFile,
+              items: args.items.map((item) => ({
+                name: item.name,
+                category: item.category,
+                level: item.level,
+                organizer: item.organizer,
+                notes: item.notes,
+                priority: item.priority,
+                triageReason: item.triageReason,
+                estimatedWindow: item.estimatedWindow,
+                estimatedMonth: item.estimatedMonth,
+              })),
+            })
+          }
         />
       ) : null}
     </div>

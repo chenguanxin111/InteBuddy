@@ -1812,3 +1812,122 @@ body {
 .related-link:hover .related-link-title {
   text-decoration: underline;
 }
+
+/* ---------- 1.3 追踪清单 ---------- */
+.group-title-split { display: flex; align-items: center; justify-content: space-between; }
+.group-add {
+  border: none; background: none; color: #2d5c4d; font-size: 16px;
+  cursor: pointer; padding: 0 6px; line-height: 1;
+}
+.group-add:hover { color: #173e33; }
+.wl-count {
+  font-size: 11px; color: #6b8f7e; background: #eef4f0;
+  padding: 1px 7px; border-radius: 99px;
+}
+
+/* 导入弹窗 */
+.wl-import-grid { display: grid; gap: 10px; margin: 12px 0; }
+.wl-import-grid .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #5c574d; }
+.wl-import-grid .field input { width: 100%; }
+.wl-dropzone {
+  border: 1.5px dashed #b9c9be; border-radius: 10px; padding: 22px;
+  text-align: center; color: #6b8f7e; cursor: pointer; background: #fbfdfb;
+  transition: background .15s, border-color .15s;
+}
+.wl-dropzone:hover, .wl-dropzone.drag-over { background: #eef6f0; border-color: #2d5c4d; }
+.wl-paste { display: flex; gap: 8px; margin-top: 10px; align-items: flex-end; }
+.wl-paste textarea { flex: 1; resize: vertical; }
+.wl-preview { margin-top: 14px; }
+.wl-summary { font-size: 12px; color: #5c574d; margin-bottom: 8px; }
+.wl-table { max-height: 320px; overflow: auto; border: 1px solid #e6e1d5; border-radius: 8px; }
+.wl-row {
+  display: grid; grid-template-columns: 2fr 1fr 64px 2fr 28px;
+  gap: 8px; align-items: center; padding: 6px 10px;
+  border-bottom: 1px solid #f0ece2; font-size: 12px;
+}
+.wl-row.wl-head { background: #f7f5ef; font-weight: 600; color: #6b6459; position: sticky; top: 0; }
+.wl-row input, .wl-row select { width: 100%; font-size: 12px; padding: 3px 5px; }
+.wl-cell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #5c574d; }
+.wl-remove { border: none; background: none; color: #b4625a; font-size: 16px; cursor: pointer; }
+.wl-remove:hover { color: #8f3b34; }
+
+/* 清单主页 */
+.watchlist-view { padding: 20px 24px; overflow: auto; height: 100%; }
+.wl-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.wl-header h1 { font-size: 20px; margin: 0 0 4px; }
+.wl-sub { font-size: 12px; color: #8a8479; margin: 0; }
+.wl-header-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.wl-header-actions .danger { color: #a5483f; }
+.wl-filters { display: flex; flex-direction: column; gap: 8px; margin: 18px 0 12px; }
+.chip-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.filter-label { font-size: 11px; color: #9a948a; min-width: 28px; }
+.wl-search { min-width: 260px; flex: 1; max-width: 420px; }
+.wl-batch {
+  display: flex; gap: 8px; align-items: center; padding: 8px 12px;
+  background: #eef6f0; border-radius: 8px; margin-bottom: 10px; font-size: 12px;
+}
+.wl-list { display: flex; flex-direction: column; gap: 8px; }
+.wl-card {
+  display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px;
+  border: 1px solid #e6e1d5; border-radius: 10px; background: #fff;
+}
+.wl-card.selected { border-color: #2d5c4d; background: #f7fbf8; }
+.wl-card-main { flex: 1; min-width: 0; }
+.wl-card-title { font-weight: 600; font-size: 14px; margin-bottom: 6px; }
+.wl-card-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 11px; color: #7a746a; }
+.wl-card-actions { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
+.wl-card-actions select { font-size: 12px; padding: 3px 6px; }
+.wl-state { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: #eef1f4; color: #5a6672; }
+.wl-state.state-urgent { background: #fdecea; color: #a5483f; }
+.wl-state.state-confirmed, .wl-state.state-approaching { background: #fbf4e6; color: #96702a; }
+.wl-state.state-expired { background: #f2f2f2; color: #999; }
+.wl-reason { font-size: 11px; color: #6b8f7e; margin-top: 6px; }
+.wl-link { font-size: 11px; color: #2d5c4d; margin-top: 4px; display: inline-block; }
+
+/* 对话栏：附件与草稿卡 */
+.chat-panel.drag-over { box-shadow: inset 0 0 0 2px #2d5c4d; }
+.chat-file-err { margin: 4px 12px; font-size: 11px; }
+.composer-attach {
+  border: none; background: none; font-size: 16px; cursor: pointer;
+  padding: 4px 8px; align-self: flex-end;
+}
+.wl-draft-card {
+  margin-top: 8px; border: 1px solid #d9e4dc; border-radius: 10px;
+  background: #f9fcf9; overflow: hidden; font-size: 12px;
+}
+.wl-draft-card.done { padding: 10px; color: #2d5c4d; }
+.wl-draft-card.discarded { padding: 10px; color: #999; }
+.wl-draft-head {
+  display: flex; justify-content: space-between; padding: 10px 12px;
+  cursor: pointer; background: #f0f7f2;
+}
+.wl-draft-title { font-weight: 600; color: #24503f; }
+.wl-draft-toggle { color: #6b8f7e; font-size: 11px; }
+.wl-draft-summary { padding: 8px 12px; color: #5c574d; }
+.wl-draft-note { padding: 0 12px 8px; color: #8a8479; font-size: 11px; }
+.wl-draft-table { max-height: 220px; overflow: auto; border-top: 1px solid #e6e1d5; }
+.wl-draft-row {
+  display: grid; grid-template-columns: 20px 1fr 46px 20px; gap: 6px;
+  align-items: center; padding: 5px 12px; border-bottom: 1px solid #f0ece2;
+}
+.wl-draft-row:hover { background: #f4f9f5; }
+.wl-draft-idx { color: #a9a398; font-size: 10px; text-align: right; }
+.wl-draft-name {
+  font-size: 12px; color: #2b2925; line-height: 1.5;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.wl-pri-select {
+  appearance: none; -webkit-appearance: none; border: none; cursor: pointer;
+  font-family: inherit; font-size: 10.5px; font-weight: 600; text-align: center;
+  padding: 2px 4px; border-radius: 99px; outline: none;
+}
+.wl-pri-select.pri-P0 { background: #fbe3dd; color: #b0412f; }
+.wl-pri-select.pri-P1 { background: #fbf1d9; color: #9a6a19; }
+.wl-pri-select.pri-P2 { background: #e7eee9; color: #4e7260; }
+.wl-draft-row .wl-remove { opacity: 0.35; }
+.wl-draft-row:hover .wl-remove { opacity: 0.8; }
+.wl-draft-hint {
+  padding: 9px 12px 0; font-size: 11px; line-height: 1.6; color: #8a8479;
+}
+.wl-draft-actions { display: flex; gap: 8px; padding: 8px 12px 11px; }
+.wl-draft-actions button { font-size: 11px; }

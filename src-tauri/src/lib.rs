@@ -14,6 +14,7 @@ mod settings;
 mod tasks;
 mod tools;
 mod tray;
+mod watchlist;
 
 use std::sync::{Arc, Mutex};
 
@@ -246,6 +247,210 @@ fn save_brief_settings(
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// ---------- 1.3 节点事件追踪：追踪清单 ----------
+
+/// 解析清单输入：文件字节（base64 已由前端解码）或纯文本或图片 data URL。
+/// 只返回预览，不写库；用户确认后再调用 create_watchlist_with_items。
+#[tauri::command]
+async fn parse_watchlist_input(
+    state: State<'_, AppState>,
+    file_name: Option<String>,
+    text: Option<String>,
+    file_base64: Option<String>,
+    image_data_url: Option<String>,
+    background: Option<String>,
+) -> Result<watchlist::ParseResult, String> {
+    let name = file_name.unwrap_or_else(|| "清单.txt".to_string());
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let is_image = matches!(ext.as_str(), "jpg" | "jpeg" | "png");
+
+    // 收集配置（不在持锁状态下 await）
+    let (cfg, vision_ok, stored_hint) = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        (settings::load_llm(&conn), settings::llm_supports_vision(&conn), settings::profile_hint(&conn))
+    };
+    if cfg.api_key.trim().is_empty() {
+        return Err("未配置模型 API Key，请先在设置中填写".to_string());
+    }
+
+    // 用户背景：优先用本次输入，其次用已存 profile.hint
+    let bg = background.unwrap_or_default().trim().to_string();
+    let effective_bg = if bg.is_empty() { stored_hint.clone() } else { bg.clone() };
+    if !bg.is_empty() {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        settings::set_profile_hint(&conn, &bg).map_err(|e| e.to_string())?;
+    }
+
+    // 图片：后端二次校验 vision 开关（与前端形成双保险）
+    if is_image {
+        if !vision_ok {
+            return Err("当前配置的模型未开启视觉输入，暂不支持直接读取图片；请在设置中的模型服务里切换支持视觉的模型并勾选支持视觉输入，或改传 Excel、CSV、PDF、Word 或文本文件。".to_string());
+        }
+        let data_url = image_data_url
+            .ok_or_else(|| "缺少图片数据".to_string())?;
+        let system = EXTRACT_VISION_SYSTEM;
+        let user_text = format!("用户背景：{}\n请从图片中提取赛事清单，严格按 JSON 返回。", effective_bg);
+        let content = llm::vision_completion(&cfg, system, &user_text, &data_url).await?;
+        let items = watchlist::extract::parse_extract_json(&content);
+        if items.is_empty() {
+            return Err("模型未能从图片中识别出有效赛事条目".to_string());
+        }
+        return Ok(watchlist::ParseResult {
+            total_lines: items.len(),
+            items,
+            batches_ok: 1,
+            batches_failed: 0,
+            used_vision: true,
+        });
+    }
+
+    // 文本/表格/文档：优先用后端 doc_reader 从 base64 字节解析（支持 GBK/xlsx/docx）；
+    // 若为粘贴文本或 PDF 前端已提取的文本，则直接用 text。
+    let lines: Vec<String> = if let Some(b64) = file_base64 {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("文件 base64 解码失败：{e}"))?;
+        let doc = tools::doc_reader::parse_document(&name, &bytes)?;
+        doc.lines
+    } else {
+        text.unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    };
+    if lines.is_empty() {
+        return Err("没有可解析的文本内容".to_string());
+    }
+    let total_lines = lines.len();
+    let (items, batches_ok, batches_failed) =
+        watchlist::extract::extract_async(&cfg, &lines, &effective_bg).await;
+    Ok(watchlist::ParseResult {
+        items,
+        batches_ok,
+        batches_failed,
+        used_vision: false,
+        total_lines,
+    })
+}
+
+const EXTRACT_VISION_SYSTEM: &str = r#"你是赛事清单结构化助手。从图片中提取赛事表格或名单。
+只输出 JSON：
+{"items":[{"name":"竞赛名称","category":"类别","level":"级别","organizer":"主办方","estimatedWindow":"每年3-4月","estimatedMonth":3,"notes":"备注","priority":"P0","triageReason":"一句中文分级理由"}]}
+priority 严格按用户背景判断：P0 高度匹配 / P1 一般相关 / P2 基本不匹配。只输出 JSON，不要解释。"#;
+
+#[tauri::command]
+fn list_watchlists(state: State<'_, AppState>) -> Result<Vec<watchlist::store::WatchlistRow>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    watchlist::store::list_watchlists(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_watchlist_items(
+    state: State<'_, AppState>,
+    watchlist_id: i64,
+) -> Result<Vec<watchlist::store::WatchlistItemRow>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    watchlist::store::get_items(&conn, watchlist_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_watchlist_with_items(
+    state: State<'_, AppState>,
+    name: String,
+    source_file: Option<String>,
+    description: Option<String>,
+    items: Vec<watchlist::ItemDraft>,
+) -> Result<i64, String> {
+    if name.trim().is_empty() {
+        return Err("清单名称不能为空".to_string());
+    }
+    let mut conn = state.db.lock().map_err(|e| e.to_string())?;
+    watchlist::store::create_with_items(
+        &mut conn, name.trim(), source_file.as_deref(), description.as_deref(), &items,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_watchlist(state: State<'_, AppState>, watchlist_id: i64) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    watchlist::store::delete_watchlist(&conn, watchlist_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_watchlist_status(state: State<'_, AppState>, watchlist_id: i64) -> Result<String, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    watchlist::store::toggle_status(&conn, watchlist_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn update_watchlist_item(
+    state: State<'_, AppState>,
+    item_id: i64,
+    name: Option<String>,
+    priority: Option<String>,
+    notes: Option<String>,
+    estimated_window: Option<String>,
+    verified_url: Option<String>,
+    triage_reason: Option<String>,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    watchlist::store::update_item(
+        &conn, item_id, name.as_deref(), priority.as_deref(), notes.as_deref(),
+        estimated_window.as_deref(), verified_url.as_deref(), triage_reason.as_deref(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn batch_update_priority(
+    state: State<'_, AppState>,
+    item_ids: Vec<i64>,
+    priority: String,
+) -> Result<usize, String> {
+    if !matches!(priority.as_str(), "P0" | "P1" | "P2") {
+        return Err("无效的分级".to_string());
+    }
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    watchlist::store::batch_update_priority(&conn, &item_ids, &priority).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn add_watchlist_item(
+    state: State<'_, AppState>,
+    watchlist_id: i64,
+    item: watchlist::ItemDraft,
+) -> Result<i64, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    watchlist::store::add_item(&conn, watchlist_id, &item).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_watchlist_item(state: State<'_, AppState>, item_id: i64) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    watchlist::store::delete_item(&conn, item_id).map_err(|e| e.to_string())
+}
+
+/// 草稿微调：只返回局部补丁，绝不重输出整份草稿
+#[tauri::command]
+async fn refine_watchlist_draft(
+    state: State<'_, AppState>,
+    draft: Vec<watchlist::PreviewItem>,
+    user_message: String,
+) -> Result<watchlist::RefineResult, String> {
+    let cfg = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        settings::load_llm(&conn)
+    };
+    if cfg.api_key.trim().is_empty() {
+        return Err("未配置模型 API Key".to_string());
+    }
+    watchlist::extract::refine_async(&cfg, &draft, &user_message).await
 }
 
 #[tauri::command]
@@ -1211,6 +1416,17 @@ pub fn run() {
             save_scheduler_settings,
             get_brief_settings,
             save_brief_settings,
+            parse_watchlist_input,
+            list_watchlists,
+            get_watchlist_items,
+            create_watchlist_with_items,
+            delete_watchlist,
+            toggle_watchlist_status,
+            update_watchlist_item,
+            batch_update_priority,
+            add_watchlist_item,
+            delete_watchlist_item,
+            refine_watchlist_draft,
             submit_feedback,
             list_preferences,
             confirm_preference,
