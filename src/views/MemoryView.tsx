@@ -54,7 +54,14 @@ export default function MemoryView() {
           <div className="pref-row" key={pref.id}>
             <div>
               <div className="pref-title">
-                {pref.kind === "keyword" ? "关键词" : "信源"} · {pref.target}
+                {pref.kind === "rule"
+                  ? "品味规则"
+                  : pref.kind === "keyword"
+                    ? "关键词"
+                    : pref.kind === "source"
+                      ? "信源"
+                      : "偏好"}{" "}
+                · {pref.target}
               </div>
               <div className="pref-meta">
                 {pref.delta > 0 ? "多推" : "少推"} · 依据 {pref.evidenceCount} 次反馈 ·{" "}

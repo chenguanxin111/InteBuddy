@@ -23,6 +23,22 @@ const DEFAULT_DIVE_QUESTION: &str =
 
 const SOURCE_NOTE: &str = "以下内容引用自知乎直答，回答用户时请明确标注引用自知乎直答";
 
+/// 检测到“只动嘴不动手”时追加给模型的系统纠偏消息
+const CORRECTION_PROMPT: &str = "系统检测：你刚才只输出了文字而没有实际调用 propose_* 工具函数，前端无法显示任何确认卡片。请立即调用对应的 propose_* 工具函数，不要再用纯文字假装。若确实无需修改任何状态，请直接说明原因。";
+
+/// 模型仅用文字声称“已生成确认卡”的典型话术
+fn claims_card_without_tool(text: &str) -> bool {
+    const PHRASES: [&str; 6] = [
+        "已为你生成确认卡",
+        "已为你生成新的确认卡",
+        "已生成新的确认卡",
+        "已生成确认卡",
+        "点击确认后生效",
+        "点击下方卡片",
+    ];
+    PHRASES.iter().any(|phrase| text.contains(phrase))
+}
+
 /// Copilot 一轮对话的结果：正文、步骤、确认提案与是否被用户停止
 #[derive(Debug, Clone, Default)]
 pub struct CopilotOutcome {
@@ -150,6 +166,8 @@ pub async fn run(
     let mut round = 0usize;
     let mut tools_disabled = false;
     let mut forced_notified = false;
+    // 防幻觉纠偏每轮对话最多触发一次，避免模型反复空转
+    let mut corrected_once = false;
 
     loop {
         // 每轮开始前都检查取消：用户点停止立即收手
@@ -220,8 +238,8 @@ pub async fn run(
         };
 
         // 先并入本轮已流式输出的正文，确保用户中途停止时内容不丢失、能正常落库
-        final_text.push_str(&outcome.text);
         if outcome.stopped {
+            final_text.push_str(&outcome.text);
             return Ok(CopilotOutcome {
                 text: final_text,
                 stopped: true,
@@ -229,6 +247,38 @@ pub async fn run(
                 proposals,
             });
         }
+
+        // 防幻觉纠偏：模型只输出“已生成确认卡”的文字、却没真实调用 propose_* 工具时，
+        // 丢弃这轮误输出并强制重来一次（整轮对话最多纠偏 1 次），把真正的确认卡拉出来。
+        if allow_tools
+            && outcome.tool_calls.is_empty()
+            && proposals.is_empty()
+            && !corrected_once
+            && claims_card_without_tool(&outcome.text)
+        {
+            corrected_once = true;
+            logging::warn(&format!(
+                "chat 检测到仅文字声称已生成确认卡但无工具调用 request={request_id}，自动纠偏重试"
+            ));
+            emit_step(
+                app,
+                request_id,
+                session_id,
+                &mut steps,
+                "guard",
+                "检测到未触发工具调用，正在自动重新生成确认卡",
+                "warn",
+            );
+            // 误输出不进终稿（前端 done 时会用 fullText 覆盖流式文本），只回喂给模型自我纠正
+            messages.push(json!({ "role": "assistant", "content": outcome.text }));
+            messages.push(json!({
+                "role": "system",
+                "content": CORRECTION_PROMPT,
+            }));
+            continue;
+        }
+
+        final_text.push_str(&outcome.text);
 
         if outcome.tool_calls.is_empty() {
             break;
@@ -381,10 +431,11 @@ fn build_system_prompt(
          8. propose_profile_update：根据对话更新个人背景画像；\n\
          9. propose_watchlist_triage：批量调整竞赛条目的 P0/P1/P2 分级；\n\
          10. control_task：用户明确要求立即执行、暂停或恢复某个任务。\n\
+         【强制 · 确认卡只能由真实工具调用产生】前端界面只会在你真实发起 propose_task_change、propose_preference_update、propose_profile_update、propose_watchlist_triage 函数调用后，才出现可点击的确认卡片；纯文字描述或 Markdown 表格永远不会产生任何确认按钮。用户要求新建/修改任务、调整偏好、更新画像或调整竞赛分级时，必须真实调用对应工具函数，严禁只用文字假装“已生成确认卡”。\n\
          工具返回 {{\"error\": ...}} 时不要中断，向用户简要说明失败原因，并尝试替代工具或基于已有信息回答。\n\n\
          提案铁律：\n\
          1. 只读查询工具可直接执行；凡新建/修改任务、表达以后想多看或少看某类内容、更新个人背景画像、批量调整竞赛优先级，必须调用对应的 propose_* 工具弹出确认卡。\n\
-         2. 在用户点击确认之前，严禁声称“我已为你改好 / 已保存 / 已暂停”；正确说法是“已为你生成确认卡，点击确认后生效”。\n\
+         2. 在用户点击确认之前，严禁声称“我已为你改好 / 已保存 / 已暂停”；只有在真实调用了 propose_* 工具之后，才能说“已为你生成确认卡，点击确认后生效”。\n\
          3. 用户明确要求立即执行、暂停或恢复任务时，调用 control_task。\n\
          4. 严禁编造事实；工具和上下文都没有的信息，必须明确说明未提供。\n\
          5. 涉及横向对比、多条数据罗列时，使用标准 Markdown 表格（表头 + |---| 分隔行）。\n\

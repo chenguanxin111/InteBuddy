@@ -342,44 +342,79 @@ async fn post_chat(
 }
 
 /// 发送已组装好的请求体并返回模型文本输出（post_chat / vision_completion 共用）
+/// 对瞬时网络错误、超时与 429/5xx 自动重试 1 次（间隔 1.5s），避免接口偶发波动直接触发降级。
 async fn post_body(cfg: &LlmConfig, body: serde_json::Value) -> Result<String, String> {
     if cfg.api_key.trim().is_empty() {
         return Err("未配置 API Key，请在设置中填写模型服务的密钥".to_string());
     }
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(90))
+        .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| format!("创建请求客户端失败: {e}"))?;
 
-    let res = client
-        .post(endpoint(cfg))
-        .bearer_auth(&cfg.api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("请求模型服务失败: {e}"))?;
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let res = client
+            .post(endpoint(cfg))
+            .bearer_auth(&cfg.api_key)
+            .json(&body)
+            .send()
+            .await;
 
-    let status = res.status();
-    let payload = res
-        .text()
-        .await
-        .map_err(|e| format!("读取响应失败: {e}"))?;
+        match res {
+            Ok(response) => {
+                let status = response.status();
+                let payload = match response.text().await {
+                    Ok(text) => text,
+                    Err(e) => {
+                        last_err = format!("读取响应失败: {e}");
+                        if attempt == 0 {
+                            retry_wait("读取响应失败").await;
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                };
 
-    if !status.is_success() {
-        return Err(format!(
-            "模型服务返回 {}：{}",
-            status,
-            truncate(&payload, 240)
-        ));
+                if status.is_success() {
+                    let json: serde_json::Value = serde_json::from_str(&payload)
+                        .map_err(|e| format!("响应不是合法 JSON: {e}"))?;
+                    return json["choices"][0]["message"]["content"]
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .ok_or_else(|| "响应中缺少模型输出".to_string());
+                }
+
+                last_err = format!(
+                    "模型服务返回 {}：{}",
+                    status,
+                    truncate(&payload, 240)
+                );
+                // 仅 429 与 5xx 视为瞬时错误可重试，4xx 业务错误直接返回
+                let retriable = status.as_u16() == 429 || status.is_server_error();
+                if retriable && attempt == 0 {
+                    retry_wait(&last_err).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Err(e) => {
+                last_err = format!("请求模型服务失败: {e}");
+                if attempt == 0 {
+                    retry_wait(&last_err).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
     }
+    Err(last_err)
+}
 
-    let json: serde_json::Value =
-        serde_json::from_str(&payload).map_err(|e| format!("响应不是合法 JSON: {e}"))?;
-
-    json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "响应中缺少模型输出".to_string())
+/// 瞬时失败后的固定退避：间隔 1.5 秒重试一次
+async fn retry_wait(reason: &str) {
+    crate::logging::warn(&format!("模型请求失败，1.5s 后自动重试一次：{reason}"));
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 }
 
 /// 工具调用的流式增量分片（index 相同的分片属于同一个调用）

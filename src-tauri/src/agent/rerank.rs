@@ -189,7 +189,8 @@ const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入�
 4. recommendReason 用一句中文说清"为什么推荐给你"，不超过 30 字。
 5. isExploration：仅当该条不完全匹配关键词但质量较高、值得作为延伸阅读时设为 true，其余为 false。（若输入明确要求不留探索位，则全部为 false）
 6. eventGroup 用简短中文概括该条所属事件/主题。
-7. 严禁编造日期、数字、链接；只输出 JSON，不要解释或代码块标记。"#;
+7. 严禁为 preferences 中标注【少推/避开】的主题、以及 blocks 中的主题保留或推荐条目；语义审校时若候选主要讨论这些主题，必须放入 rejected 并说明依据（如“命中少推主题：政策”）。标注【多推/偏好】的主题可优先保留。
+8. 严禁编造日期、数字、链接；只输出 JSON，不要解释或代码块标记。"#;
 
 const REFLECT_PROMPT: &str = r#"你是 InteBuddy 的检索策略反思器。某情报任务首轮检索后有效条目偏少或大多重复。请换角度或放宽维度，给出 1 到 2 条新的检索词建议。
 只输出 JSON：
@@ -413,6 +414,21 @@ pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool)
 
 // ---------- LLM 调用 ----------
 
+/// 语义重排只判断主题相关性，不需要全文：摘要最多 250 字 + 补抓正文最多 240 字，
+/// 单条候选总文本控制在 500 字以内，显著降低 token 与响应耗时。
+fn rerank_snippet(candidate: &Candidate) -> String {
+    let summary = truncate(candidate.item.snippet.trim(), 250);
+    match candidate
+        .enriched_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        Some(text) => format!("{summary}\n补抓正文：{}", truncate(text, 240)),
+        None => summary,
+    }
+}
+
 /// 一次调用 DeepSeek 做批量审校重排；返回 (Outcome, 是否降级)
 pub async fn rerank_candidates(
     cfg: &LlmConfig,
@@ -427,7 +443,7 @@ pub async fn rerank_candidates(
             .map(|c| serde_json::json!({
                 "id": c.id,
                 "title": c.item.title,
-                "snippet": c.brief_snippet(),
+                "snippet": rerank_snippet(c),
                 "source": c.item.source,
                 "publishedAt": c.item.published_at,
                 "webFetched": c.detail.get("webFetched").cloned().unwrap_or(json!(false)),

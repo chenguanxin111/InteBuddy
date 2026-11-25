@@ -350,6 +350,25 @@ fn related_links_for(conn: &Connection, detail: &serde_json::Value) -> Result<Ve
         .collect())
 }
 
+/// 把生效偏好压成带极性的摘要：【多推/偏好】目标词；【少推/避开】目标词。
+/// 极性绝对不能丢，否则“少推”主题会被规划器误当成搜索主线。
+fn format_prefs_summary(prefs: &[crate::preferences::ActivePreference]) -> String {
+    prefs
+        .iter()
+        .filter(|p| !p.target.trim().is_empty())
+        .map(|p| {
+            if p.weight > 0.0 {
+                format!("【多推/偏好】{}", p.target.trim())
+            } else if p.weight < 0.0 {
+                format!("【少推/避开】{}", p.target.trim())
+            } else {
+                p.target.trim().to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
 pub async fn run_task(
     db: &Mutex<Connection>,
     cfg: &LlmConfig,
@@ -360,7 +379,7 @@ pub async fn run_task(
     use crate::agent::planner::{self, PlannerProvider};
     use crate::agent::{emit_progress, step, status};
 
-    let (task, provider_configs, rss_feeds, metas, prefs, prefs_summary, exploration_enabled) = {
+    let (task, provider_configs, rss_feeds, metas, prefs, prefs_summary, profile_hint, exploration_enabled) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let task = tasks::load_config(&conn, task_id)
             .map_err(|e| format!("读取任务失败: {e}"))?
@@ -370,13 +389,10 @@ pub async fn run_task(
         let metas = providers::metas(&conn);
         let prefs = crate::preferences::active_weighted(&conn).unwrap_or_default();
         let exploration_enabled = crate::settings::brief_exploration_enabled(&conn);
-        // 任务级品味规则目前先用全局生效偏好摘要，画像表就绪后替换为个人画像文本
-        let prefs_summary = prefs
-            .iter()
-            .map(|p| format!("{}:{}", p.kind, p.target))
-            .collect::<Vec<_>>()
-            .join("；");
-        (task, configs, feeds, metas, prefs, prefs_summary, exploration_enabled)
+        let profile_hint = crate::settings::profile_hint(&conn);
+        // 偏好摘要必须显式带出正负极性，否则模型会把“少推/避开”的主题当成搜索主线
+        let prefs_summary = format_prefs_summary(&prefs);
+        (task, configs, feeds, metas, prefs, prefs_summary, profile_hint, exploration_enabled)
     };
 
     let since = chrono::Utc::now().timestamp() - task.window_days.max(1) * 86400;
@@ -425,7 +441,7 @@ pub async fn run_task(
         emit_progress(app, task_id, step::PLAN, status::WARN, "任务没有可用的情报源，请检查信源开关与密钥配置");
     }
     let (mut plan, degraded) =
-        planner::plan_queries(cfg, &task, &available, "", &prefs_summary).await;
+        planner::plan_queries(cfg, &task, &available, &profile_hint, &prefs_summary).await;
 
     // arXiv 延迟判定：规划与降级后若仍无有效的 arXiv 英文查询，才记入 missing
     if available.iter().any(|p| p.id == "arxiv")
@@ -494,7 +510,7 @@ pub async fn run_task(
 
     // Step 5 · LLM 批量语义审校 + 跨源合并重排
     emit_progress(app, task_id, step::RERANK, status::RUNNING, "正在语义审校与跨源合并重排");
-    let top_n = 20.min(scored.len());
+    let top_n = 15.min(scored.len());
     let batch: Vec<crate::agent::Candidate> = scored[..top_n].to_vec();
     let (mut outcome, rerank_degraded) = if batch.is_empty() {
         (
@@ -1325,6 +1341,33 @@ fn fallback_digest(task_name: &str, selected: &[crate::agent::Candidate]) -> Bri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefs_summary_keeps_negative_polarity() {
+        let prefs = vec![
+            crate::preferences::ActivePreference {
+                kind: "keyword".to_string(),
+                target: "大模型".to_string(),
+                weight: 2.0,
+            },
+            crate::preferences::ActivePreference {
+                kind: "keyword".to_string(),
+                target: "政策".to_string(),
+                weight: -3.0,
+            },
+            crate::preferences::ActivePreference {
+                kind: "keyword".to_string(),
+                target: "备案".to_string(),
+                weight: -1.0,
+            },
+        ];
+        let summary = format_prefs_summary(&prefs);
+        assert!(summary.contains("【多推/偏好】大模型"), "多推极性丢失: {summary}");
+        assert!(summary.contains("【少推/避开】政策"), "少推极性丢失: {summary}");
+        assert!(summary.contains("【少推/避开】备案"), "少推极性丢失: {summary}");
+        // 负权重绝不能退化成光秃秃的关键词，否则规划器会反向理解
+        assert!(!summary.contains("keyword:政策"), "不应再输出无极性格式: {summary}");
+    }
 
     fn sample(title: &str, snippet: &str) -> NewItem {
         NewItem {

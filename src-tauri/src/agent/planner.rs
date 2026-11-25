@@ -101,7 +101,8 @@ const PLANNER_PROMPT: &str = r#"你是 InteBuddy 的情报检索规划器。输�
 5. domains 只有在 provider 的 supportsDomainFilter 为 true 时才有意义，否则留空数组。
 6. 每组 query 都不能为空字符串。
 7. rationale 和每条 reason 用简短中文说明，方便用户看懂 Agent 为什么这么搜。
-8. 只输出 JSON，不要解释或代码块标记。"#;
+8. 严禁为 taskPreferences 中标注【少推/避开】的主题、以及 blocks（屏蔽词）中的主题规划任何检索词；标注【多推/偏好】的主题可以适当倾斜。
+9. 只输出 JSON，不要解释或代码块标记。"#;
 
 /// 从模型输出中容错解析检索计划：支持围栏、前后叙述文字、字段缺失或类型异常。
 pub fn parse_plan(content: &str) -> Result<SearchPlan, String> {

@@ -141,7 +141,7 @@ export default function RunProgressPanel({ steps, running }: Props) {
             <li key={row.step} className={`rp-step rp-${row.status}`}>
               <StatusIcon status={row.status} />
               <span className="rp-step-label">{STEP_LABELS[row.step]}</span>
-              <span className="rp-step-detail">{row.detail}</span>
+              <span className="rp-step-detail" title={row.detail}>{row.detail}</span>
             </li>
           ))}
         </ul>
