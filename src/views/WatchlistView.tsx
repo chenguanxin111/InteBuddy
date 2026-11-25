@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { ItemDraft, Priority, Watchlist, WatchlistItem } from "../types";
 import {
@@ -34,24 +34,54 @@ const STATE_LABELS: Record<string, string> = {
 
 function icon(name: "chat" | "pause" | "play" | "trash" | "plus" | "external" | "probe" | "skip") {
   const paths: Record<string, ReactNode> = {
-    chat: <path d="M20 15a3 3 0 0 1-3 3H9l-5 3v-5a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Z" />,
-    pause: <><path d="M9 5v14M15 5v14" /></>,
+    chat: (
+      <path d="M20 15a3 3 0 0 1-3 3H9l-5 3v-5a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Z" />
+    ),
+    pause: <path d="M9 5v14M15 5v14" />,
     play: <path d="m8 5 11 7-11 7Z" />,
-    trash: <><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" /></>,
+    trash: <path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" />,
     plus: <path d="M12 5v14M5 12h14" />,
-    external: <><path d="M14 4h6v6M20 4l-9 9" /><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></>,
-    probe: <><circle cx="11" cy="11" r="7" /><path d="m16.5 16.5 4.5 4.5" /></>,
-    skip: <><path d="m4 6 7 6-7 6Z" /><path d="M14 6v12" /></>,
+    external: (
+      <>
+        <path d="M14 4h6v6M20 4l-9 9" />
+        <path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" />
+      </>
+    ),
+    probe: (
+      <>
+        <circle cx="11" cy="11" r="7" />
+        <path d="m16.5 16.5 4.5 4.5" />
+      </>
+    ),
+    skip: (
+      <>
+        <path d="m4 6 7 6-7 6Z" />
+        <path d="M14 6v12" />
+      </>
+    ),
   };
   return (
-    <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
       {paths[name]}
     </svg>
   );
 }
 
 export default function WatchlistView({
-  watchlist, items, onChanged, onDeleted, onAddItem, onAddToChat,
+  watchlist,
+  items,
+  onChanged,
+  onDeleted,
+  onAddItem,
+  onAddToChat,
 }: Props) {
   const [priorityFilter, setPriorityFilter] = useState<Priority | "ALL">("ALL");
   const [stateFilter, setStateFilter] = useState<string>("ALL");
@@ -60,11 +90,34 @@ export default function WatchlistView({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [adding, setAdding] = useState(false);
-  const [addForm, setAddForm] = useState({ name: "", level: "", priority: "P1" as Priority, estimatedWindow: "" });
+  const [addForm, setAddForm] = useState({
+    name: "",
+    level: "",
+    priority: "P1" as Priority,
+    estimatedWindow: "",
+  });
   const [savingAdd, setSavingAdd] = useState(false);
   const [probing, setProbing] = useState(false);
   const [probeItemId, setProbeItemId] = useState<number | null>(null);
-  const [progress, setProgress] = useState<{ current: number; total: number; name: string; detail: string } | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const [progress, setProgress] = useState<{
+    current: number;
+    total: number;
+    name: string;
+    detail: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    function onDocDown(event: MouseEvent) {
+      if (!moreMenuRef.current?.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [moreMenuOpen]);
 
   useEffect(() => {
     const un = listenWatchlistProgress((p) => {
@@ -81,18 +134,23 @@ export default function WatchlistView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [watchlist.id]);
 
-  const counts = useMemo(() => ({
-    P0: items.filter((i) => i.priority === "P0").length,
-    P1: items.filter((i) => i.priority === "P1").length,
-    P2: items.filter((i) => i.priority === "P2").length,
-  }), [items]);
+  const counts = useMemo(
+    () => ({
+      P0: items.filter((i) => i.priority === "P0").length,
+      P1: items.filter((i) => i.priority === "P1").length,
+      P2: items.filter((i) => i.priority === "P2").length,
+    }),
+    [items]
+  );
 
   const filtered = useMemo(() => {
     return items.filter((item) => {
       if (priorityFilter !== "ALL" && item.priority !== priorityFilter) return false;
       if (stateFilter !== "ALL" && item.state !== stateFilter) return false;
       if (keyword.trim()) {
-        const hay = `${item.name} ${item.category ?? ""} ${item.organizer ?? ""} ${item.notes ?? ""}`.toLowerCase();
+        const hay = `${item.name} ${item.category ?? ""} ${item.organizer ?? ""} ${
+          item.notes ?? ""
+        }`.toLowerCase();
         if (!hay.includes(keyword.trim().toLowerCase())) return false;
       }
       return true;
@@ -215,176 +273,397 @@ export default function WatchlistView({
 
   return (
     <div className="watchlist-view">
-      <header className="wl-header">
-        <div>
-          <h1>{watchlist.name}</h1>
-          <p className="wl-sub">
-            {watchlist.sourceFile ? `来源：${watchlist.sourceFile}` : "手动创建的清单"}
-          </p>
-        </div>
-        <div className="wl-header-actions">
-          <div className="wl-stats">
-            <span className="wl-stat">总计 <b>{watchlist.itemCount}</b></span>
-            <span className="wl-stat stat-p0">P0 重点 <b>{counts.P0}</b></span>
-            <span className="wl-stat stat-p1">P1 关注 <b>{counts.P1}</b></span>
-            <span className="wl-stat stat-p2">P2 备选 <b>{counts.P2}</b></span>
+      {/* 统一 44px Notion 风格顶栏 */}
+      <header className="ws-topbar">
+        <div className="ws-topbar-left">
+          <div className="ws-crumb">
+            <span className="ws-crumb-muted">时刻表清单</span>
+            <span className="ws-crumb-sep">/</span>
+            <span className="ws-crumb-current">{watchlist.name}</span>
           </div>
-          <button className="primary wl-addtochat" disabled={probing} onClick={() => void runBatch()} title="对到期条目分批联网摸底（最多 5 条）">
-            {icon("probe")} {probing ? "摸底中…" : "分批摸底"}
+          {watchlist.status === "paused" ? (
+            <span className="wl-paused-pill">已暂停</span>
+          ) : null}
+        </div>
+
+        <div className="ws-topbar-right">
+          <button
+            type="button"
+            className="nb-btn nb-btn-primary"
+            disabled={probing}
+            onClick={() => void runBatch()}
+            title="对到期条目分批联网摸底（最多 5 条）"
+          >
+            {icon("probe")}
+            {probing ? "摸底中…" : "分批摸底"}
           </button>
-          <button className="ghost wl-addtochat" onClick={onAddToChat} title="把清单带进对话">
-            {icon("chat")} 加入对话
+          <button
+            type="button"
+            className={`nb-btn nb-btn-ghost${adding ? " on" : ""}`}
+            onClick={() => setAdding((v) => !v)}
+            title="手动添加单条竞赛"
+          >
+            {icon("plus")} 添加
           </button>
-          <button className="ghost" onClick={() => void toggleStatus()} title={watchlist.status === "active" ? "暂停追踪" : "恢复追踪"}>
-            {icon(watchlist.status === "active" ? "pause" : "play")}
-            {watchlist.status === "active" ? "暂停追踪" : "恢复追踪"}
+          <button
+            type="button"
+            className="nb-btn nb-btn-ghost"
+            onClick={onAddToChat}
+            title="把清单带进对话"
+          >
+            加入对话
           </button>
-          <button className="ghost" onClick={() => setAdding((v) => !v)} title="手动添加单条竞赛">
-            {icon("plus")} 手动添加
-          </button>
-          <button className="danger" onClick={onDeleted} title="删除清单">
-            {icon("trash")} 删除清单
-          </button>
+
+          <div className="nb-menu-anchor" ref={moreMenuRef}>
+            <button
+              type="button"
+              className="nb-icon-btn"
+              title="更多操作"
+              aria-label="更多操作"
+              onClick={() => setMoreMenuOpen((v) => !v)}
+            >
+              <svg viewBox="0 0 16 16" fill="currentColor" width="14" height="14">
+                <circle cx="3.5" cy="8" r="1.2" />
+                <circle cx="8" cy="8" r="1.2" />
+                <circle cx="12.5" cy="8" r="1.2" />
+              </svg>
+            </button>
+            {moreMenuOpen ? (
+              <div className="nb-menu">
+                <button
+                  type="button"
+                  className="nb-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    void toggleStatus();
+                  }}
+                >
+                  {watchlist.status === "active" ? "暂停追踪" : "恢复追踪"}
+                </button>
+                <button
+                  type="button"
+                  className="nb-menu-item danger"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    onDeleted();
+                  }}
+                >
+                  删除清单
+                </button>
+              </div>
+            ) : null}
+          </div>
         </div>
       </header>
 
-      {notice ? <p className="status">{notice}</p> : null}
-      {error ? <p className="err">{error}</p> : null}
-
-      {progress ? (
-        <div className="wl-probe-bar">
-          <div className="wl-probe-text">
-            {progress.detail} · {progress.current}/{progress.total} · {progress.name}
-          </div>
-          <div className="wl-probe-track">
-            <div style={{ width: `${progress.total ? Math.min(100, (progress.current / progress.total) * 100) : 0}%` }} />
-          </div>
-        </div>
-      ) : null}
-
-      {adding ? (
-        <div className="wl-inline-add">
-          <label className="field"><span>名称</span><input value={addForm.name} onChange={(e) => setAddForm({ ...addForm, name: e.target.value })} placeholder="竞赛名称" /></label>
-          <label className="field"><span>级别</span><input value={addForm.level} onChange={(e) => setAddForm({ ...addForm, level: e.target.value })} placeholder="如：国家级" /></label>
-          <label className="field"><span>分级</span>
-            <select className={`wl-pri-select pri-${addForm.priority}`} value={addForm.priority} onChange={(e) => setAddForm({ ...addForm, priority: e.target.value as Priority })}>
-              {PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
-            </select>
-          </label>
-          <label className="field"><span>预计时间</span><input value={addForm.estimatedWindow} onChange={(e) => setAddForm({ ...addForm, estimatedWindow: e.target.value })} placeholder="如：每年3-4月" /></label>
-          <div className="wl-inline-actions">
-            <button className="primary" disabled={savingAdd} onClick={() => void submitAdd()}>{savingAdd ? "添加中…" : "确认"}</button>
-            <button className="ghost" onClick={() => setAdding(false)}>取消</button>
+      <div className="wl-body">
+        <div className="wl-page-head">
+          <h1>{watchlist.name}</h1>
+          <div className="wl-meta-strip">
+            <span>
+              {watchlist.sourceFile ? `来源：${watchlist.sourceFile}` : "手动创建的清单"}
+            </span>
+            <span className="meta-dot">·</span>
+            <span>共 {watchlist.itemCount} 项</span>
+            <span className="meta-dot">·</span>
+            <span className="wl-stat-inline">
+              <i className="wl-dot p0" /> P0 {counts.P0}
+            </span>
+            <span className="wl-stat-inline">
+              <i className="wl-dot p1" /> P1 {counts.P1}
+            </span>
+            <span className="wl-stat-inline">
+              <i className="wl-dot p2" /> P2 {counts.P2}
+            </span>
           </div>
         </div>
-      ) : null}
 
-      <div className="wl-filters">
-        <div className="chip-row">
-          <span className="filter-label">分级</span>
-          <button className={`filter-pill ${priorityFilter === "ALL" ? "on" : ""}`} onClick={() => setPriorityFilter("ALL")}>全部 <span className="pill-count">{items.length}</span></button>
-          {PRIORITIES.map((p) => (
-            <button key={p} className={`filter-pill pill-${p} ${priorityFilter === p ? "on" : ""}`} onClick={() => setPriorityFilter(p)}>
-              {p} <span className="pill-count">{counts[p]}</span>
-            </button>
-          ))}
-        </div>
-        <div className="chip-row">
-          <span className="filter-label">状态</span>
-          <button className={`filter-pill ${stateFilter === "ALL" ? "on" : ""}`} onClick={() => setStateFilter("ALL")}>全部</button>
-          {Object.entries(STATE_LABELS).map(([key, label]) => (
-            <button key={key} className={`filter-pill ${stateFilter === key ? "on" : ""}`} onClick={() => setStateFilter(key)}>{label}</button>
-          ))}
-        </div>
-        <div className="chip-row">
-          <input
-            className="wl-search"
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-            placeholder="搜索名称 / 类别 / 主办方 / 备注…"
-          />
-        </div>
-      </div>
+        {notice ? <p className="status">{notice}</p> : null}
+        {error ? <p className="err">{error}</p> : null}
 
-      {selected.size > 0 ? (
-        <div className="wl-batch">
-          已选 {selected.size} 项 ·
-          {PRIORITIES.map((p) => (
-            <button key={p} className="chip-btn" onClick={() => void applyBatch(p)}>设为 {p}</button>
-          ))}
-          <button className="ghost" onClick={() => setSelected(new Set())}>取消选择</button>
-        </div>
-      ) : null}
-
-      <div className="wl-list">
-        {filtered.length === 0 ? (
-          <p className="hint">没有匹配的条目</p>
-        ) : (
-          filtered.map((item) => (
-            <div className={`wl-card pri-${item.priority} ${selected.has(item.id) ? "selected" : ""}`} key={item.id}>
-              <input
-                type="checkbox"
-                checked={selected.has(item.id)}
-                onChange={() => toggleSelect(item.id)}
-                title="选择该条目"
-              />
-              <div className="wl-card-main">
-                <div className="wl-card-title">{item.name}</div>
-                <div className="wl-card-meta">
-                  <span className="badge">{item.level ?? "未标注级别"}</span>
-                  {item.category ? <span className="tag">{item.category}</span> : null}
-                  {item.organizer ? <span>{item.organizer}</span> : null}
-                  <span className={`wl-state state-${item.state.toLowerCase()}`}>
-                    {STATE_LABELS[item.state] ?? item.state}
-                  </span>
-                  <span>
-                    {item.exactDeadline
-                      ? `截止 ${item.exactDeadline}`
-                      : item.estimatedWindow
-                        ? `预计 ${item.estimatedWindow}`
-                        : "时间待摸底"}
-                  </span>
-                </div>
-                {item.triageReason ? <div className="wl-reason">AI 理由：{item.triageReason}</div> : null}
-                {item.latestUpdate ? <div className="wl-update">进展：{item.latestUpdate}</div> : null}
-                <div className="wl-card-sub">
-                  {item.lastCheckedAt ? <span>上次核验 {item.lastCheckedAt.slice(5, 16)}</span> : null}
-                  {item.nextCheckAt ? <span>下次巡检 {item.nextCheckAt.slice(0, 10)}</span> : null}
-                  {!item.lastCheckedAt && !item.nextCheckAt ? <span>尚未核验，待摸底</span> : null}
-                </div>
-                {item.verifiedUrl ? (
-                  <button className="wl-link" onClick={() => void openExternal(item.verifiedUrl!)} title="在新浏览器打开官网">
-                    官网链接 {icon("external")}
-                  </button>
-                ) : null}
-              </div>
-              <div className="wl-card-actions">
-                <button
-                  className="wl-icon-btn"
-                  title="立即核验"
-                  disabled={probeItemId === item.id}
-                  onClick={() => void runProbe(item)}
-                >
-                  {icon("probe")}
-                </button>
-                {item.state === "EXPIRED" ? (
-                  <button className="wl-icon-btn" title="滚动至下一年" onClick={() => void rollover(item)}>
-                    {icon("skip")}
-                  </button>
-                ) : null}
-                <select
-                  className={`wl-pri-select pri-${item.priority}`}
-                  value={item.priority}
-                  onChange={(e) => void changePriority(item, e.target.value as Priority)}
-                  title="调整分级"
-                >
-                  {PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
-                </select>
-                <button className="wl-remove" title="删除条目" onClick={() => void removeItem(item)}>×</button>
-              </div>
+        {progress ? (
+          <div className="wl-probe-bar">
+            <div className="wl-probe-text">
+              {progress.detail} · {progress.current}/{progress.total} · {progress.name}
             </div>
-          ))
-        )}
+            <div className="wl-probe-track">
+              <div
+                style={{
+                  width: `${
+                    progress.total ? Math.min(100, (progress.current / progress.total) * 100) : 0
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        ) : null}
+
+        {adding ? (
+          <div className="wl-inline-add">
+            <label className="field">
+              <span>名称</span>
+              <input
+                value={addForm.name}
+                onChange={(e) => setAddForm({ ...addForm, name: e.target.value })}
+                placeholder="竞赛名称"
+              />
+            </label>
+            <label className="field">
+              <span>级别</span>
+              <input
+                value={addForm.level}
+                onChange={(e) => setAddForm({ ...addForm, level: e.target.value })}
+                placeholder="如：国家级"
+              />
+            </label>
+            <label className="field">
+              <span>分级</span>
+              <select
+                className={`wl-pri-select pri-${addForm.priority}`}
+                value={addForm.priority}
+                onChange={(e) =>
+                  setAddForm({ ...addForm, priority: e.target.value as Priority })
+                }
+              >
+                {PRIORITIES.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>预计时间</span>
+              <input
+                value={addForm.estimatedWindow}
+                onChange={(e) => setAddForm({ ...addForm, estimatedWindow: e.target.value })}
+                placeholder="如：每年3-4月"
+              />
+            </label>
+            <div className="wl-inline-actions">
+              <button
+                type="button"
+                className="nb-btn nb-btn-primary"
+                disabled={savingAdd}
+                onClick={() => void submitAdd()}
+              >
+                {savingAdd ? "添加中…" : "确认"}
+              </button>
+              <button
+                type="button"
+                className="nb-btn nb-btn-ghost"
+                onClick={() => setAdding(false)}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* 单行 Notion Database 过滤工具栏 */}
+        <div className="wl-toolbar">
+          <div className="wl-tabs" role="tablist" aria-label="按分级筛选">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={priorityFilter === "ALL"}
+              className={`wl-tab-btn${priorityFilter === "ALL" ? " active" : ""}`}
+              onClick={() => setPriorityFilter("ALL")}
+            >
+              全部 <span className="wl-tab-num">{items.length}</span>
+            </button>
+            {PRIORITIES.map((p) => (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={priorityFilter === p}
+                key={p}
+                className={`wl-tab-btn${priorityFilter === p ? " active" : ""}`}
+                onClick={() => setPriorityFilter(p)}
+              >
+                {p} <span className="wl-tab-num">{counts[p]}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="wl-toolbar-right">
+            <select
+              className="wl-state-select"
+              value={stateFilter}
+              onChange={(e) => setStateFilter(e.target.value)}
+              aria-label="按状态筛选"
+            >
+              <option value="ALL">全部状态</option>
+              {Object.entries(STATE_LABELS).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+
+            <div className="wl-search-box">
+              {icon("probe")}
+              <input
+                value={keyword}
+                onChange={(e) => setKeyword(e.target.value)}
+                placeholder="筛选名称、类别、主办方…"
+              />
+            </div>
+          </div>
+        </div>
+
+        {selected.size > 0 ? (
+          <div className="wl-batch">
+            <span>已选 {selected.size} 项</span>
+            <div className="wl-batch-actions">
+              {PRIORITIES.map((p) => (
+                <button
+                  type="button"
+                  key={p}
+                  className="nb-btn nb-btn-outline"
+                  onClick={() => void applyBatch(p)}
+                >
+                  设为 {p}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="nb-btn nb-btn-ghost"
+                onClick={() => setSelected(new Set())}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* 紧凑无框数据库行列表 */}
+        <div className="wl-table">
+          {filtered.length === 0 ? (
+            <p className="hint wl-empty-hint">没有匹配的条目。</p>
+          ) : (
+            filtered.map((item) => {
+              const subtitleParts = [
+                item.level,
+                item.category,
+                item.organizer,
+              ].filter(Boolean);
+              const dateText = item.exactDeadline
+                ? `截止 ${item.exactDeadline}`
+                : item.estimatedWindow
+                  ? `预计 ${item.estimatedWindow}`
+                  : "时间待摸底";
+              return (
+                <div
+                  className={`wl-row${selected.has(item.id) ? " selected" : ""}`}
+                  key={item.id}
+                >
+                  <div className="wl-row-left">
+                    <input
+                      type="checkbox"
+                      checked={selected.has(item.id)}
+                      onChange={() => toggleSelect(item.id)}
+                      title="选择该条目"
+                    />
+                    <select
+                      className={`wl-pri-badge pri-${item.priority}`}
+                      value={item.priority}
+                      onChange={(e) => void changePriority(item, e.target.value as Priority)}
+                      title="调整分级"
+                    >
+                      {PRIORITIES.map((p) => (
+                        <option key={p} value={p}>
+                          {p}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="wl-row-main">
+                    <div className="wl-row-title-line">
+                      <span className="wl-row-title">{item.name}</span>
+                      {subtitleParts.length > 0 ? (
+                        <span className="wl-row-tags">{subtitleParts.join(" · ")}</span>
+                      ) : null}
+                      {item.verifiedUrl ? (
+                        <button
+                          type="button"
+                          className="wl-row-ext"
+                          onClick={() => void openExternal(item.verifiedUrl!)}
+                          title="在新浏览器打开官网"
+                        >
+                          官网 {icon("external")}
+                        </button>
+                      ) : null}
+                    </div>
+
+                    {item.latestUpdate ? (
+                      <div className="wl-row-desc">{item.latestUpdate}</div>
+                    ) : item.triageReason ? (
+                      <div className="wl-row-desc muted">{item.triageReason}</div>
+                    ) : null}
+
+                    <div className="wl-row-audit">
+                      {item.triageReason && item.latestUpdate ? (
+                        <span className="wl-row-reason-inline" title={item.triageReason}>
+                          AI：{item.triageReason}
+                        </span>
+                      ) : null}
+                      {item.lastCheckedAt ? (
+                        <span>上次核验 {item.lastCheckedAt.slice(5, 16)}</span>
+                      ) : null}
+                      {item.nextCheckAt ? (
+                        <span>下次巡检 {item.nextCheckAt.slice(0, 10)}</span>
+                      ) : null}
+                      {!item.lastCheckedAt && !item.nextCheckAt ? (
+                        <span>尚未核验</span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="wl-row-right">
+                    <div className="wl-row-status-col">
+                      <span className={`wl-state-dot state-${item.state.toLowerCase()}`}>
+                        {STATE_LABELS[item.state] ?? item.state}
+                      </span>
+                      <span className="wl-row-date">{dateText}</span>
+                    </div>
+
+                    <div className="wl-row-hover-actions">
+                      <button
+                        type="button"
+                        className="nb-icon-btn"
+                        title="立即核验"
+                        disabled={probeItemId === item.id}
+                        onClick={() => void runProbe(item)}
+                      >
+                        {icon("probe")}
+                      </button>
+                      {item.state === "EXPIRED" ? (
+                        <button
+                          type="button"
+                          className="nb-icon-btn"
+                          title="滚动至下一年"
+                          onClick={() => void rollover(item)}
+                        >
+                          {icon("skip")}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="nb-icon-btn danger"
+                        title="删除条目"
+                        onClick={() => void removeItem(item)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
     </div>
   );

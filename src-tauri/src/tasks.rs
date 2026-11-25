@@ -48,11 +48,14 @@ pub fn compute_next(freq_type: &str, freq_time: &str, freq_days: &[i64]) -> Opti
 }
 
 /// 到期且需要执行的任务 id
-pub fn due_ids(conn: &Connection, now: &str) -> rusqlite::Result<Vec<i64>> {    let mut stmt = conn.prepare(
+pub fn due_ids(conn: &Connection, now: &str) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
         "SELECT id FROM tasks
           WHERE status = 'active'
-            AND freq_type != 'manual'
-            AND (next_run_at IS NULL OR next_run_at <= ?1)
+            AND (
+              (freq_type != 'manual' AND (next_run_at IS NULL OR next_run_at <= ?1))
+              OR (freq_type = 'manual' AND next_run_at IS NOT NULL AND next_run_at <= ?1)
+            )
           ORDER BY id",
     )?;
     let rows = stmt.query_map(params![now], |row| row.get(0))?;
@@ -64,6 +67,24 @@ pub fn active_ids(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     let mut stmt = conn.prepare("SELECT id FROM tasks WHERE status = 'active' ORDER BY id")?;
     let rows = stmt.query_map([], |row| row.get(0))?;
     rows.collect()
+}
+
+/// 验收用：把任务恢复启用并把下次执行时间推到 delay 秒后。
+/// 只改 status / next_run_at，保留原 freq_type 与 freq_time，执行后由 scheduler 按原周期重算。
+pub fn schedule_test_run(conn: &Connection, id: i64, delay_seconds: i64) -> rusqlite::Result<String> {
+    let delay = delay_seconds.clamp(30, 600);
+    let next = (chrono::Local::now() + chrono::Duration::seconds(delay))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let affected = conn.execute(
+        "UPDATE tasks SET status = 'active', next_run_at = ?2, updated_at = datetime('now','localtime')
+          WHERE id = ?1",
+        params![id, next],
+    )?;
+    if affected == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(next)
 }
 
 /// 启动时补齐缺失的下次执行时间
@@ -554,6 +575,89 @@ mod tests {
     #[test]
     fn manual_task_has_no_next_run() {
         assert!(compute_next("manual", "09:00", &[1]).is_none());
+    }
+
+    #[test]
+    fn schedule_test_run_reactivates_and_keeps_frequency() {
+        use chrono::NaiveDateTime;
+
+        let conn = memory_db();
+        conn.execute(
+            "INSERT INTO tasks (name, status, freq_type, freq_time) VALUES ('日报A', 'paused', 'weekly', '09:15')",
+            [],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+
+        let next = schedule_test_run(&conn, id, 120).unwrap();
+        let (status, freq_type, freq_time, next_run): (String, String, String, Option<String>) = conn
+            .query_row(
+                "SELECT status, freq_type, freq_time, next_run_at FROM tasks WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "active", "测试触发应把 paused 任务恢复为 active");
+        assert_eq!(freq_type, "weekly", "不得破坏原 freq_type");
+        assert_eq!(freq_time, "09:15", "不得破坏原 freq_time");
+        assert_eq!(next_run.as_deref(), Some(next.as_str()));
+
+        let parsed = NaiveDateTime::parse_from_str(&next, "%Y-%m-%d %H:%M:%S").unwrap();
+        let diff = (parsed - chrono::Local::now().naive_local()).num_seconds();
+        assert!((110..=130).contains(&diff), "下次执行应约在 2 分钟后，实际 {diff}s");
+    }
+
+    #[test]
+    fn schedule_test_run_clamps_delay_to_range() {
+        let conn = memory_db();
+        conn.execute("INSERT INTO tasks (name) VALUES ('日报B')", []).unwrap();
+        let id = conn.last_insert_rowid();
+        let next = schedule_test_run(&conn, id, 5).unwrap();
+        let parsed = chrono::NaiveDateTime::parse_from_str(&next, "%Y-%m-%d %H:%M:%S").unwrap();
+        let diff = (parsed - chrono::Local::now().naive_local()).num_seconds();
+        assert!((25..=40).contains(&diff), "小于 30 秒应被夹到 30 秒，实际 {diff}s");
+    }
+
+    #[test]
+    fn manual_task_scheduled_for_test_run_is_picked_up_by_due_ids() {
+        let conn = memory_db();
+        conn.execute(
+            "INSERT INTO tasks (name, status, freq_type, freq_time, next_run_at)
+             VALUES ('手动日报', 'active', 'manual', '09:00', NULL)",
+            [],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+
+        assert!(
+            due_ids(&conn, "2099-01-01 00:00:00").unwrap().is_empty(),
+            "未安排测试触发的手动任务不应到期"
+        );
+
+        let next = schedule_test_run(&conn, id, 120).unwrap();
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        assert!(
+            due_ids(&conn, &now).unwrap().is_empty(),
+            "未到测试触发时间前不应提前捞起"
+        );
+        assert_eq!(
+            due_ids(&conn, &next).unwrap(),
+            vec![id],
+            "手动任务调用 schedule_test_run 到点后必须能被 due_ids 查出"
+        );
+
+        // 模拟 scheduler 执行完毕后用 compute_next("manual", ..) -> None 清空 next_run_at
+        let after_run = compute_next("manual", "09:00", &[]);
+        assert!(after_run.is_none());
+        conn.execute(
+            "UPDATE tasks SET next_run_at = ?2 WHERE id = ?1",
+            params![id, after_run],
+        )
+        .unwrap();
+        assert!(
+            due_ids(&conn, "2099-01-01 00:00:00").unwrap().is_empty(),
+            "清空 next_run_at 后应恢复纯手动，不再被捞起"
+        );
     }
 
     fn memory_db() -> Connection {

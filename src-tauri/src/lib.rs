@@ -1985,6 +1985,35 @@ fn list_tasks(state: State<'_, AppState>) -> Result<Vec<tasks::TaskRow>, String>
     tasks::list(&conn).map_err(|e| format!("读取任务失败: {e}"))
 }
 
+/// 最近执行记录（默认 30 条，最多 50 条）
+#[tauri::command]
+fn list_recent_runs(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+) -> Result<Vec<runner::RunLogRow>, String> {
+    let limit = limit.unwrap_or(30).clamp(1, 50);
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    runner::list_recent_runs(&conn, limit).map_err(|e| format!("读取执行日志失败: {e}"))
+}
+
+/// 验收用：把任务下次执行时间推到 delay 秒后（默认 120，夹在 30~600），保留原周期设置
+#[tauri::command]
+fn schedule_task_test_run(
+    state: State<'_, AppState>,
+    task_id: i64,
+    delay_seconds: Option<i64>,
+) -> Result<String, String> {
+    let delay = delay_seconds.unwrap_or(120);
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let next = tasks::schedule_test_run(&conn, task_id, delay)
+        .map_err(|e| format!("设置测试触发时间失败: {e}"))?;
+    logging::info(&format!(
+        "任务 #{task_id} 已安排测试触发：{next}（约 {} 秒后）",
+        delay.clamp(30, 600)
+    ));
+    Ok(next)
+}
+
 #[tauri::command]
 fn delete_task(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
@@ -2665,6 +2694,8 @@ pub fn run() {
             update_chat_message_proposals,
             create_task,
             list_tasks,
+            list_recent_runs,
+            schedule_task_test_run,
             delete_task,
             get_task_draft,
             refine_task_intent,

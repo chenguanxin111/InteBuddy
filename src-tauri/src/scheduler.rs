@@ -85,6 +85,7 @@ async fn tick(app: &AppHandle) {
                 params![id, next],
             );
         }
+        let _ = app.emit("tasks://changed", ());
     }
 
     if ready > 0 {

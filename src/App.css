@@ -4061,3 +4061,320 @@ body.chat-resizing {
   margin-top: 3px;
   color: #5b564d;
 }
+
+/* ---------- 调度与运行日志 ---------- */
+.sched-page {
+  width: 100%;
+  max-width: 860px;
+}
+
+.sched-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sched-head-side {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sched-refresh {
+  border-color: #e4dfd4;
+  background: #fbfaf7;
+}
+
+.sched-refresh:hover {
+  background: #f1ede4;
+}
+
+.sched-quiet-tag {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid #ece5d8;
+  background: #f7f4ed;
+  font-size: 11.5px;
+  color: #8a8479;
+}
+
+.sched-quiet-tag.on {
+  border-color: #efdfc2;
+  background: #fbf3e4;
+  color: #8a5a1f;
+}
+
+.sched-quiet-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 10px 0 2px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid #efdfc2;
+  background: #fbf3e4;
+  font-size: 12px;
+  color: #8a5a1f;
+}
+
+.sched-section {
+  margin-top: 14px;
+  padding: 14px 16px;
+  background: #ffffff;
+  border: 1px solid #e4dfd4;
+  border-radius: 12px;
+}
+
+.sched-section-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.sched-section-head h3 {
+  margin: 0;
+  font-size: 14px;
+  color: #2f2b24;
+}
+
+.sched-section-tip {
+  font-size: 11.5px;
+  color: #a7a198;
+}
+
+.sched-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 10px 0;
+}
+
+.sched-row + .sched-row {
+  border-top: 1px solid #f3efe6;
+}
+
+.sched-row-main {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.sched-row-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sched-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #2f2b24;
+}
+
+.sched-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: #8a8479;
+}
+
+.sched-last-run {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sched-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.sched-btn {
+  padding: 5px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: #6f6a61;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.sched-btn:hover {
+  background: #f1ede4;
+  color: #2f2b24;
+}
+
+.sched-btn.primary {
+  border-color: #cfe0d6;
+  background: #f6faf7;
+  color: #2d5c4d;
+}
+
+.sched-btn.primary:hover {
+  background: #e4f0e9;
+}
+
+.sched-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.sched-tag {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #f1ede4;
+  color: #5b564d;
+  font-size: 11px;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+
+.sched-tag.on {
+  background: #e4f0e9;
+  color: #1f4b3a;
+}
+
+.sched-tag.off {
+  background: #f7f4ed;
+  color: #8a8479;
+}
+
+.sched-tag.trigger {
+  background: #eef4f0;
+  color: #2d5c4d;
+}
+
+.sched-tag.status.success {
+  background: #e4f0e9;
+  color: #1f4b3a;
+}
+
+.sched-tag.status.partial {
+  background: #fbf3e4;
+  color: #8a5a1f;
+}
+
+.sched-tag.status.failed {
+  background: #f7eae6;
+  color: #a5483f;
+}
+
+.sched-tag.status.running {
+  background: #eef2ef;
+  color: #5d7a6e;
+}
+
+.sched-tag.inline {
+  padding: 0 6px;
+  font-size: 10.5px;
+  line-height: 1.55;
+}
+
+.sched-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 2px 0 12px;
+}
+
+.sched-logs {
+  display: flex;
+  flex-direction: column;
+}
+
+.sched-log {
+  padding: 10px 0;
+  border-top: 1px solid #f3efe6;
+}
+
+.sched-log:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+
+.sched-log-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sched-log-head .sched-link {
+  margin-left: auto;
+}
+
+.sched-log-time {
+  font-size: 11.5px;
+  color: #9a948a;
+  font-variant-numeric: tabular-nums;
+}
+
+.sched-log-task {
+  font-size: 13px;
+  font-weight: 600;
+  color: #2f2b24;
+}
+
+.sched-log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 5px;
+  font-size: 11.5px;
+  color: #8a8479;
+}
+
+.sched-log-line {
+  margin-top: 5px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #8a8479;
+}
+
+.sched-log-line.danger {
+  color: #a5483f;
+}
+
+.sched-link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #2d5c4d;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.sched-link:hover {
+  color: #245043;
+  text-decoration: underline;
+}
+
+@media (max-width: 720px) {
+  .sched-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .sched-row-main {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
+  .sched-actions {
+    width: 100%;
+  }
+}

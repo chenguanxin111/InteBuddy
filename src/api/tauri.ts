@@ -41,6 +41,7 @@ import type {
   ProviderMeta,
   ProviderTestResult,
   RunProgressEvent,
+  RunLogRow,
   RunSummary,
   RssFeed,
   SchedulerSettings,
@@ -61,6 +62,14 @@ export const deleteTask = (id: number) => invoke<boolean>("delete_task", { id })
 export const getTaskDraft = (id: number) => invoke<Draft>("get_task_draft", { id });
 export const toggleTaskStatus = (id: number) =>
   invoke<TaskRow | null>("toggle_task_status", { id });
+
+/** 最近执行记录（默认 30 条，最多 50 条） */
+export const listRecentRuns = (limit = 30) =>
+  invoke<RunLogRow[]>("list_recent_runs", { limit });
+
+/** 验收用：把任务下次执行时间推到 delay 秒后（默认 120，范围 30~600） */
+export const scheduleTaskTestRun = (taskId: number, delaySeconds = 120) =>
+  invoke<string>("schedule_task_test_run", { taskId, delaySeconds });
 
 export const listItems = (limit = 100) => invoke<Item[]>("list_items", { limit });
 export const countItems = () => invoke<number>("count_items");

@@ -24,6 +24,7 @@ import {
   saveAnnotation,
   submitFeedback,
   toggleTaskStatus,
+  toggleWatchlistStatus,
   updateTask,
   countItems,
   listenBriefOpen,
@@ -89,10 +90,12 @@ import TaskEditorModal from "./components/TaskEditorModal";
 import BriefWorkspace from "./views/BriefView";
 import ItemsView from "./views/ItemsView";
 import MemoryView from "./views/MemoryView";
+import ScheduleView from "./views/ScheduleView";
 import SettingsView from "./views/SettingsView";
 import WatchlistView from "./views/WatchlistView";
 import WatchlistImportModal from "./components/WatchlistImportModal";
 import "./App.css";
+import "./styles/theme.css";
 
 const WELCOME_TEXT =
   "告诉我你关注什么，我会整理成监控任务；也可以把简报条目或选中的句子加进来，直接问我就行。";
@@ -1618,6 +1621,61 @@ export default function App() {
     }
   }
 
+  async function runTaskFromSchedule(taskId: number) {
+    if (running) return;
+    activeRunTaskRef.current = taskId;
+    setSelection({ kind: "task", taskId });
+    setWorkspace("brief");
+    setProgressTaskId(taskId);
+    setRunProgress([]);
+    setRunning(true);
+    setBriefError("");
+    setBriefMessage("");
+    try {
+      const summary = await runTaskNow(taskId);
+      setBrief(summary.brief);
+      setBriefMessage(
+        `抓取 ${summary.fetched} 条，入选 ${summary.included} 条，过滤 ${summary.filtered} 条`
+      );
+      setHistory(await listBriefs(taskId, 30));
+      setFiltered(summary.brief.id > 0 ? await listFilteredItems(summary.brief.id) : []);
+      await refreshAll();
+    } catch (e) {
+      setBriefError(String(e));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function toggleTaskStatusFromSchedule(taskId: number): Promise<string | null> {
+    try {
+      const updated = await toggleTaskStatus(taskId);
+      if (updated) {
+        setTasks((current) =>
+          current.map((task) => (task.id === updated.id ? updated : task))
+        );
+      }
+      return null;
+    } catch (e) {
+      const msg = String(e);
+      setToast(`切换任务状态失败：${msg}`);
+      return msg;
+    }
+  }
+
+  async function toggleWatchlistStatusFromSchedule(watchlistId: number): Promise<string | null> {
+    try {
+      await toggleWatchlistStatus(watchlistId);
+      setWatchlists(await listWatchlists());
+      void refreshDeadlines();
+      return null;
+    } catch (e) {
+      const msg = String(e);
+      setToast(`切换清单状态失败：${msg}`);
+      return msg;
+    }
+  }
+
   async function removeCurrentTask() {
     if (!selectedTask) return;
     if (!confirm(`确定删除任务「${selectedTask.name}」？历史简报会一并删除。`)) return;
@@ -1773,7 +1831,11 @@ export default function App() {
   const viewLabel = buildActiveViewContext()?.label ?? null;
 
   return (
-    <div className={`app${viewportWidth < 1000 ? " narrow" : ""}`}>
+    <div
+      className={`app${viewportWidth < 1000 ? " narrow" : ""}${
+        !taskbarOpen ? " sidebar-collapsed" : ""
+      }`}
+    >
       <Sidebar
         workspace={workspace}
         selectionKind={selection.kind}
@@ -1839,6 +1901,22 @@ export default function App() {
         ) : null}
 
         {workspace === "memory" ? <MemoryView refreshSignal={memoryVersion} /> : null}
+        {workspace === "schedule" ? (
+          <ScheduleView
+            tasks={tasks}
+            watchlists={watchlists}
+            running={running}
+            onRunTask={(taskId) => void runTaskFromSchedule(taskId)}
+            onToggleTaskStatus={(taskId) => toggleTaskStatusFromSchedule(taskId)}
+            onToggleWatchlistStatus={(watchlistId) =>
+              toggleWatchlistStatusFromSchedule(watchlistId)
+            }
+            onOpenWatchlist={(watchlistId) => void selectWatchlist(watchlistId)}
+            onOpenBrief={(briefId) => void openBriefById(briefId)}
+            onGoSettings={() => setWorkspace("settings")}
+            onRefresh={() => void refreshAll()}
+          />
+        ) : null}
         {workspace === "settings" ? (
           <SettingsView onProvidersChanged={() => void refreshProviders()} />
         ) : null}

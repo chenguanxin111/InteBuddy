@@ -306,8 +306,8 @@ export default function BriefArticle({
                 {item.title}
               </button>
               <div className="meta">
-                <span className="badge">{SOURCE_LABEL[item.source] ?? item.source}</span>
-                <span>{item.publishedAt.slice(0, 10)}</span>
+                <span className="brief-source-tag">{SOURCE_LABEL[item.source] ?? item.source}</span>
+                <span className="brief-date">{item.publishedAt.slice(0, 10)}</span>
                 {isExplorationItem(item) ? (
                   <span className="explore-tag">探索发现</span>
                 ) : null}
@@ -319,17 +319,6 @@ export default function BriefArticle({
                 <p className="relation">
                   与你关注点的关系：{renderHighlighted(item.relation, item)}
                 </p>
-              ) : null}
-
-              <button className="link" onClick={() => toggleReasons(item.id)}>
-                {expandedReasons.includes(item.id) ? "收起推荐理由" : "为什么推荐给我"}
-              </button>
-              {expandedReasons.includes(item.id) ? (
-                <ul className="reason-list">
-                  {recommendationReasons(item).map((reason) => (
-                    <li key={reason}>{reason}</li>
-                  ))}
-                </ul>
               ) : null}
 
               {item.relatedLinks && item.relatedLinks.length > 0 ? (
@@ -351,7 +340,7 @@ export default function BriefArticle({
 
               <div className="brief-actions">
                 <button
-                  className={`chip-btn feedback-btn${
+                  className={`brief-action-btn feedback-btn${
                     feedbackMap[item.id] === "up" ? " active-up" : ""
                   }`}
                   aria-pressed={feedbackMap[item.id] === "up"}
@@ -361,7 +350,7 @@ export default function BriefArticle({
                   有用
                 </button>
                 <button
-                  className={`chip-btn feedback-btn${
+                  className={`brief-action-btn feedback-btn${
                     feedbackMap[item.id] === "down" ? " active-down" : ""
                   }`}
                   aria-pressed={feedbackMap[item.id] === "down"}
@@ -370,21 +359,40 @@ export default function BriefArticle({
                 >
                   不感兴趣
                 </button>
-                <button className="chip-btn" onClick={() => onComment(item)}>
+                <button className="brief-action-btn" onClick={() => onComment(item)}>
                   短评
                 </button>
-                <button className="chip-btn" onClick={() => onDive(item)}>
+                <button className="brief-action-btn" onClick={() => onDive(item)}>
                   深挖
                 </button>
-                <button className="chip-btn" onClick={() => onAddContext(item)}>
+                <button className="brief-action-btn" onClick={() => onAddContext(item)}>
                   加入对话
                 </button>
+                <button
+                  className={`brief-action-btn${
+                    expandedReasons.includes(item.id) ? " on" : ""
+                  }`}
+                  onClick={() => toggleReasons(item.id)}
+                >
+                  {expandedReasons.includes(item.id) ? "收起理由" : "推荐理由"}
+                </button>
                 {annotationCount(item.id) > 0 ? (
-                  <button className="chip-btn annot" onClick={() => onShowAnnotations(item)}>
+                  <button
+                    className="brief-action-btn annot"
+                    onClick={() => onShowAnnotations(item)}
+                  >
                     批注 {annotationCount(item.id)}
                   </button>
                 ) : null}
               </div>
+
+              {expandedReasons.includes(item.id) ? (
+                <ul className="reason-list">
+                  {recommendationReasons(item).map((reason) => (
+                    <li key={reason}>{reason}</li>
+                  ))}
+                </ul>
+              ) : null}
             </article>
           ))}
         </div>

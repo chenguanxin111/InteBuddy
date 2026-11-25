@@ -369,6 +369,15 @@ fn format_prefs_summary(prefs: &[crate::preferences::ActivePreference]) -> Strin
         .join("；")
 }
 
+fn mark_run_failed(db: &Mutex<Connection>, run_id: i64, error: &str) {
+    if let Ok(conn) = db.lock() {
+        let _ = conn.execute(
+            "UPDATE runs SET status = 'failed', finished_at = datetime('now'), error = ?2 WHERE id = ?1",
+            params![run_id, error],
+        );
+    }
+}
+
 pub async fn run_task(
     db: &Mutex<Connection>,
     cfg: &LlmConfig,
@@ -526,6 +535,7 @@ pub async fn run_task(
         .map_err(|e| format!("创建执行记录失败: {e}"))?;
         conn.last_insert_rowid()
     };
+    let result: Result<RunSummary, String> = async {
     let mut seen_ids: HashSet<i64> = HashSet::new();
     let (mut scored, mut filtered_count) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
@@ -767,12 +777,6 @@ pub async fn run_task(
             }
         }
 
-        conn.execute(
-            "UPDATE runs SET status = ?2, finished_at = datetime('now') WHERE id = ?1",
-            params![run_id, if missing.is_empty() { "success" } else { "partial" }],
-        )
-        .ok();
-
         let rows = items::get_by_ids(&conn, &all_ids).map_err(|e| e.to_string())?;
         let by_id: HashMap<i64, items::ItemRow> =
             rows.into_iter().map(|row| (row.id, row)).collect();
@@ -780,6 +784,12 @@ pub async fn run_task(
             .iter()
             .map(|candidate| (candidate.id, candidate.detail.clone()))
             .collect();
+
+        conn.execute(
+            "UPDATE runs SET status = ?2, finished_at = datetime('now') WHERE id = ?1",
+            params![run_id, if missing.is_empty() { "success" } else { "partial" }],
+        )
+        .ok();
 
         let sections = digest
             .sections
@@ -834,6 +844,13 @@ pub async fn run_task(
         included,
         filtered: filtered_count,
     })
+    }
+    .await;
+
+    if let Err(ref err) = result {
+        mark_run_failed(db, run_id, err);
+    }
+    result
 }
 
 pub fn latest_brief(conn: &Connection) -> Result<Option<BriefView>, String> {
@@ -879,6 +896,78 @@ pub fn get_brief(conn: &Connection, id: i64) -> Result<Option<BriefView>, String
     };
 
     build_brief_view(conn, id, task_id, run_id, status, digest_text, missing_text).map(Some)
+}
+
+/// 执行日志行：聚合 run_items 统计与关联简报信息
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunLogRow {
+    pub id: i64,
+    pub task_id: Option<i64>,
+    pub task_name: String,
+    pub trigger: String,
+    pub status: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub duration_secs: Option<i64>,
+    pub error: Option<String>,
+    pub brief_id: Option<i64>,
+    pub fetched_count: i64,
+    pub included_count: i64,
+    pub filtered_count: i64,
+    pub missing_sources: Vec<String>,
+}
+
+fn run_duration_secs(started: &str, finished: Option<&str>) -> Option<i64> {
+    let finished = finished?;
+    let start = chrono::NaiveDateTime::parse_from_str(started, "%Y-%m-%d %H:%M:%S").ok()?;
+    let end = chrono::NaiveDateTime::parse_from_str(finished, "%Y-%m-%d %H:%M:%S").ok()?;
+    Some((end - start).num_seconds().max(0))
+}
+
+fn parse_missing_sources(raw: Option<String>) -> Vec<String> {
+    raw.as_deref()
+        .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+        .unwrap_or_default()
+}
+
+/// 最近执行记录（含抓取/入选/过滤统计、关联简报与缺失信源）
+pub fn list_recent_runs(conn: &Connection, limit: i64) -> rusqlite::Result<Vec<RunLogRow>> {
+    let limit = limit.clamp(1, 50);
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.task_id, COALESCE(t.name, '已删除任务'), r.trigger, r.status,
+                r.started_at, r.finished_at, r.error,
+                (SELECT b.id FROM briefs b WHERE b.run_id = r.id ORDER BY b.id DESC LIMIT 1),
+                (SELECT COUNT(*) FROM run_items ri WHERE ri.run_id = r.id),
+                (SELECT COUNT(*) FROM run_items ri WHERE ri.run_id = r.id AND ri.state = 'included'),
+                (SELECT COUNT(*) FROM run_items ri WHERE ri.run_id = r.id AND ri.state = 'filtered'),
+                (SELECT b.missing_sources FROM briefs b WHERE b.run_id = r.id ORDER BY b.id DESC LIMIT 1)
+           FROM runs r LEFT JOIN tasks t ON t.id = r.task_id
+          ORDER BY r.id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit], |row| {
+        let started_raw: String = row.get(5)?;
+        let finished_raw: Option<String> = row.get(6)?;
+        let duration_secs = run_duration_secs(&started_raw, finished_raw.as_deref());
+        let missing_raw: Option<String> = row.get(12)?;
+        Ok(RunLogRow {
+            id: row.get(0)?,
+            task_id: row.get(1)?,
+            task_name: row.get(2)?,
+            trigger: row.get(3)?,
+            status: row.get(4)?,
+            duration_secs,
+            started_at: db_utc_to_local(&started_raw),
+            finished_at: finished_raw.as_deref().map(db_utc_to_local),
+            error: row.get(7)?,
+            brief_id: row.get(8)?,
+            fetched_count: row.get(9)?,
+            included_count: row.get(10)?,
+            filtered_count: row.get(11)?,
+            missing_sources: parse_missing_sources(missing_raw),
+        })
+    })?;
+    rows.collect()
 }
 
 /// 简报时间以 UTC 存储（SQLite datetime('now')），展示前统一转换为系统本地时间（东八区即北京时间）
@@ -1527,6 +1616,105 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("schema.sql")).unwrap();
         conn
+    }
+
+    #[test]
+    fn list_recent_runs_aggregates_counts_and_brief() {
+        let conn = memory_db();
+        conn.execute("INSERT INTO tasks (name) VALUES ('日报A')", [])
+            .unwrap();
+        let task_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO runs (task_id, trigger, status, started_at, finished_at, error)
+             VALUES (?1, 'scheduled', 'partial', '2026-05-01 10:00:00', '2026-05-01 10:00:12', '一个源超时')",
+            params![task_id],
+        )
+        .unwrap();
+        let run_id = conn.last_insert_rowid();
+        for id in 101..=103 {
+            conn.execute(
+                "INSERT INTO items (id, source, title, url, url_norm) VALUES (?1, 'rss', ?2, ?3, ?4)",
+                params![id, format!("t{id}"), format!("u{id}"), format!("u{id}")],
+            )
+            .unwrap();
+        }
+        for (item_id, state) in [(101_i64, "included"), (102, "filtered"), (103, "candidate")] {
+            conn.execute(
+                "INSERT INTO run_items (run_id, item_id, state) VALUES (?1, ?2, ?3)",
+                params![run_id, item_id, state],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO briefs (trigger, task_id, run_id, status, digest, missing_sources)
+             VALUES ('scheduled', ?1, ?2, 'ready', '{}', '[\"rss\"]')",
+            params![task_id, run_id],
+        )
+        .unwrap();
+        let brief_id = conn.last_insert_rowid();
+
+        // 任务已删除的 run 也应展示为“已删除任务”
+        conn.execute(
+            "INSERT INTO runs (task_id, trigger, status) VALUES (NULL, 'manual', 'failed')",
+            [],
+        )
+        .unwrap();
+
+        let rows = list_recent_runs(&conn, 30).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].task_name, "已删除任务", "task_id 为空应回退占位名");
+        let row = rows.iter().find(|row| row.id == run_id).unwrap();
+        assert_eq!(row.task_name, "日报A");
+        assert_eq!(row.trigger, "scheduled");
+        assert_eq!(row.duration_secs, Some(12));
+        assert_eq!(row.started_at, db_utc_to_local("2026-05-01 10:00:00"));
+        assert_eq!(
+            row.finished_at.as_deref(),
+            Some(db_utc_to_local("2026-05-01 10:00:12").as_str())
+        );
+        assert_eq!(row.brief_id, Some(brief_id));
+        assert_eq!(row.fetched_count, 3);
+        assert_eq!(row.included_count, 1);
+        assert_eq!(row.filtered_count, 1);
+        assert_eq!(row.missing_sources, vec!["rss".to_string()]);
+        assert_eq!(row.error.as_deref(), Some("一个源超时"));
+    }
+
+    #[test]
+    fn list_recent_runs_clamps_limit() {
+        let conn = memory_db();
+        for _ in 0..3 {
+            conn.execute("INSERT INTO runs (trigger, status) VALUES ('manual', 'success')", [])
+                .unwrap();
+        }
+        assert_eq!(list_recent_runs(&conn, 0).unwrap().len(), 1, "limit 至少为 1");
+        assert_eq!(list_recent_runs(&conn, 999).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn mark_run_failed_clears_running_status() {
+        let db = Mutex::new(memory_db());
+        let run_id = {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO runs (trigger, status) VALUES ('manual', 'running')",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        mark_run_failed(&db, run_id, "入库失败: 磁盘只读");
+        let conn = db.lock().unwrap();
+        let (status, finished_at, error): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status, finished_at, error FROM runs WHERE id = ?1",
+                params![run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "failed");
+        assert!(finished_at.is_some(), "失败后应写入 finished_at");
+        assert_eq!(error.as_deref(), Some("入库失败: 磁盘只读"));
     }
 
     fn seed_item(conn: &Connection, snippet: &str) -> i64 {

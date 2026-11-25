@@ -1,6 +1,6 @@
 // 前端共享类型：与 Rust 命令的 camelCase 输出保持一致
 
-export type Workspace = "brief" | "items" | "memory" | "settings" | "watchlist";
+export type Workspace = "brief" | "items" | "schedule" | "memory" | "settings" | "watchlist";
 
 export type Selection =
   | { kind: "today" }
@@ -565,6 +565,24 @@ export type SchedulerSettings = {
 
 export type BriefSettings = {
   explorationEnabled: boolean;
+};
+
+/** 调度与运行日志：单次执行记录 */
+export type RunLogRow = {
+  id: number;
+  taskId: number | null;
+  taskName: string;
+  trigger: string;
+  status: string;
+  startedAt: string;
+  finishedAt: string | null;
+  durationSecs: number | null;
+  error: string | null;
+  briefId: number | null;
+  fetchedCount: number;
+  includedCount: number;
+  filteredCount: number;
+  missingSources: string[];
 };
 
 export type AnnotationRow = {

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { deleteAnnotation, revealFile, saveExport } from "../api/tauri";
 import { briefToMarkdown, briefToPng, exportFileStem } from "../export";
 import type {
@@ -97,6 +97,25 @@ export default function BriefView({
   const [exportPath, setExportPath] = useState("");
   const [exportError, setExportError] = useState("");
   const [annotatedItem, setAnnotatedItem] = useState<BriefItem | null>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!exportMenuOpen && !moreMenuOpen) return;
+    function onDocDown(event: MouseEvent) {
+      const target = event.target as Node;
+      if (exportMenuOpen && !exportMenuRef.current?.contains(target)) {
+        setExportMenuOpen(false);
+      }
+      if (moreMenuOpen && !moreMenuRef.current?.contains(target)) {
+        setMoreMenuOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [exportMenuOpen, moreMenuOpen]);
 
   async function exportBrief(kind: "md" | "png") {
     if (!brief || exporting) return;
@@ -127,238 +146,337 @@ export default function BriefView({
 
   return (
     <section className="brief-view">
-      {pendingBanner ? (
-        <div className="taste-banner" role="status" aria-live="polite">
-          <span className="taste-banner-icon" aria-hidden="true">
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.7"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
-            </svg>
-          </span>
-          <div className="taste-banner-body">
-            <div className="taste-banner-head">
-              <span className="taste-banner-label">
-                {pendingBanner.taskId
-                  ? `任务级品味建议 · ${pendingBanner.taskName ?? "当前任务"}`
-                  : "全局品味建议"}
-              </span>
-              <span className={`taste-pill ${pendingBanner.delta >= 0 ? "prefer" : "avoid"}`}>
-                {pendingBanner.delta >= 0 ? "优先多推" : "尽量少推"}
-              </span>
-            </div>
-            <div className="taste-banner-rule">{pendingBanner.ruleText}</div>
+      {/* 统一 44px Notion 风格顶栏 */}
+      <header className="ws-topbar">
+        <div className="ws-topbar-left">
+          <div className="ws-crumb">
+            {selectionKind === "task" ? (
+              <>
+                <span className="ws-crumb-muted">关注任务</span>
+                <span className="ws-crumb-sep">/</span>
+                <span className="ws-crumb-current">
+                  {task?.name ?? brief?.taskName ?? "情报简报"}
+                </span>
+              </>
+            ) : (
+              <span className="ws-crumb-current">今日总览</span>
+            )}
           </div>
-          <div className="taste-banner-actions">
-            <button className="taste-action primary" onClick={() => onEnableBanner(pendingBanner)}>
-              启用
-            </button>
-            <button className="taste-action" onClick={() => onDismissBanner(pendingBanner)}>
-              暂不
-            </button>
-            <button className="taste-action" onClick={() => onEditBanner(pendingBanner)}>
-              去记忆页编辑
-            </button>
-            <button
-              className="taste-close"
-              title="关闭"
-              onClick={() => onDismissBanner(pendingBanner)}
-            >
-              ×
-            </button>
-          </div>
-        </div>
-      ) : null}
-      <RunProgressPanel steps={runProgress} running={running} />
-      {selectionKind === "today" && deadlines.length > 0 ? (
-        <div className="wl-deadline-banner">
-          <div className="wl-deadline-head">
-            临近报名截止
-            <span className="wl-deadline-count">{deadlines.length} 项</span>
-          </div>
-          <div className="wl-deadline-list">
-            {deadlines.slice(0, 5).map((d) => {
-              const left = d.exactDeadline ? daysLeft(d.exactDeadline) : null;
-              const urgent = left !== null && left <= 3;
-              return (
-                <button
-                  key={d.id}
-                  className={`wl-deadline-chip ${urgent ? "urgent" : ""}`}
-                  onClick={() => onOpenWatchlist(d.watchlistId)}
-                  title={`打开「${d.name}」所在清单`}
-                >
-                  <span className="wl-deadline-name">{d.name}</span>
-                  <span className="wl-deadline-days">
-                    {left === null ? "时间待定" : left <= 0 ? "今天截止" : `还剩 ${left} 天`}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      ) : null}
-      {error ? <p className="err">{error}</p> : null}
-      {message ? <p className="status">{message}</p> : null}
 
-      {!brief ? (
-        <>
-          <div className="brief-head">
-            <div>
-              <h2>{task?.name ?? "情报简报"}</h2>
-              <p className="count">
-                {selectionKind === "task" ? "该任务还没有生成简报" : "今天还没有生成简报"}
-              </p>
-            </div>
-            <div className="row">
-              {selectionKind === "task" && task ? (
-                <>
-                  <button className="chip-btn" onClick={onRun} disabled={running}>
-                    {running ? "执行中…" : "立即执行"}
-                  </button>
-                  <button className="chip-btn" onClick={onEdit}>
-                    编辑任务
-                  </button>
-                  <button className="chip-btn" onClick={onToggleStatus}>
-                    {task.status === "paused" ? "恢复" : "暂停"}
-                  </button>
-                  <button className="chip-btn" onClick={onDelete}>
-                    删除
-                  </button>
-                </>
-              ) : null}
-            </div>
-          </div>
-          <p className="empty">
-            还没有简报。点「立即执行」抓取一次，或等待定时任务触发。
-          </p>
-
-          {selectionKind === "today" && history.length > 0 ? (
-            <div className="history-hints">
-              <p className="hint">今天还没有新简报，可以看看最近的：</p>
-              <div className="row">
-                {history.slice(0, 5).map((entry) => (
-                  <button
-                    className="chip-btn"
-                    key={entry.id}
-                    onClick={() => onSelectHistory(entry.id)}
-                  >
-                    {entry.createdAt.slice(0, 16)} · {entry.taskName}
-                  </button>
-                ))}
-              </div>
-            </div>
+          {selectionKind === "task" && brief && history.length > 0 ? (
+            <select
+              className="ws-select-compact"
+              value={brief.id}
+              onChange={(e) => onSelectHistory(Number(e.currentTarget.value))}
+              title="切换历史期数"
+            >
+              {history.map((entry) => (
+                <option value={entry.id} key={entry.id}>
+                  {entry.createdAt.slice(0, 16)} · {entry.itemCount} 条
+                </option>
+              ))}
+            </select>
           ) : null}
-        </>
-      ) : (
-        <>
-          <div className="brief-head">
-            <div>
-              <h2>{brief.taskName}</h2>
-              <p className="count">
-                {brief.createdAt} · {brief.degraded ? "降级输出（模型摘要不可用）" : "已生成"}
-              </p>
-            </div>
+        </div>
 
-            <div className="row">
-              {selectionKind === "task" && history.length > 0 ? (
-                <select
-                  className="history-select"
-                  value={brief.id}
-                  onChange={(e) => onSelectHistory(Number(e.currentTarget.value))}
-                >
-                  {history.map((entry) => (
-                    <option value={entry.id} key={entry.id}>
-                      {entry.createdAt.slice(0, 16)} · {entry.itemCount} 条
-                    </option>
-                  ))}
-                </select>
-              ) : null}
+        <div className="ws-topbar-right">
+          {selectionKind === "task" && task ? (
+            <>
+              <button
+                type="button"
+                className="nb-btn nb-btn-primary"
+                onClick={onRun}
+                disabled={running}
+              >
+                {running ? "执行中…" : "立即执行"}
+              </button>
+              <button type="button" className="nb-btn nb-btn-ghost" onClick={onEdit}>
+                编辑
+              </button>
+            </>
+          ) : null}
 
-              {selectionKind === "task" && task ? (
-                <>
-                  <button className="chip-btn" onClick={onRun} disabled={running}>
-                    {running ? "执行中…" : "立即执行"}
-                  </button>
-                  <button className="chip-btn" onClick={onEdit}>
-                    编辑任务
-                  </button>
-                  <button className="chip-btn" onClick={onToggleStatus}>
-                    {task.status === "paused" ? "恢复" : "暂停"}
-                  </button>
-                  <button className="chip-btn" onClick={onDelete}>
-                    删除
-                  </button>
-                </>
-              ) : null}
-
-              <button className="chip-btn" onClick={onAddBriefContext}>
+          {brief ? (
+            <>
+              <button
+                type="button"
+                className="nb-btn nb-btn-ghost"
+                onClick={onAddBriefContext}
+              >
                 加入对话
               </button>
+
+              <div className="nb-menu-anchor" ref={exportMenuRef}>
+                <button
+                  type="button"
+                  className="nb-btn nb-btn-ghost"
+                  disabled={!!exporting}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setExportMenuOpen((v) => !v);
+                  }}
+                >
+                  {exporting ? "导出中…" : "导出"}
+                  <svg
+                    className="nb-caret"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                  >
+                    <path
+                      d="m4.5 6.5 3.5 3.5 3.5-3.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </button>
+                {exportMenuOpen ? (
+                  <div className="nb-menu">
+                    <button
+                      type="button"
+                      className="nb-menu-item"
+                      onClick={() => {
+                        setExportMenuOpen(false);
+                        void exportBrief("md");
+                      }}
+                    >
+                      导出 Markdown
+                    </button>
+                    <button
+                      type="button"
+                      className="nb-menu-item"
+                      onClick={() => {
+                        setExportMenuOpen(false);
+                        void exportBrief("png");
+                      }}
+                    >
+                      导出长图
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            </>
+          ) : null}
+
+          {selectionKind === "task" && task ? (
+            <div className="nb-menu-anchor" ref={moreMenuRef}>
               <button
-                className="chip-btn"
-                onClick={() => void exportBrief("md")}
-                disabled={!!exporting}
+                type="button"
+                className="nb-icon-btn"
+                title="更多操作"
+                aria-label="更多操作"
+                onClick={() => {
+                  setExportMenuOpen(false);
+                  setMoreMenuOpen((v) => !v);
+                }}
               >
-                {exporting === "md" ? "导出中…" : "导出 Markdown"}
+                <svg viewBox="0 0 16 16" fill="currentColor" width="14" height="14">
+                  <circle cx="3.5" cy="8" r="1.2" />
+                  <circle cx="8" cy="8" r="1.2" />
+                  <circle cx="12.5" cy="8" r="1.2" />
+                </svg>
+              </button>
+              {moreMenuOpen ? (
+                <div className="nb-menu">
+                  <button
+                    type="button"
+                    className="nb-menu-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onToggleStatus();
+                    }}
+                  >
+                    {task.status === "paused" ? "恢复任务" : "暂停任务"}
+                  </button>
+                  <button
+                    type="button"
+                    className="nb-menu-item danger"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onDelete();
+                    }}
+                  >
+                    删除任务
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </header>
+
+      {/* 居中限宽文档正文 */}
+      <div className="brief-doc">
+        {pendingBanner ? (
+          <div className="taste-banner" role="status" aria-live="polite">
+            <span className="taste-banner-icon" aria-hidden="true">
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.7"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
+              </svg>
+            </span>
+            <div className="taste-banner-body">
+              <div className="taste-banner-head">
+                <span className="taste-banner-label">
+                  {pendingBanner.taskId
+                    ? `任务级品味建议 · ${pendingBanner.taskName ?? "当前任务"}`
+                    : "全局品味建议"}
+                </span>
+                <span className={`taste-pill ${pendingBanner.delta >= 0 ? "prefer" : "avoid"}`}>
+                  {pendingBanner.delta >= 0 ? "优先多推" : "尽量少推"}
+                </span>
+              </div>
+              <div className="taste-banner-rule">{pendingBanner.ruleText}</div>
+            </div>
+            <div className="taste-banner-actions">
+              <button
+                className="taste-action primary"
+                onClick={() => onEnableBanner(pendingBanner)}
+              >
+                启用
+              </button>
+              <button className="taste-action" onClick={() => onDismissBanner(pendingBanner)}>
+                暂不
+              </button>
+              <button className="taste-action" onClick={() => onEditBanner(pendingBanner)}>
+                编辑
               </button>
               <button
-                className="chip-btn"
-                onClick={() => void exportBrief("png")}
-                disabled={!!exporting}
+                className="taste-close"
+                title="关闭"
+                onClick={() => onDismissBanner(pendingBanner)}
               >
-                {exporting === "png" ? "导出中…" : "导出长图"}
+                ×
               </button>
             </div>
           </div>
+        ) : null}
 
-          <p className="select-hint">选中简报里的句子即可批注：赞、踩、短评或加入对话。</p>
+        <RunProgressPanel steps={runProgress} running={running} />
 
-          {exportMsg ? (
-            <p className="status">
-              {exportMsg}
-              <span className="path">{exportPath}</span>
-              <button className="link" onClick={() => void revealFile(exportPath)}>
-                打开所在文件夹
-              </button>
-            </p>
-          ) : null}
-          {exportError ? <p className="err">{exportError}</p> : null}
+        {selectionKind === "today" && deadlines.length > 0 ? (
+          <div className="wl-deadline-banner">
+            <div className="wl-deadline-head">
+              临近报名截止
+              <span className="wl-deadline-count">{deadlines.length} 项</span>
+            </div>
+            <div className="wl-deadline-list">
+              {deadlines.slice(0, 5).map((d) => {
+                const left = d.exactDeadline ? daysLeft(d.exactDeadline) : null;
+                const urgent = left !== null && left <= 3;
+                return (
+                  <button
+                    key={d.id}
+                    className={`wl-deadline-chip ${urgent ? "urgent" : ""}`}
+                    onClick={() => onOpenWatchlist(d.watchlistId)}
+                    title={`打开「${d.name}」所在清单`}
+                  >
+                    <span className="wl-deadline-name">{d.name}</span>
+                    <span className="wl-deadline-days">
+                      {left === null ? "时间待定" : left <= 0 ? "今天截止" : `还剩 ${left} 天`}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
 
-          {brief.missingSources.length > 0 ? (
-            <p className="warn">
-              本期未覆盖：
-              {brief.missingSources.map((source) => SOURCE_LABEL[source] ?? source).join("、")}
-            </p>
-          ) : null}
+        {error ? <p className="err">{error}</p> : null}
+        {message ? <p className="status">{message}</p> : null}
 
-          <BriefArticle
-            brief={brief}
-            annotations={annotations}
-            feedbackMap={feedbackMap}
-            onFeedback={onFeedback}
-            onComment={onComment}
-            onDive={onDive}
-            onAddContext={onAddContext}
-            onSaveAnnotation={onSaveAnnotation}
-            onShowAnnotations={setAnnotatedItem}
-          />
+        {!brief ? (
+          <div className="brief-empty-wrap">
+            <header className="brief-doc-head">
+              <h1>{task?.name ?? "情报简报"}</h1>
+              <p className="brief-doc-meta">
+                {selectionKind === "task" ? "该任务还没有生成简报" : "今天还没有生成简报"}
+              </p>
+            </header>
+            <p className="empty">还没有简报。点右上角「立即执行」抓取一次，或等待定时任务触发。</p>
 
-          {brief.id > 0 ? (
-            <FilteredDrawer
-              items={filtered}
-              restoringId={restoringId}
-              onRestore={onRestoreFiltered}
+            {selectionKind === "today" && history.length > 0 ? (
+              <div className="history-hints">
+                <p className="hint">最近生成的简报</p>
+                <div className="history-hint-list">
+                  {history.slice(0, 5).map((entry) => (
+                    <button
+                      type="button"
+                      className="history-hint-row"
+                      key={entry.id}
+                      onClick={() => onSelectHistory(entry.id)}
+                    >
+                      <span className="history-hint-name">{entry.taskName}</span>
+                      <span className="history-hint-time">{entry.createdAt.slice(0, 16)}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <>
+            <header className="brief-doc-head">
+              <h1>{brief.taskName}</h1>
+              <div className="brief-doc-meta">
+                <span>{brief.createdAt}</span>
+                <span className="meta-dot">·</span>
+                <span>{brief.degraded ? "降级输出（模型摘要不可用）" : "已生成"}</span>
+                <span className="meta-dot">·</span>
+                <span className="brief-doc-tip">划选正文可批注或加入对话</span>
+              </div>
+              {brief.missingSources.length > 0 ? (
+                <div className="brief-missing-note">
+                  本期未覆盖：
+                  {brief.missingSources
+                    .map((source) => SOURCE_LABEL[source] ?? source)
+                    .join("、")}
+                </div>
+              ) : null}
+            </header>
+
+            {exportMsg ? (
+              <p className="status">
+                {exportMsg}
+                <span className="path">{exportPath}</span>
+                <button className="link" onClick={() => void revealFile(exportPath)}>
+                  打开所在文件夹
+                </button>
+              </p>
+            ) : null}
+            {exportError ? <p className="err">{exportError}</p> : null}
+
+            <BriefArticle
+              brief={brief}
+              annotations={annotations}
+              feedbackMap={feedbackMap}
+              onFeedback={onFeedback}
+              onComment={onComment}
+              onDive={onDive}
+              onAddContext={onAddContext}
+              onSaveAnnotation={onSaveAnnotation}
+              onShowAnnotations={setAnnotatedItem}
             />
-          ) : null}
-        </>
-      )}
+
+            {brief.id > 0 ? (
+              <FilteredDrawer
+                items={filtered}
+                restoringId={restoringId}
+                onRestore={onRestoreFiltered}
+              />
+            ) : null}
+          </>
+        )}
+      </div>
 
       {annotatedItem ? (
         <div className="overlay" onClick={() => setAnnotatedItem(null)}>
