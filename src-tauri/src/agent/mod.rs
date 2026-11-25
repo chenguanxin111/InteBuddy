@@ -1,6 +1,7 @@
 // Agent 编排层：查询策略规划、补抓筛选与执行进度推送。
 // runner.rs 只负责串联主流程，具体“怎么规划、怎么筛补抓”收敛在这里。
 
+pub mod copilot;
 pub mod planner;
 pub mod rerank;
 

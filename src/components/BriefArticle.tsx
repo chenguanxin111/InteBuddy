@@ -102,15 +102,39 @@ export default function BriefArticle({
     };
   }, [selectionMark]);
 
+  // 根据该条目的批注记录拼出具体提示，如“已批注（赞 / 短评：xxx）：点击查看或删除”
+  function annotationHint(item: BriefItem): string {
+    const marks = annotations.filter((mark) => mark.itemId === item.id);
+    if (marks.length === 0) return "已批注：点击查看或删除";
+    const parts: string[] = [];
+    if (marks.some((mark) => mark.action === "up")) parts.push("赞");
+    if (marks.some((mark) => mark.action === "down")) parts.push("踩");
+    if (marks.some((mark) => mark.action === "to_chat")) parts.push("加入对话");
+    const notes = marks
+      .map((mark) => (mark.note ?? "").trim())
+      .filter(Boolean)
+      .join("；");
+    if (notes) parts.push(`短评：${notes.slice(0, 20)}`);
+    else if (marks.some((mark) => mark.action === "comment")) parts.push("短评");
+    if (parts.length === 0) return "已批注：点击查看或删除";
+    return `已批注（${parts.join(" / ")}）：点击查看或删除`;
+  }
+
   /**
    * 纯 React 节点高亮：把该条目下非空 quote 在正文中定位并包裹 <mark>。
    * 多处重叠时合并区间，找不到精确子串时安全跳过，绝不丢字。
    */
   function renderHighlighted(text: string, item: BriefItem): ReactNode {
+    const hint = annotationHint(item);
     const quotes = Array.from(
       new Set(
         annotations
-          .filter((mark) => mark.itemId === item.id && mark.quote && mark.quote.trim())
+          .filter(
+            (mark) =>
+              mark.itemId === item.id &&
+              mark.quote &&
+              mark.quote.replace(/\s+/g, "").length >= 2
+          )
           .map((mark) => mark.quote.trim())
       )
     ).filter((quote) => text.includes(quote));
@@ -145,7 +169,7 @@ export default function BriefArticle({
         <mark
           key={`quote-${item.id}-${range.start}-${index}`}
           className="quote-highlight"
-          title="已批注：点击查看或删除"
+          title={hint}
           onClick={(event) => {
             event.stopPropagation();
             onShowAnnotations(item);

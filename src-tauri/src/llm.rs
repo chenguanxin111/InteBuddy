@@ -1,6 +1,8 @@
 // LLM 调用：兼容 OpenAI 协议的 chat/completions
 // 默认 DeepSeek，也可在设置里改为其他兼容服务（如 LongCat）。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::providers::ProviderOption;
@@ -380,12 +382,48 @@ async fn post_body(cfg: &LlmConfig, body: serde_json::Value) -> Result<String, S
         .ok_or_else(|| "响应中缺少模型输出".to_string())
 }
 
+/// 工具调用的流式增量分片（index 相同的分片属于同一个调用）
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallDelta {
+    pub index: usize,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments: String,
+}
+
 /// SSE 解析结果
 #[derive(Debug, Clone, PartialEq)]
 pub enum SseEvent {
     Delta(String),
+    ToolCallDelta(ToolCallDelta),
     Done,
     Idle,
+}
+
+/// 一次完整的工具调用（由多个 ToolCallDelta 按 index 拼接而成）
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// 带工具调用的流式输出结果
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamToolOutcome {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub stopped: bool,
+}
+
+/// 模型服务不支持 tools 参数的可区分错误标记
+pub const TOOLS_UNSUPPORTED_MARKER: &str = "[TOOLS_UNSUPPORTED]";
+
+/// 判断错误信息是否表示“当前模型不支持 tools 参数”
+pub fn is_tools_unsupported_error(message: &str) -> bool {
+    message.contains(TOOLS_UNSUPPORTED_MARKER)
 }
 
 /// 增量字节缓冲：先按换行切出完整行再解码，中文多字节被 TCP 分片截断也不会乱码
@@ -403,7 +441,7 @@ impl SseBuffer {
         while cursor < self.buf.len() {
             if self.buf[cursor] == b'\n' {
                 let line = String::from_utf8_lossy(&self.buf[consumed..cursor]).to_string();
-                events.push(parse_sse_line(&line));
+                events.extend(parse_sse_events(&line));
                 consumed = cursor + 1;
             }
             cursor += 1;
@@ -421,30 +459,69 @@ impl SseBuffer {
         }
         let line = String::from_utf8_lossy(&self.buf).to_string();
         self.buf.clear();
-        vec![parse_sse_line(&line)]
+        parse_sse_events(&line)
     }
 }
 
-/// 解析单行 SSE：只关心 data: 里的增量与 [DONE]
-pub fn parse_sse_line(line: &str) -> SseEvent {
+/// 解析单行 SSE 为潜在一组事件：同一帧里可能同时包含正文增量与多个工具调用增量
+pub fn parse_sse_events(line: &str) -> Vec<SseEvent> {
     let line = line.trim_end_matches('\r');
     let Some(payload) = line.strip_prefix("data:") else {
-        return SseEvent::Idle;
+        return Vec::new();
     };
     let payload = payload.trim();
     if payload.is_empty() {
-        return SseEvent::Idle;
+        return Vec::new();
     }
     if payload == "[DONE]" {
-        return SseEvent::Done;
+        return vec![SseEvent::Done];
     }
     let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else {
-        return SseEvent::Idle;
+        return Vec::new();
     };
-    match json["choices"][0]["delta"]["content"].as_str() {
-        Some(text) if !text.is_empty() => SseEvent::Delta(text.to_string()),
-        _ => SseEvent::Idle,
+
+    let delta = &json["choices"][0]["delta"];
+    let mut events = Vec::new();
+    if let Some(text) = delta["content"].as_str() {
+        if !text.is_empty() {
+            events.push(SseEvent::Delta(text.to_string()));
+        }
     }
+    if let Some(calls) = delta["tool_calls"].as_array() {
+        for call in calls {
+            let index = call["index"].as_u64().unwrap_or(0) as usize;
+            let id = call["id"]
+                .as_str()
+                .map(str::to_string)
+                .filter(|value| !value.is_empty());
+            let name = call["function"]["name"]
+                .as_str()
+                .map(str::to_string)
+                .filter(|value| !value.is_empty());
+            let arguments = call["function"]["arguments"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if id.is_none() && name.is_none() && arguments.is_empty() {
+                continue;
+            }
+            events.push(SseEvent::ToolCallDelta(ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            }));
+        }
+    }
+    events
+}
+
+/// 解析单行 SSE：取该行最先出现的事件，供旧调用方与单测使用
+pub fn parse_sse_line(line: &str) -> SseEvent {
+    parse_sse_events(line)
+        .into_iter()
+        .next()
+        .unwrap_or(SseEvent::Idle)
 }
 
 /// 流式输出结果
@@ -555,6 +632,7 @@ where
                                 SseEvent::Done => {
                                     return Ok(StreamOutcome { text, stopped: false });
                                 }
+                                SseEvent::ToolCallDelta(_) => {}
                                 SseEvent::Idle => {}
                             }
                         }
@@ -570,6 +648,7 @@ where
                                 SseEvent::Done => {
                                     return Ok(StreamOutcome { text, stopped: false });
                                 }
+                                SseEvent::ToolCallDelta(_) => {}
                                 SseEvent::Idle => {}
                             }
                         }
@@ -582,6 +661,189 @@ where
     }
 
     Ok(StreamOutcome { text, stopped })
+}
+
+/// OpenAI/DeepSeek 兼容的流式 Function Calling。
+/// tools 为 Some 且非空时在请求体附加 tools 与 tool_choice=auto，仍保持 stream=true；
+/// 正文增量实时回调 on_delta，tool_calls 分片按 index 聚合成完整调用。
+/// cancel 信号在等待响应头与读取流两个阶段都生效。
+pub async fn stream_chat_with_tools<F>(
+    cfg: &LlmConfig,
+    messages: &[serde_json::Value],
+    tools: Option<&serde_json::Value>,
+    mut on_delta: F,
+    cancel: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Result<StreamToolOutcome, String>
+where
+    F: FnMut(&str) + Send,
+{
+    if cfg.api_key.trim().is_empty() {
+        return Err("未配置 API Key，请在设置中填写模型服务的密钥".to_string());
+    }
+
+    let with_tools = tools
+        .and_then(|value| value.as_array())
+        .map(|items| !items.is_empty())
+        .unwrap_or(false);
+    let mut body = serde_json::json!({
+        "model": cfg.model,
+        "messages": messages,
+        "temperature": 0.7,
+        "stream": true
+    });
+    if with_tools {
+        if let Some(tools) = tools {
+            body["tools"] = tools.clone();
+        }
+        body["tool_choice"] = serde_json::json!("auto");
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("创建请求客户端失败: {e}"))?;
+
+    crate::logging::info(&format!(
+        "LLM 工具流式请求 model={} messages={}条 tools={}",
+        cfg.model,
+        messages.len(),
+        with_tools
+    ));
+
+    let mut res = tokio::select! {
+        _ = &mut *cancel => {
+            return Ok(StreamToolOutcome {
+                text: String::new(),
+                tool_calls: Vec::new(),
+                stopped: true,
+            });
+        }
+        sent = client
+            .post(endpoint(cfg))
+            .bearer_auth(&cfg.api_key)
+            .json(&body)
+            .send() => match sent {
+                Ok(res) => res,
+                Err(e) => return Err(format!("请求模型服务失败: {e}")),
+            },
+    };
+
+    let status = res.status();
+    if !status.is_success() {
+        let payload = res.text().await.unwrap_or_default();
+        let preview = truncate(&payload, 240);
+        if with_tools && looks_like_tools_unsupported(status.as_u16(), &payload) {
+            crate::logging::warn(&format!(
+                "模型服务不支持 tools 参数：{} {}",
+                status, preview
+            ));
+            return Err(format!(
+                "{TOOLS_UNSUPPORTED_MARKER}模型服务不支持 tools 参数（HTTP {status}）：{preview}"
+            ));
+        }
+        crate::logging::warn(&format!("LLM 工具流式响应非 200：{} {}", status, preview));
+        return Err(format!("模型服务返回 {status}：{preview}"));
+    }
+
+    let mut buffer = SseBuffer::default();
+    let mut text = String::new();
+    let mut tool_map: BTreeMap<usize, ToolCall> = BTreeMap::new();
+    let mut stopped = false;
+
+    loop {
+        tokio::select! {
+            _ = &mut *cancel => {
+                stopped = true;
+                break;
+            }
+            chunk = res.chunk() => {
+                match chunk {
+                    Ok(Some(bytes)) => {
+                        let events = buffer.feed(&bytes);
+                        if absorb_sse(events, &mut text, &mut tool_map, &mut on_delta) {
+                            return Ok(collect_tool_outcome(text, tool_map, false));
+                        }
+                    }
+                    Ok(None) => {
+                        // 流结束：冲刷最后一行不带换行的残留
+                        let events = buffer.finish();
+                        if absorb_sse(events, &mut text, &mut tool_map, &mut on_delta) {
+                            return Ok(collect_tool_outcome(text, tool_map, false));
+                        }
+                        break;
+                    }
+                    Err(e) => return Err(format!("读取流式响应失败: {e}")),
+                }
+            }
+        }
+    }
+
+    Ok(collect_tool_outcome(text, tool_map, stopped))
+}
+
+/// 吸收一批 SSE 事件：正文回调，工具分片并入 map。返回是否遇到 [DONE]
+fn absorb_sse<F>(
+    events: Vec<SseEvent>,
+    text: &mut String,
+    tool_map: &mut BTreeMap<usize, ToolCall>,
+    on_delta: &mut F,
+) -> bool
+where
+    F: FnMut(&str),
+{
+    for event in events {
+        match event {
+            SseEvent::Delta(delta) => {
+                text.push_str(&delta);
+                on_delta(&delta);
+            }
+            SseEvent::ToolCallDelta(delta) => merge_tool_delta(tool_map, delta),
+            SseEvent::Done => return true,
+            SseEvent::Idle => {}
+        }
+    }
+    false
+}
+
+fn merge_tool_delta(map: &mut BTreeMap<usize, ToolCall>, delta: ToolCallDelta) {
+    let entry = map.entry(delta.index).or_default();
+    if let Some(id) = delta.id {
+        if entry.id.is_empty() {
+            entry.id = id;
+        } else if entry.id != id {
+            // 只在片断与已拼接结果不同时追加：既防代理重复推完整 id，也绝不误吞碎片
+            entry.id.push_str(&id);
+        }
+    }
+    if let Some(name) = delta.name {
+        if entry.name.is_empty() {
+            entry.name = name;
+        } else if entry.name != name {
+            entry.name.push_str(&name);
+        }
+    }
+    entry.arguments.push_str(&delta.arguments);
+}
+
+fn collect_tool_outcome(
+    text: String,
+    map: BTreeMap<usize, ToolCall>,
+    stopped: bool,
+) -> StreamToolOutcome {
+    StreamToolOutcome {
+        text,
+        tool_calls: map.into_values().collect(),
+        stopped,
+    }
+}
+
+/// HTTP 400/422 且响应体提示 tool/function 不支持时，判定为模型不兼容 tools
+fn looks_like_tools_unsupported(status: u16, payload: &str) -> bool {
+    if status != 400 && status != 422 {
+        return false;
+    }
+    let lower = payload.to_ascii_lowercase();
+    lower.contains("tool") || lower.contains("function")
 }
 
 /// 多模态调用：同一条用户消息里同时放文字与图片（OpenAI 兼容 image_url 格式）。
@@ -1084,7 +1346,7 @@ mod tests {
     #[test]
     fn sse_buffer_handles_blank_lines_and_done() {
         let mut buffer = SseBuffer::default();
-        assert_eq!(buffer.feed(b"\n\n"), vec![SseEvent::Idle, SseEvent::Idle]);
+        assert!(buffer.feed(b"\n\n").is_empty());
 
         let events = buffer.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\r\ndata: [DONE]\n");
         assert_eq!(deltas(&events), "A");
@@ -1113,6 +1375,72 @@ mod tests {
         assert_eq!(deltas(&buffer.finish()), "尾字");
         // 冲刷后缓冲区清空，不会重复输出
         assert!(buffer.finish().is_empty());
+    }
+
+    #[test]
+    fn sse_buffer_stitches_parallel_tool_calls() {
+        // 两个并行调用；arguments 被切碎在多行 SSE 里，且包含中文（逐字节喂入模拟最坏分片）
+        let stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"search_intel\",\"arguments\":\"\"}},",
+            "{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"fetch_web\",\"arguments\":\"{\\\"url\\\":\\\"http\"}}",
+            "]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"query\\\":\\\"固\"}}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"态电池\\\"}\"}}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"page\",\"arguments\":\"s://example.com\\\"}\"}}]}}]}\n",
+            "data: [DONE]\n",
+        );
+        let mut buffer = SseBuffer::default();
+        let mut map: BTreeMap<usize, ToolCall> = BTreeMap::new();
+        let mut done = false;
+        for byte in stream.as_bytes() {
+            for event in buffer.feed(&[*byte]) {
+                match event {
+                    SseEvent::ToolCallDelta(delta) => merge_tool_delta(&mut map, delta),
+                    SseEvent::Done => done = true,
+                    _ => {}
+                }
+            }
+        }
+        for event in buffer.finish() {
+            if let SseEvent::ToolCallDelta(delta) = event {
+                merge_tool_delta(&mut map, delta);
+            }
+        }
+
+        assert!(done);
+        let calls: Vec<ToolCall> = map.into_values().collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].name, "search_intel");
+        assert_eq!(calls[0].arguments, "{\"query\":\"固态电池\"}");
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].name, "fetch_webpage");
+        assert_eq!(calls[1].arguments, "{\"url\":\"https://example.com\"}");
+    }
+
+    #[test]
+    fn parse_sse_events_reads_content_and_tool_calls_together() {
+        let line = r#"data: {"choices":[{"delta":{"content":"好的","tool_calls":[{"index":0,"id":"c1","function":{"name":"query_watchlist","arguments":"{}"}}]}}]}"#;
+        let events = parse_sse_events(line);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], SseEvent::Delta("好的".to_string()));
+        assert!(matches!(events[1], SseEvent::ToolCallDelta(_)));
+        assert_eq!(parse_sse_line(line), SseEvent::Delta("好的".to_string()));
+    }
+
+    #[test]
+    fn detects_tools_unsupported_errors() {
+        assert!(looks_like_tools_unsupported(
+            400,
+            r#"{"error":{"message":"tools is not supported"}}"#
+        ));
+        assert!(looks_like_tools_unsupported(422, "unknown parameter: function"));
+        assert!(!looks_like_tools_unsupported(500, "tool"));
+        assert!(!looks_like_tools_unsupported(400, "invalid api key"));
+        assert!(is_tools_unsupported_error(&format!(
+            "{TOOLS_UNSUPPORTED_MARKER}xx"
+        )));
     }
 
     #[test]

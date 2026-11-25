@@ -880,8 +880,14 @@ impl StreamContext {
             sections.push(format!("【用户划选原句】\n{quote}"));
         }
         if let Some(parent) = &self.parent_item {
+            // 只有存在划选原句时，背景才是“该句所属”；否则就是整条情报的背景
+            let heading = if quote.is_some() {
+                "该句所属完整情报背景"
+            } else {
+                "完整情报背景"
+            };
             sections.push(format!(
-                "【该句所属完整情报背景】\n标题：{}\n摘要：{}\n来源：{}\n发布时间：{}\n原文链接：{}\n所属任务：{}",
+                "【{heading}】\n标题：{}\n摘要：{}\n来源：{}\n发布时间：{}\n原文链接：{}\n所属任务：{}",
                 parent.title,
                 parent.summary,
                 parent.source,
@@ -890,10 +896,18 @@ impl StreamContext {
                 parent.task_name
             ));
         }
-        if !self.content.trim().is_empty()
-            && quote.map(|quote| quote != self.content.trim()).unwrap_or(true)
-        {
-            sections.push(self.content.clone());
+        // 摘要与原文链接已经在背景里时不再重复；只有额外的提问指令才追加
+        let content = self.content.trim();
+        let is_repeated_quote = quote.map(|quote| quote == content).unwrap_or(false);
+        let extra = if content.is_empty() || is_repeated_quote {
+            None
+        } else if let Some(parent) = &self.parent_item {
+            extra_content(content, parent)
+        } else {
+            Some(content.to_string())
+        };
+        if let Some(extra) = extra {
+            sections.push(extra);
         }
         if let Some(meta) = &self.meta {
             sections.push(format!("元数据：{}", meta));
@@ -903,6 +917,34 @@ impl StreamContext {
             title: self.title.clone(),
             content: sections.join("\n\n"),
         }
+    }
+}
+
+/// 判断 content 是否只是摘要/链接的重复；是则返回 None，含额外指令才保留
+fn extra_content(content: &str, parent: &ChatParentItem) -> Option<String> {
+    let mut rest = content.to_string();
+    for needle in [
+        parent.summary.trim(),
+        parent.url.trim(),
+        parent.title.trim(),
+        parent.task_name.trim(),
+    ]
+    .iter()
+    .filter(|needle| !needle.is_empty())
+    {
+        rest = rest.replace(needle, " ");
+    }
+    for label in [
+        "原文：", "原文:", "摘要：", "摘要:", "来源：", "来源:", "链接：", "链接:", "标题：",
+        "标题:", "所属任务：", "所属任务:",
+    ] {
+        rest = rest.replace(label, " ");
+    }
+    let leftover: String = rest.chars().filter(|ch| ch.is_alphanumeric()).collect();
+    if leftover.chars().count() < 4 {
+        None
+    } else {
+        Some(content.to_string())
     }
 }
 
@@ -1369,100 +1411,37 @@ async fn run_stream_turn(
         "running",
     );
 
-    let system = build_chat_system(&active_view_context, &context);
-    logging::info(&format!(
-        "chat 系统提示词 request={request_id} 长度={}字 上下文JSON={}",
-        system.chars().count(),
-        preview(
-            &serde_json::to_string(&context).unwrap_or_else(|_| "序列化失败".to_string()),
-            400
-        )
-    ));
+    // 4) 普通问答 / 深挖：交给 Copilot 自主调用只读工具，逐字流式输出 Markdown
+    let rendered_context: Vec<llm::ChatContext> =
+        context.iter().map(StreamContext::to_chat_context).collect();
     let history_pairs: Vec<(String, String)> = history
         .iter()
         .map(|turn| (turn.role.clone(), turn.content.clone()))
         .collect();
+    logging::info(&format!(
+        "chat 系统提示词 request={request_id} 上下文条数={} 阅读视角={}",
+        rendered_context.len(),
+        active_view_context.as_deref().unwrap_or("无"),
+    ));
 
-    let delta_app = app.clone();
-    let delta_request = request_id.clone();
-    let streamed = llm::stream_chat(
+    let outcome = match agent::copilot::run(
+        &app,
+        db.clone(),
         &cfg,
-        &system,
+        session_id,
+        &request_id,
         &history_pairs,
         &text,
+        &rendered_context,
+        active_view_context.as_deref(),
         image_data_url.as_deref(),
-        move |delta| {
-            let _ = delta_app.emit(
-                "chat://delta",
-                serde_json::json!({
-                    "requestId": delta_request,
-                    "sessionId": session_id,
-                    "content": delta,
-                }),
-            );
-        },
-        rx,
+        &mut rx,
     )
-    .await;
-
-    match streamed {
-        Ok(outcome) => {
-            logging::info(&format!(
-                "chat 流式结束 request={request_id} 输出={}字 stopped={}",
-                outcome.text.chars().count(),
-                outcome.stopped
-            ));
-            emit_chat_step(
-                &app,
-                &request_id,
-                session_id,
-                &mut steps,
-                "answer",
-                if outcome.stopped {
-                    "已停止生成，保留已输出内容"
-                } else {
-                    "回答生成完成"
-                },
-                if outcome.stopped { "warn" } else { "done" },
-            );
-
-            let message_id = if outcome.text.trim().is_empty() {
-                None
-            } else {
-                let steps_json = serde_json::to_string(&steps).ok();
-                let conn = db.lock().map_err(|e| e.to_string())?;
-                Some(
-                    chat::append_message(
-                        &conn,
-                        session_id,
-                        "assistant",
-                        &outcome.text,
-                        None,
-                        steps_json.as_deref(),
-                        None,
-                    )
-                    .map_err(|e| e.to_string())?,
-                )
-            };
-
-            let _ = app.emit(
-                "chat://done",
-                serde_json::json!({
-                    "requestId": request_id,
-                    "sessionId": session_id,
-                    "messageId": message_id,
-                    "fullText": outcome.text,
-                    "stopped": outcome.stopped,
-                    "plan": serde_json::Value::Null,
-                }),
-            );
-            Ok(StreamTurnReceipt {
-                session_id,
-                message_id,
-            })
-        }
+    .await
+    {
+        Ok(outcome) => outcome,
         Err(e) => {
-            logging::warn(&format!("chat 流式失败 request={request_id}: {e}"));
+            logging::warn(&format!("chat copilot 失败 request={request_id}: {e}"));
             let _ = app.emit(
                 "chat://error",
                 serde_json::json!({
@@ -1471,12 +1450,62 @@ async fn run_stream_turn(
                     "message": e,
                 }),
             );
-            Err(e)
+            return Err(e);
         }
-    }
+    };
+
+    steps.extend(outcome.steps);
+    emit_chat_step(
+        &app,
+        &request_id,
+        session_id,
+        &mut steps,
+        "answer",
+        if outcome.stopped {
+            "已停止生成，保留已输出内容"
+        } else {
+            "回答生成完成"
+        },
+        if outcome.stopped { "warn" } else { "done" },
+    );
+
+    let message_id = if outcome.text.trim().is_empty() {
+        None
+    } else {
+        let steps_json = serde_json::to_string(&steps).ok();
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        Some(
+            chat::append_message(
+                &conn,
+                session_id,
+                "assistant",
+                &outcome.text,
+                None,
+                steps_json.as_deref(),
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+        )
+    };
+
+    let _ = app.emit(
+        "chat://done",
+        serde_json::json!({
+            "requestId": request_id,
+            "sessionId": session_id,
+            "messageId": message_id,
+            "fullText": outcome.text,
+            "stopped": outcome.stopped,
+            "plan": serde_json::Value::Null,
+        }),
+    );
+    Ok(StreamTurnReceipt {
+        session_id,
+        message_id,
+    })
 }
 
-fn emit_chat_step(
+pub(crate) fn emit_chat_step(
     app: &tauri::AppHandle,
     request_id: &str,
     session_id: i64,
@@ -1502,63 +1531,6 @@ fn emit_chat_step(
             "status": status,
         }),
     );
-}
-
-/// 普通问答的系统提示词：结合多轮历史、阅读视角与挂载上下文
-fn build_chat_system(active_view_context: &Option<String>, context: &[StreamContext]) -> String {
-    // 按类型分层渲染上下文：划选原句与所属完整情报背景清晰分开，避免模型断章取义
-    let context_text = if context.is_empty() {
-        String::new()
-    } else {
-        context
-            .iter()
-            .map(|item| {
-                let kind_label = match item.kind.as_str() {
-                    "task" => "任务",
-                    "item" => "情报条目",
-                    "quote" => "原句",
-                    "file" => "附件",
-                    "view" => "阅读视角",
-                    other => other,
-                };
-                format!(
-                    "### [{}] {}\n{}",
-                    kind_label,
-                    item.title,
-                    item.to_chat_context().content
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n---\n\n")
-    };
-    let empty_hint = if context.is_empty() {
-        "（本轮没有额外挂载条目上下文：请直接基于“当前阅读视角”和用户问题作答，\
-         绝对不要回答“没有收到上下文/没有读取到挂载的上下文/上下文为空”，也不要要求用户重新提供材料；\
-         确实缺少关键信息时，只追问真正必要的那一项。）"
-    } else {
-        "（以上为用户显式挂载的条目上下文，引用时请写明标题与来源。）"
-    };
-    format!(
-        "你是 InteBuddy 的伴随对话助手。请结合多轮历史、用户当前阅读视角与附带的上下文作答。\n\
-         要求：\n\
-         1. 使用清晰的 Markdown 排版（小标题、要点列表、**加粗重点**）。\n\
-         2. 严禁编造事实；上下文没有的信息要明确说明未提供。\n\
-         3. 引用具体条目时写明来源标题。\n\
-         4. 涉及横向对比、多条目的数据罗列时，使用标准 Markdown 表格（表头 + |---| 分隔行）。\n\
-         5. “当前阅读视角”仅用于回答用户问及“当前/今天/第几条/这个清单”等指代问题；\
-         如果用户提出的是一个全新话题或新要求，直接正常回答或引导，不要硬扯阅读视角，\
-         也绝不要声称“没有读取到挂载的上下文”。\n\
-         6. 当前处于纯文本对话模式，你没有直接修改数据库、修改任务时间/频率/配置或执行系统操作的权限。\
-         绝对禁止编造并声称“已为你修改、已改为 XX、已保存、已暂停”等未实际发生的操作。\
-         如果用户要求修改某个任务的时间、频率或配置，而本轮没有进入任务草稿卡片流程，\
-         必须如实说明本次回答不会直接改动配置，并提醒用户：在左侧任务上点编辑，\
-         或明确说出任务名称以生成修改草稿卡。\n\n\
-         用户当前屏幕正在查看的内容（当前阅读视角，仅在用户问及“当前/今天/第几条/这个清单”等指代问题时参考）：{}\n\
-         用户挂载上下文：\n{}\n{}",
-        active_view_context.as_deref().unwrap_or("无"),
-        context_text,
-        empty_hint
-    )
 }
 
 /// 日志用：截断长文本，避免日志被整段提示词撑爆
@@ -2014,20 +1986,29 @@ struct DeepDiveResult {
 const DEFAULT_DIVE_QUESTION: &str =
     "这条内容讲了什么？关键结论、影响与值得继续追踪的线索分别是什么？";
 
-/// 知乎直答按需深挖。同一条目同一问题直接读缓存，避免消耗每天 100 次的额度。
-#[tauri::command]
-async fn deep_dive_item(
-    state: State<'_, AppState>,
-    item_id: i64,
-    question: Option<String>,
-) -> Result<DeepDiveResult, String> {
-    let question = question
-        .map(|q| q.trim().to_string())
-        .filter(|q| !q.is_empty())
-        .unwrap_or_else(|| DEFAULT_DIVE_QUESTION.to_string());
+/// 知乎直答深挖的可复用核心结果（命令与 Copilot 工具共用）
+pub(crate) struct DeepDiveCore {
+    pub content: String,
+    pub model: String,
+    pub cached: bool,
+    pub created_at: String,
+}
 
-    let (title, snippet, url, cached, secret) = {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
+/// 知乎直答按需深挖的核心逻辑：同一条目同一问题先读缓存，避免消耗每天 100 次的额度。
+pub(crate) async fn deep_dive_core(
+    db: &Arc<Mutex<Connection>>,
+    item_id: i64,
+    question: &str,
+) -> Result<DeepDiveCore, String> {
+    let question = question.trim();
+    let question = if question.is_empty() {
+        DEFAULT_DIVE_QUESTION
+    } else {
+        question
+    };
+
+    let (title, snippet, url, cached, secret, used) = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
 
         let (title, snippet, url): (String, Option<String>, String) = conn
             .query_row(
@@ -2048,12 +2029,20 @@ async fn deep_dive_item(
             .map_err(|e| e.to_string())?;
 
         let secret = settings::zhihu_secret(&conn).unwrap_or_default();
+        let used = providers::zhihu_dive_used(&conn);
 
-        (title, snippet.unwrap_or_default(), url, cached, secret)
+        (
+            title,
+            snippet.unwrap_or_default(),
+            url,
+            cached,
+            secret,
+            used,
+        )
     };
 
     if let Some((content, model, created_at)) = cached {
-        return Ok(DeepDiveResult {
+        return Ok(DeepDiveCore {
             content,
             model,
             cached: true,
@@ -2061,13 +2050,26 @@ async fn deep_dive_item(
         });
     }
 
+    if secret.trim().is_empty() {
+        return Err(
+            "未配置知乎 Access Secret，无法调用知乎直答；请改用 search_intel 或 fetch_webpage 获取信息"
+                .to_string(),
+        );
+    }
+    if used >= providers::ZHIHU_DIVE_LIMIT {
+        return Err(format!(
+            "今日知乎直答额度已用完（{used}/{}），请改用 search_intel 或 fetch_webpage 获取信息",
+            providers::ZHIHU_DIVE_LIMIT
+        ));
+    }
+
     logging::info(&format!("调用知乎直答深挖 item={item_id}"));
     let (content, model) =
-        providers::zhihu::deep_dive(&title, &snippet, &url, &question, &secret).await?;
+        providers::zhihu::deep_dive(&title, &snippet, &url, question, &secret).await?;
 
     let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
     {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = db.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR REPLACE INTO deep_dives (item_id, question, content, model, created_at)
              VALUES (?1, ?2, ?3, ?4, datetime('now', 'localtime'))",
@@ -2078,11 +2080,27 @@ async fn deep_dive_item(
         let _ = providers::record_zhihu_dive(&conn);
     }
 
-    Ok(DeepDiveResult {
+    Ok(DeepDiveCore {
         content,
         model,
         cached: false,
         created_at,
+    })
+}
+
+/// 知乎直答按需深挖命令（2.2B 起也会注册为 AI 工具）
+#[tauri::command]
+async fn deep_dive_item(
+    state: State<'_, AppState>,
+    item_id: i64,
+    question: Option<String>,
+) -> Result<DeepDiveResult, String> {
+    let core = deep_dive_core(&state.db, item_id, question.as_deref().unwrap_or("")).await?;
+    Ok(DeepDiveResult {
+        content: core.content,
+        model: core.model,
+        cached: core.cached,
+        created_at: core.created_at,
     })
 }
 

@@ -420,6 +420,18 @@ pub fn list_active_items(conn: &Connection) -> rusqlite::Result<Vec<WatchlistIte
     rows.collect()
 }
 
+/// 读取所有 active 清单下的全部条目（含 P2），供 Agent 只读查询使用
+pub fn list_all_active_items(conn: &Connection) -> rusqlite::Result<Vec<WatchlistItemRow>> {
+    let sql = format!(
+        "SELECT {ITEM_COLUMNS} FROM watchlist_items i
+         WHERE EXISTS (SELECT 1 FROM watchlists w WHERE w.id = i.watchlist_id AND w.status = 'active')
+         ORDER BY i.id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], map_item)?;
+    rows.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
