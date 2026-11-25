@@ -20,8 +20,8 @@ type SettingsTab = "model" | "providers" | "background";
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: "model", label: "模型服务" },
-  { id: "providers", label: "情报源中心" },
-  { id: "background", label: "后台与静默" },
+  { id: "providers", label: "情报源" },
+  { id: "background", label: "通知与后台" },
 ];
 
 type Props = {
@@ -123,7 +123,7 @@ export default function SettingsView({ onProvidersChanged }: Props) {
     setLlmError("");
     try {
       const result = await testLlm();
-      setLlmMsg(`连通正常 · ${result.model} · ${result.latencyMs}ms · ${result.reply}`);
+      setLlmMsg(`连接成功 · ${result.model} · ${result.latencyMs}ms`);
     } catch (e) {
       setLlmError(String(e));
     } finally {
@@ -149,166 +149,226 @@ export default function SettingsView({ onProvidersChanged }: Props) {
   }
 
   return (
-    <section className="page-view settings-view">
-      <header className="page-head">
-        <h2>设置</h2>
-        <p className="count">密钥只保存在本机数据库，界面只显示末 4 位。</p>
+    <section className="page-view settings-view-wrap">
+      <header className="ws-topbar">
+        <div className="ws-topbar-left">
+          <div className="ws-crumb">
+            <span className="ws-crumb-current">设置</span>
+          </div>
+        </div>
       </header>
 
-      <nav className="settings-tabs">
-        {TABS.map((item) => (
-          <button
-            key={item.id}
-            className={tab === item.id ? "settings-tab on" : "settings-tab"}
-            onClick={() => setTab(item.id)}
-          >
-            {item.label}
-          </button>
-        ))}
-      </nav>
+      <div className="page-doc settings-doc">
+        <header className="doc-head">
+          <h1>设置</h1>
+          <p className="doc-sub">所有配置与密钥仅保存在本机。</p>
+        </header>
 
-      {tab === "model" ? (
-      <section className="settings-card">
-        <h3>模型服务</h3>
-        <label>
-          Base URL
-          <input value={baseUrl} onChange={(e) => setBaseUrl(e.currentTarget.value)} />
-        </label>
-        <label>
-          模型名称
-          <input value={model} onChange={(e) => setModel(e.currentTarget.value)} />
-        </label>
-        <label>
-          API Key
-          <input
-            type="password"
-            value={apiKey}
-            onChange={(e) => setApiKey(e.currentTarget.value)}
-            placeholder={keyHint ? `已保存 ${keyHint}，留空则不修改` : "尚未配置"}
-          />
-        </label>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={supportsVision}
-            onChange={(e) => setSupportsVision(e.currentTarget.checked)}
-          />
-          该模型支持视觉输入（Vision，用于解析上传的图片）
-        </label>
-
-        {llmError ? <p className="err">{llmError}</p> : null}
-        {llmMsg ? <p className="status">{llmMsg}</p> : null}
-
-        <div className="row">
-          <button className="primary" onClick={() => void saveLlm()} disabled={savingLlm}>
-            {savingLlm ? "保存中…" : "保存"}
-          </button>
-          <button className="ghost" onClick={() => void runTestLlm()} disabled={testingLlm}>
-            {testingLlm ? "测试中…" : "测试连通"}
-          </button>
-        </div>
-      </section>
-      ) : null}
-
-      {tab === "providers" ? (
-      <>
-      <section className="settings-card">
-        <h3>情报源中心</h3>
-        <p className="hint">
-          启用的情报源会出现在任务编辑器的信源勾选里；未配置密钥的源不会参与检索。
-        </p>
-        {providerError ? <p className="err">{providerError}</p> : null}
-
-        <div className="provider-grid">
-          {providers.map((meta) => (
-            <ProviderCard key={meta.id} meta={meta} onChanged={handleProvidersChanged} />
-          ))}
+        <div className="wl-toolbar settings-tabbar">
+          <div className="wl-tabs" role="tablist" aria-label="设置分类">
+            {TABS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === item.id}
+                className={`wl-tab-btn${tab === item.id ? " active" : ""}`}
+                onClick={() => setTab(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
         </div>
 
-        <div className="provider-slot">
-          <strong>扩展槽：Custom CLI / MCP</strong>
-          <p className="hint">
-            已预留 custom_cli 类型，未来可接入 Grok CLI 等外部情报源；本阶段只保留接口与 UI 说明，不执行子进程。
-          </p>
-        </div>
-      </section>
+        {tab === "model" ? (
+          <section className="doc-section">
+            <div className="settings-form">
+              <label className="doc-field">
+                <span>接口地址（Base URL）</span>
+                <input
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.currentTarget.value)}
+                  placeholder="https://api.openai.com/v1"
+                />
+              </label>
 
-      <section className="settings-card">
-        <h3>RSS 订阅源</h3>
-        <p className="hint">
-          支持标准 RSS 2.0 与 Atom；抓取时按任务关键词与时间窗做本地筛选。
-        </p>
-        <RssManager feeds={feeds} onChanged={handleProvidersChanged} />
-      </section>
-      </>
-      ) : null}
+              <label className="doc-field">
+                <span>模型名称</span>
+                <input
+                  value={model}
+                  onChange={(e) => setModel(e.currentTarget.value)}
+                  placeholder="例如 gpt-4o / deepseek-chat"
+                />
+              </label>
 
-      {tab === "background" ? (
-      <section className="settings-card">
-        <h3>后台与静默时段</h3>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={quietEnabled}
-            onChange={(e) => setQuietEnabled(e.currentTarget.checked)}
-          />
-          启用静默时段（期间只记日志，不弹系统通知）
-        </label>
+              <label className="doc-field">
+                <span>API Key</span>
+                <input
+                  type="password"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.currentTarget.value)}
+                  placeholder={keyHint ? `已保存 ${keyHint}，留空保持不变` : "输入 API Key"}
+                />
+              </label>
 
-        <div className="inline">
-          <label>
-            开始
-            <select
-              value={quietStart}
-              disabled={!quietEnabled}
-              onChange={(e) => setQuietStart(Number(e.currentTarget.value))}
-            >
-              {HOURS.map((hour) => (
-                <option value={hour} key={hour}>
-                  {String(hour).padStart(2, "0")}:00
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            结束
-            <select
-              value={quietEnd}
-              disabled={!quietEnabled}
-              onChange={(e) => setQuietEnd(Number(e.currentTarget.value))}
-            >
-              {HOURS.map((hour) => (
-                <option value={hour} key={hour}>
-                  {String(hour).padStart(2, "0")}:00
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
+              <label className="settings-check-row">
+                <input
+                  type="checkbox"
+                  checked={supportsVision}
+                  onChange={(e) => setSupportsVision(e.currentTarget.checked)}
+                />
+                <span>支持图片识别（用于解析上传的图片）</span>
+              </label>
 
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={explorationEnabled}
-            onChange={(e) => setExplorationEnabled(e.currentTarget.checked)}
-          />
-          在简报中保留 1 个探索位（展示不完全匹配关键词但质量较高的延伸内容）
-        </label>
+              {llmError ? <p className="err">{llmError}</p> : null}
+              {llmMsg ? <p className="status">{llmMsg}</p> : null}
 
-        {schedulerError ? <p className="err">{schedulerError}</p> : null}
-        {schedulerMsg ? <p className="status">{schedulerMsg}</p> : null}
+              <div className="settings-actions">
+                <button
+                  type="button"
+                  className="nb-btn nb-btn-primary"
+                  onClick={() => void saveLlm()}
+                  disabled={savingLlm}
+                >
+                  {savingLlm ? "保存中…" : "保存"}
+                </button>
+                <button
+                  type="button"
+                  className="nb-btn nb-btn-outline"
+                  onClick={() => void runTestLlm()}
+                  disabled={testingLlm}
+                >
+                  {testingLlm ? "测试中…" : "测试连接"}
+                </button>
+              </div>
+            </div>
+          </section>
+        ) : null}
 
-        <div className="row">
-          <button
-            className="primary"
-            onClick={() => void saveScheduler()}
-            disabled={savingScheduler}
-          >
-            {savingScheduler ? "保存中…" : "保存"}
-          </button>
-        </div>
-      </section>
-      ) : null}
+        {tab === "providers" ? (
+          <>
+            <section className="doc-section">
+              <div className="doc-section-head">
+                <h2>检索信源</h2>
+                <span className="doc-section-sub">启用并配置后可在监控任务中使用</span>
+              </div>
+              {providerError ? <p className="err">{providerError}</p> : null}
+
+              <div className="provider-grid">
+                {providers.map((meta) => (
+                  <ProviderCard key={meta.id} meta={meta} onChanged={handleProvidersChanged} />
+                ))}
+              </div>
+            </section>
+
+            <section className="doc-section">
+              <div className="doc-section-head">
+                <h2>RSS 订阅源</h2>
+                <span className="doc-section-sub">支持 RSS 与 Atom 订阅链接</span>
+              </div>
+              <RssManager feeds={feeds} onChanged={handleProvidersChanged} />
+            </section>
+          </>
+        ) : null}
+
+        {tab === "background" ? (
+          <section className="doc-section">
+            <div className="doc-settings-list">
+              <div className="doc-setting-row">
+                <div className="doc-setting-info">
+                  <div className="doc-setting-title">静默时段</div>
+                  <div className="doc-setting-desc">
+                    期间定时任务照常运行，但不推送系统通知。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="nb-switch"
+                  aria-pressed={quietEnabled}
+                  onClick={() => setQuietEnabled((v) => !v)}
+                >
+                  <span className={`nb-switch-track${quietEnabled ? " on" : ""}`}>
+                    <span className="nb-switch-dot" />
+                  </span>
+                  <span className="nb-switch-text">{quietEnabled ? "已开启" : "已关闭"}</span>
+                </button>
+              </div>
+
+              {quietEnabled ? (
+                <div className="doc-setting-row">
+                  <div className="doc-setting-info">
+                    <div className="doc-setting-title">静默时间段</div>
+                  </div>
+                  <div className="settings-time-range">
+                    <select
+                      className="wl-state-select"
+                      value={quietStart}
+                      onChange={(e) => setQuietStart(Number(e.currentTarget.value))}
+                      aria-label="静默开始时间"
+                    >
+                      {HOURS.map((hour) => (
+                        <option value={hour} key={hour}>
+                          {String(hour).padStart(2, "0")}:00
+                        </option>
+                      ))}
+                    </select>
+                    <span className="meta-dot">至</span>
+                    <select
+                      className="wl-state-select"
+                      value={quietEnd}
+                      onChange={(e) => setQuietEnd(Number(e.currentTarget.value))}
+                      aria-label="静默结束时间"
+                    >
+                      {HOURS.map((hour) => (
+                        <option value={hour} key={hour}>
+                          {String(hour).padStart(2, "0")}:00
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="doc-setting-row">
+                <div className="doc-setting-info">
+                  <div className="doc-setting-title">延伸推荐</div>
+                  <div className="doc-setting-desc">
+                    每期简报保留 1 条高质量跨领域内容，拓宽视野。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="nb-switch"
+                  aria-pressed={explorationEnabled}
+                  onClick={() => setExplorationEnabled((v) => !v)}
+                >
+                  <span className={`nb-switch-track${explorationEnabled ? " on" : ""}`}>
+                    <span className="nb-switch-dot" />
+                  </span>
+                  <span className="nb-switch-text">
+                    {explorationEnabled ? "已开启" : "已关闭"}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {schedulerError ? <p className="err">{schedulerError}</p> : null}
+            {schedulerMsg ? <p className="status">{schedulerMsg}</p> : null}
+
+            <div className="settings-actions">
+              <button
+                type="button"
+                className="nb-btn nb-btn-primary"
+                onClick={() => void saveScheduler()}
+                disabled={savingScheduler}
+              >
+                {savingScheduler ? "保存中…" : "保存"}
+              </button>
+            </div>
+          </section>
+        ) : null}
+      </div>
     </section>
   );
 }

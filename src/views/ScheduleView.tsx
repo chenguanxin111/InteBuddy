@@ -126,7 +126,6 @@ export default function ScheduleView({
     void loadAll();
   }, []);
 
-  // 运行中的任务状态会变化，轻量轮询保持日志与下次执行时间新鲜
   useEffect(() => {
     const timer = window.setInterval(() => void loadRuns(true), 20_000);
     return () => window.clearInterval(timer);
@@ -136,8 +135,8 @@ export default function ScheduleView({
   const quietLabel = useMemo(() => {
     if (!scheduler) return null;
     if (!scheduler.quietEnabled) return "静默时段已关闭";
-    const range = `${formatHour(scheduler.quietStart)} 到 ${formatHour(scheduler.quietEnd)}`;
-    return quiet ? `当前处于静默时段（${range}）` : `静默时段 ${range} 当前可通知`;
+    const range = `${formatHour(scheduler.quietStart)}–${formatHour(scheduler.quietEnd)}`;
+    return quiet ? `静默中 ${range}` : `静默 ${range} · 可通知`;
   }, [scheduler, quiet]);
 
   async function testInTwoMinutes(task: TaskRow) {
@@ -147,10 +146,10 @@ export default function ScheduleView({
       const next = await scheduleTaskTestRun(task.id, 120);
       if (quiet) {
         setToast(
-          `已安排 ${next} 自动执行（约 2 分钟后），当前处于静默时段将静默生成简报不弹通知，如需验收系统通知请先去设置关闭静默时段`
+          `已安排 ${next.slice(11, 16)} 自动执行。当前处于静默时段，将静默生成简报；如需通知请前往设置关闭静默`
         );
       } else {
-        setToast(`已安排 ${next} 自动执行（约 2 分钟后），届时会推送系统通知`);
+        setToast(`已安排 ${next.slice(11, 16)} 自动执行，完成后将推送系统通知`);
       }
       onRefresh();
       await loadRuns();
@@ -175,7 +174,6 @@ export default function ScheduleView({
 
   const lastRunByTask = useMemo(() => {
     const map = new Map<number, RunLogRow>();
-    // runs 已按时间倒序，第一条即最近一次
     for (const run of runs) {
       if (run.taskId != null && !map.has(run.taskId)) map.set(run.taskId, run);
     }
@@ -199,23 +197,28 @@ export default function ScheduleView({
   );
 
   return (
-    <section className="page-view sched-page">
-      <header className="page-head sched-head">
-        <div>
-          <h2>调度与运行日志</h2>
-          <p className="count">
-            后台每 30 秒检查日报任务，每 15 分钟检查时刻表清单；这里可以手动验收定时执行。
-          </p>
+    <section className="page-view sched-view">
+      <header className="ws-topbar">
+        <div className="ws-topbar-left">
+          <div className="ws-crumb">
+            <span className="ws-crumb-current">调度与日志</span>
+          </div>
         </div>
-        <div className="sched-head-side">
+        <div className="ws-topbar-right">
           {quietLabel ? (
-            <span className={`sched-quiet-tag${quiet ? " on" : ""}`}>
+            <button
+              type="button"
+              className={`sched-quiet-chip${quiet ? " on" : ""}`}
+              onClick={onGoSettings}
+              title="点击前往设置调整静默时段"
+            >
+              <i className="sched-quiet-dot" aria-hidden="true" />
               {quietLabel}
-            </span>
+            </button>
           ) : null}
           <button
             type="button"
-            className="sched-btn sched-refresh"
+            className="nb-btn nb-btn-ghost"
             disabled={loading}
             onClick={() => {
               onRefresh();
@@ -227,189 +230,220 @@ export default function ScheduleView({
         </div>
       </header>
 
-      {quiet ? (
-        <div className="sched-quiet-bar">
-          <span>当前处于静默时段：定时执行仍会运行，但不会弹出系统通知。</span>
-          <button type="button" className="sched-link" onClick={onGoSettings}>
-            去设置调整
-          </button>
-        </div>
-      ) : null}
+      <div className="page-doc">
+        <header className="doc-head">
+          <h1>调度与日志</h1>
+          <p className="doc-sub">管理定时计划并查看近期运行记录。</p>
+        </header>
 
-      {error ? <p className="err">{error}</p> : null}
-
-      {/* ---------- 调度总览 ---------- */}
-      <div className="sched-section">
-        <div className="sched-section-head">
-          <h3>日报监控任务</h3>
-          <span className="sched-section-tip">到点自动抓取、生成简报并推送通知</span>
-        </div>
-        {tasks.length === 0 ? (
-          <p className="hint">还没有日报任务。</p>
-        ) : (
-          tasks.map((task) => {
-            const last = lastRunByTask.get(task.id);
-            return (
-              <div className="sched-row" key={task.id}>
-                <div className="sched-row-main">
-                  <div className="sched-row-title">
-                    <span className="sched-name">{task.name}</span>
-                    <span className={`sched-tag ${task.status === "active" ? "on" : "off"}`}>
-                      {task.status === "active" ? "启用中" : "已暂停"}
-                    </span>
-                  </div>
-                  <div className="sched-row-meta">
-                    <span>{taskFreqText(task)}</span>
-                    <span className="sched-last-run">
-                      上次执行 {last ? last.startedAt.slice(0, 16) : "—"}
-                      {last ? (
-                        <span className={`sched-tag status inline ${statusClass(last.status)}`}>
-                          {RUN_STATUS_LABEL[last.status] ?? last.status}
-                        </span>
-                      ) : null}
-                    </span>
-                    <span>下次预计 {task.nextRunAt ? task.nextRunAt.slice(0, 16) : "—"}</span>
-                  </div>
-                </div>
-                <div className="sched-actions">
-                  <button
-                    className="sched-btn"
-                    disabled={running}
-                    onClick={() => onRunTask(task.id)}
-                  >
-                    {running ? "执行中…" : "立即执行"}
-                  </button>
-                  <button
-                    className="sched-btn primary"
-                    disabled={testingId === task.id}
-                    onClick={() => void testInTwoMinutes(task)}
-                  >
-                    {testingId === task.id ? "安排中…" : "2 分钟后测试"}
-                  </button>
-                  <button
-                    className="sched-btn"
-                    onClick={() => void handleToggleTask(task.id)}
-                  >
-                    {task.status === "active" ? "暂停" : "恢复"}
-                  </button>
-                </div>
-              </div>
-            );
-          })
-        )}
-      </div>
-
-      <div className="sched-section">
-        <div className="sched-section-head">
-          <h3>时刻表追踪清单</h3>
-          <span className="sched-section-tip">按截止时间提醒 P0 事项</span>
-        </div>
-        {watchlists.length === 0 ? (
-          <p className="hint">还没有追踪清单。</p>
-        ) : (
-          watchlists.map((wl) => (
-            <div className="sched-row" key={wl.id}>
-              <div className="sched-row-main">
-                <div className="sched-row-title">
-                  <span className="sched-name">{wl.name}</span>
-                  <span className={`sched-tag ${wl.status === "active" ? "on" : "off"}`}>
-                    {wl.status === "active" ? "启用中" : "已暂停"}
-                  </span>
-                </div>
-                <div className="sched-row-meta">
-                  <span>P0 {wl.p0Count}</span>
-                  <span>共 {wl.itemCount} 项</span>
-                </div>
-              </div>
-              <div className="sched-actions">
-                <button className="sched-btn" onClick={() => onOpenWatchlist(wl.id)}>
-                  进入清单
-                </button>
-                <button
-                  className="sched-btn"
-                  onClick={() => void handleToggleWatchlist(wl.id)}
-                >
-                  {wl.status === "active" ? "暂停" : "恢复"}
-                </button>
-              </div>
-            </div>
-          ))
-        )}
-      </div>
-
-      {/* ---------- 最近执行日志 ---------- */}
-      <div className="sched-section">
-        <div className="sched-section-head">
-          <h3>最近执行日志</h3>
-          <span className="sched-section-tip">最近 30 条</span>
-        </div>
-
-        <div className="sched-filters">
-          {(
-            [
-              ["all", "全部"],
-              ["scheduled", "定时"],
-              ["manual", "手动"],
-              ["failed", "失败"],
-            ] as [LogFilter, string][]
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              className={`filter-pill${filter === key ? " on" : ""}`}
-              onClick={() => setFilter(key)}
-            >
-              {label}
-              <span className="pill-count">{filterCounts[key]}</span>
+        {quiet ? (
+          <div className="sched-quiet-notice">
+            <span>当前处于静默时段，任务照常执行，但暂不推送系统通知。</span>
+            <button type="button" className="mem-inline-link strong" onClick={onGoSettings}>
+              调整设置
             </button>
-          ))}
-        </div>
-
-        {loading && runs.length === 0 ? <p className="hint">读取中…</p> : null}
-        {!loading && filteredRuns.length === 0 ? (
-          <p className="hint">这个筛选下还没有执行记录。</p>
+          </div>
         ) : null}
 
-        <div className="sched-logs">
-          {filteredRuns.map((run) => (
-            <div className="sched-log" key={run.id}>
-              <div className="sched-log-head">
-                <span className="sched-log-time">{run.startedAt.slice(5, 16)}</span>
-                <span className="sched-log-task">{run.taskName}</span>
-                <span className="sched-tag trigger">
-                  {run.trigger === "scheduled" ? "定时" : "手动"}
-                </span>
-                <span className={`sched-tag status ${statusClass(run.status)}`}>
-                  {RUN_STATUS_LABEL[run.status] ?? run.status}
-                </span>
-                {run.briefId != null ? (
-                  <button className="sched-link" onClick={() => onOpenBrief(run.briefId!)}>
-                    查看简报
-                  </button>
-                ) : null}
-              </div>
-              <div className="sched-log-meta">
-                <span>抓取 {run.fetchedCount}</span>
-                <span>入选 {run.includedCount}</span>
-                <span>过滤 {run.filteredCount}</span>
-                <span>
-                  耗时 {run.durationSecs != null ? `${run.durationSecs}s` : "—"}
-                </span>
-              </div>
-              {run.error ? (
-                <div className="sched-log-line danger">错误：{run.error}</div>
-              ) : null}
-              {run.missingSources.length > 0 ? (
-                <div className="sched-log-line">
-                  缺失信源：
-                  {run.missingSources
-                    .map((source) => SOURCE_LABEL[source] ?? source)
-                    .join("、")}
-                </div>
-              ) : null}
+        {error ? <p className="err">{error}</p> : null}
+
+        {/* ---------- 日报任务 ---------- */}
+        <section className="doc-section">
+          <div className="doc-section-head">
+            <h2>日报任务</h2>
+          </div>
+
+          {tasks.length === 0 ? (
+            <p className="hint doc-empty">还没有日报任务。</p>
+          ) : (
+            <div className="flat-table">
+              {tasks.map((task) => {
+                const last = lastRunByTask.get(task.id);
+                const active = task.status === "active";
+                return (
+                  <div className="sched-flat-row" key={task.id}>
+                    <div className="sched-flat-main">
+                      <div className="sched-flat-title">
+                        <span className={`ns-dot${active ? " on" : ""}`} aria-hidden="true" />
+                        <span className="sched-flat-name">{task.name}</span>
+                        {!active ? <span className="nb-tag muted">已暂停</span> : null}
+                      </div>
+                      <div className="sched-flat-meta">
+                        <span>{taskFreqText(task)}</span>
+                        <span className="meta-dot">·</span>
+                        <span className="sched-last-run">
+                          上次 {last ? last.startedAt.slice(5, 16) : "—"}
+                          {last ? (
+                            <span className={`nb-tag status-${statusClass(last.status)}`}>
+                              {RUN_STATUS_LABEL[last.status] ?? last.status}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="meta-dot">·</span>
+                        <span>下次 {task.nextRunAt ? task.nextRunAt.slice(5, 16) : "—"}</span>
+                      </div>
+                    </div>
+
+                    <div className="sched-flat-actions">
+                      <button
+                        type="button"
+                        className="nb-btn nb-btn-ghost"
+                        disabled={running}
+                        onClick={() => onRunTask(task.id)}
+                      >
+                        {running ? "执行中…" : "立即执行"}
+                      </button>
+                      <button
+                        type="button"
+                        className="nb-btn nb-btn-outline"
+                        disabled={testingId === task.id}
+                        onClick={() => void testInTwoMinutes(task)}
+                      >
+                        {testingId === task.id ? "安排中…" : "2 分钟后测试"}
+                      </button>
+                      <button
+                        type="button"
+                        className="nb-btn nb-btn-ghost"
+                        onClick={() => void handleToggleTask(task.id)}
+                      >
+                        {active ? "暂停" : "恢复"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
-          ))}
-        </div>
+          )}
+        </section>
+
+        {/* ---------- 追踪清单 ---------- */}
+        <section className="doc-section">
+          <div className="doc-section-head">
+            <h2>追踪清单</h2>
+          </div>
+
+          {watchlists.length === 0 ? (
+            <p className="hint doc-empty">还没有追踪清单。</p>
+          ) : (
+            <div className="flat-table">
+              {watchlists.map((wl) => {
+                const active = wl.status === "active";
+                return (
+                  <div className="sched-flat-row" key={wl.id}>
+                    <div className="sched-flat-main">
+                      <div className="sched-flat-title">
+                        <span className={`ns-dot${active ? " on" : ""}`} aria-hidden="true" />
+                        <span className="sched-flat-name">{wl.name}</span>
+                        {!active ? <span className="nb-tag muted">已暂停</span> : null}
+                      </div>
+                      <div className="sched-flat-meta">
+                        <span>P0 {wl.p0Count}</span>
+                        <span className="meta-dot">·</span>
+                        <span>共 {wl.itemCount} 项</span>
+                      </div>
+                    </div>
+
+                    <div className="sched-flat-actions">
+                      <button
+                        type="button"
+                        className="nb-btn nb-btn-ghost"
+                        onClick={() => onOpenWatchlist(wl.id)}
+                      >
+                        打开
+                      </button>
+                      <button
+                        type="button"
+                        className="nb-btn nb-btn-ghost"
+                        onClick={() => void handleToggleWatchlist(wl.id)}
+                      >
+                        {active ? "暂停" : "恢复"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* ---------- 运行记录 ---------- */}
+        <section className="doc-section">
+          <div className="doc-section-head">
+            <h2>运行记录</h2>
+          </div>
+
+          <div className="wl-toolbar sched-log-toolbar">
+            <div className="wl-tabs" role="tablist" aria-label="按触发类型筛选日志">
+              {(
+                [
+                  ["all", "全部"],
+                  ["scheduled", "定时"],
+                  ["manual", "手动"],
+                  ["failed", "失败"],
+                ] as [LogFilter, string][]
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === key}
+                  className={`wl-tab-btn${filter === key ? " active" : ""}`}
+                  onClick={() => setFilter(key)}
+                >
+                  {label} <span className="wl-tab-num">{filterCounts[key]}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {loading && runs.length === 0 ? <p className="hint doc-empty">读取中…</p> : null}
+          {!loading && filteredRuns.length === 0 ? (
+            <p className="hint doc-empty">暂无运行记录。</p>
+          ) : null}
+
+          <div className="flat-table">
+            {filteredRuns.map((run) => (
+              <div className="sched-log-row" key={run.id}>
+                <div className="sched-log-top">
+                  <span className="sched-log-time">{run.startedAt.slice(5, 16)}</span>
+                  <span className="sched-log-task">{run.taskName}</span>
+                  <span className="nb-tag muted">
+                    {run.trigger === "scheduled" ? "定时" : "手动"}
+                  </span>
+                  <span className={`nb-tag status-${statusClass(run.status)}`}>
+                    {RUN_STATUS_LABEL[run.status] ?? run.status}
+                  </span>
+                  {run.briefId != null ? (
+                    <button
+                      type="button"
+                      className="mem-inline-link sched-log-open"
+                      onClick={() => onOpenBrief(run.briefId!)}
+                    >
+                      查看简报
+                    </button>
+                  ) : null}
+                </div>
+
+                <div className="sched-log-sub">
+                  <span>抓取 {run.fetchedCount}</span>
+                  <span>入选 {run.includedCount}</span>
+                  <span>过滤 {run.filteredCount}</span>
+                  <span>耗时 {run.durationSecs != null ? `${run.durationSecs}s` : "—"}</span>
+                  {run.missingSources.length > 0 ? (
+                    <span className="sched-log-missing">
+                      未覆盖：
+                      {run.missingSources
+                        .map((source) => SOURCE_LABEL[source] ?? source)
+                        .join("、")}
+                    </span>
+                  ) : null}
+                </div>
+
+                {run.error ? <div className="sched-log-err">{run.error}</div> : null}
+              </div>
+            ))}
+          </div>
+        </section>
       </div>
 
       {toast ? <div className="app-toast">{toast}</div> : null}

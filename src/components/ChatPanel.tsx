@@ -682,7 +682,7 @@ export default function ChatPanel({
         {isWelcome ? (
           <div className="chat-welcome">
             <p className="chat-welcome-title">从一个问题开始</p>
-            <p className="chat-welcome-hint">也可以把简报条目、选中的句子或追踪清单加进对话再问。</p>
+            <p className="chat-welcome-hint">可直接提问，或把简报、清单加入对话一起分析。</p>
             <div className="chat-welcome-cards">
               {EXAMPLES.map((example) => (
                 <button key={example} className="example-card" onClick={() => onInputChange(example)}>

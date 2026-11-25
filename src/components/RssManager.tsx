@@ -160,17 +160,17 @@ export default function RssManager({ feeds, onChanged }: Props) {
       </div>
 
       <div className="rss-form">
-        <div className="inline">
-          <label>
-            名称
+        <div className="mem-grid-2">
+          <label className="doc-field">
+            <span>名称</span>
             <input
               value={form.name}
               onChange={(e) => setForm({ ...form, name: e.currentTarget.value })}
               placeholder="例如 机器之心"
             />
           </label>
-          <label>
-            标签（逗号分隔）
+          <label className="doc-field">
+            <span>标签（可选）</span>
             <input
               value={form.tags}
               onChange={(e) => setForm({ ...form, tags: e.currentTarget.value })}
@@ -178,8 +178,8 @@ export default function RssManager({ feeds, onChanged }: Props) {
             />
           </label>
         </div>
-        <label>
-          订阅地址
+        <label className="doc-field">
+          <span>订阅地址</span>
           <input
             value={form.url}
             onChange={(e) => setForm({ ...form, url: e.currentTarget.value })}
@@ -190,13 +190,13 @@ export default function RssManager({ feeds, onChanged }: Props) {
         {error ? <p className="err">{error}</p> : null}
         {message ? <p className="status">{message}</p> : null}
 
-        <div className="row">
-          <button className="primary" onClick={() => void save()} disabled={saving}>
-            {saving ? "保存中…" : form.id == null ? "新增订阅源" : "保存修改"}
+        <div className="settings-actions">
+          <button type="button" className="nb-btn nb-btn-primary" onClick={() => void save()} disabled={saving}>
+            {saving ? "保存中…" : form.id == null ? "添加订阅源" : "保存修改"}
           </button>
           {form.id != null ? (
-            <button className="ghost" onClick={() => setForm(EMPTY_FORM)}>
-              取消编辑
+            <button type="button" className="nb-btn nb-btn-ghost" onClick={() => setForm(EMPTY_FORM)}>
+              取消
             </button>
           ) : null}
         </div>

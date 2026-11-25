@@ -142,27 +142,26 @@ export default function ProviderCard({ meta, onChanged }: Props) {
       </div>
 
       {showKey ? (
-        <label>
-          API Key / Access Secret
+        <label className="doc-field">
+          <span>API Key</span>
           <input
             type="password"
             value={apiKey}
             onChange={(e) => setApiKey(e.currentTarget.value)}
-            placeholder={meta.keyHint ? `已保存 ${meta.keyHint}，留空则不修改` : "尚未配置"}
+            placeholder={meta.keyHint ? `已保存 ${meta.keyHint}，留空保持不变` : "尚未配置"}
           />
         </label>
       ) : null}
 
       {meta.id === "zhihu_global" ? (
         <p className="hint">
-          与「知乎站内」共用同一个 Access Secret
-          {meta.keyHint ? `（${meta.keyHint}）` : "，请先在上方卡片配置"}。
+          与「知乎站内」共用密钥{meta.keyHint ? `（${meta.keyHint}）` : "，请在知乎站内配置"}
         </p>
       ) : null}
 
       {supportsDomains ? (
-        <label>
-          域名白名单（逗号分隔，可留空）
+        <label className="doc-field">
+          <span>限定域名（可选，逗号分隔）</span>
           <input
             value={domains}
             onChange={(e) => setDomains(e.currentTarget.value)}
@@ -172,21 +171,21 @@ export default function ProviderCard({ meta, onChanged }: Props) {
       ) : null}
 
       {meta.id === "zhihu_global" ? (
-        <label>
-          检索库
+        <label className="doc-field">
+          <span>检索范围</span>
           <select value={searchDb} onChange={(e) => setSearchDb(e.currentTarget.value)}>
-            <option value="realtime">实时库（realtime）</option>
-            <option value="all">全库（all）</option>
+            <option value="realtime">实时库</option>
+            <option value="all">全库</option>
           </select>
         </label>
       ) : null}
 
       {meta.id === "tavily" ? (
-        <label>
-          搜索深度
+        <label className="doc-field">
+          <span>搜索深度</span>
           <select value={searchDepth} onChange={(e) => setSearchDepth(e.currentTarget.value)}>
-            <option value="basic">基础（basic）</option>
-            <option value="advanced">深入（advanced）</option>
+            <option value="basic">标准</option>
+            <option value="advanced">深度</option>
           </select>
         </label>
       ) : null}
@@ -196,12 +195,12 @@ export default function ProviderCard({ meta, onChanged }: Props) {
 
       <div className="provider-actions">
         {needsSave ? (
-          <button className="primary" onClick={() => void save()} disabled={saving}>
+          <button type="button" className="nb-btn nb-btn-primary" onClick={() => void save()} disabled={saving}>
             {saving ? "保存中…" : "保存"}
           </button>
         ) : null}
-        <button className="ghost" onClick={() => void runTest()} disabled={testing}>
-          {testing ? "测试中…" : "测试连通"}
+        <button type="button" className="nb-btn nb-btn-outline" onClick={() => void runTest()} disabled={testing}>
+          {testing ? "测试中…" : "测试连接"}
         </button>
       </div>
     </article>

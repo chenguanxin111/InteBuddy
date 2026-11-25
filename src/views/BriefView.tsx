@@ -144,91 +144,93 @@ export default function BriefView({
     }
   }
 
+  const pageTitle =
+    selectionKind === "task" ? task?.name ?? brief?.taskName ?? "情报简报" : "今日总览";
+
   return (
     <section className="brief-view">
-      {/* 统一 44px Notion 风格顶栏 */}
+      {/* 极简 44px Notion 风格顶栏：左侧完整标题，右侧统一图标工具栏 */}
       <header className="ws-topbar">
         <div className="ws-topbar-left">
           <div className="ws-crumb">
-            {selectionKind === "task" ? (
-              <>
-                <span className="ws-crumb-muted">关注任务</span>
-                <span className="ws-crumb-sep">/</span>
-                <span className="ws-crumb-current">
-                  {task?.name ?? brief?.taskName ?? "情报简报"}
-                </span>
-              </>
-            ) : (
-              <span className="ws-crumb-current">今日总览</span>
-            )}
+            <span className="ws-crumb-current">{pageTitle}</span>
+            {selectionKind === "task" && task?.status === "paused" ? (
+              <span className="nb-tag muted">已暂停</span>
+            ) : null}
           </div>
-
-          {selectionKind === "task" && brief && history.length > 0 ? (
-            <select
-              className="ws-select-compact"
-              value={brief.id}
-              onChange={(e) => onSelectHistory(Number(e.currentTarget.value))}
-              title="切换历史期数"
-            >
-              {history.map((entry) => (
-                <option value={entry.id} key={entry.id}>
-                  {entry.createdAt.slice(0, 16)} · {entry.itemCount} 条
-                </option>
-              ))}
-            </select>
-          ) : null}
         </div>
 
-        <div className="ws-topbar-right">
+        <div className="ws-topbar-right ws-icon-toolbar">
           {selectionKind === "task" && task ? (
             <>
               <button
                 type="button"
-                className="nb-btn nb-btn-primary"
+                className={`nb-icon-btn nb-tip${running ? " spinning" : ""}`}
+                data-tip={running ? "正在执行…" : "立即执行"}
+                aria-label={running ? "正在执行" : "立即执行"}
                 onClick={onRun}
                 disabled={running}
               >
-                {running ? "执行中…" : "立即执行"}
+                {running ? (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                    <path d="M21 12a9 9 0 1 1-3.2-6.9" strokeLinecap="round" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                    <polygon points="6 4 20 12 6 20 6 4" />
+                  </svg>
+                )}
               </button>
-              <button type="button" className="nb-btn nb-btn-ghost" onClick={onEdit}>
-                编辑
+
+              <button
+                type="button"
+                className="nb-icon-btn nb-tip"
+                data-tip="编辑任务"
+                aria-label="编辑任务"
+                onClick={onEdit}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                </svg>
               </button>
             </>
+          ) : null}
+
+          {selectionKind === "task" && task && brief ? (
+            <span className="ws-toolbar-sep" aria-hidden="true" />
           ) : null}
 
           {brief ? (
             <>
               <button
                 type="button"
-                className="nb-btn nb-btn-ghost"
+                className="nb-icon-btn nb-tip"
+                data-tip="加入对话"
+                aria-label="加入对话"
                 onClick={onAddBriefContext}
               >
-                加入对话
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M20 15a3 3 0 0 1-3 3H9l-5 3v-5a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Z" />
+                  <path d="M12 8v5M9.5 10.5h5" />
+                </svg>
               </button>
 
               <div className="nb-menu-anchor" ref={exportMenuRef}>
                 <button
                   type="button"
-                  className="nb-btn nb-btn-ghost"
+                  className={`nb-icon-btn nb-tip${exportMenuOpen ? " active" : ""}`}
+                  data-tip={exporting ? "导出中…" : "导出"}
+                  aria-label="导出"
                   disabled={!!exporting}
                   onClick={() => {
                     setMoreMenuOpen(false);
                     setExportMenuOpen((v) => !v);
                   }}
                 >
-                  {exporting ? "导出中…" : "导出"}
-                  <svg
-                    className="nb-caret"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                  >
-                    <path
-                      d="m4.5 6.5 3.5 3.5 3.5-3.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12 3v12m0 0-4-4m4 4 4-4" />
+                    <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
                   </svg>
                 </button>
                 {exportMenuOpen ? (
@@ -263,8 +265,8 @@ export default function BriefView({
             <div className="nb-menu-anchor" ref={moreMenuRef}>
               <button
                 type="button"
-                className="nb-icon-btn"
-                title="更多操作"
+                className={`nb-icon-btn nb-tip${moreMenuOpen ? " active" : ""}`}
+                data-tip="更多"
                 aria-label="更多操作"
                 onClick={() => {
                   setExportMenuOpen(false);
@@ -402,7 +404,7 @@ export default function BriefView({
                 {selectionKind === "task" ? "该任务还没有生成简报" : "今天还没有生成简报"}
               </p>
             </header>
-            <p className="empty">还没有简报。点右上角「立即执行」抓取一次，或等待定时任务触发。</p>
+            <p className="empty">还没有简报，点击右上角运行图标即可立即生成。</p>
 
             {selectionKind === "today" && history.length > 0 ? (
               <div className="history-hints">
@@ -428,20 +430,40 @@ export default function BriefView({
             <header className="brief-doc-head">
               <h1>{brief.taskName}</h1>
               <div className="brief-doc-meta">
-                <span>{brief.createdAt}</span>
-                <span className="meta-dot">·</span>
-                <span>{brief.degraded ? "降级输出（模型摘要不可用）" : "已生成"}</span>
-                <span className="meta-dot">·</span>
-                <span className="brief-doc-tip">划选正文可批注或加入对话</span>
+                {selectionKind === "task" && history.length > 1 ? (
+                  <select
+                    className="brief-edition-select"
+                    value={brief.id}
+                    onChange={(e) => onSelectHistory(Number(e.currentTarget.value))}
+                    title="切换历史期数"
+                  >
+                    {history.map((entry) => (
+                      <option value={entry.id} key={entry.id}>
+                        {entry.createdAt.slice(0, 16)} · {entry.itemCount} 条
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span>{brief.createdAt}</span>
+                )}
+                {brief.degraded ? (
+                  <>
+                    <span className="meta-dot">·</span>
+                    <span>原始列表</span>
+                  </>
+                ) : null}
+                {brief.missingSources.length > 0 ? (
+                  <>
+                    <span className="meta-dot">·</span>
+                    <span className="brief-missing-inline">
+                      未覆盖{" "}
+                      {brief.missingSources
+                        .map((source) => SOURCE_LABEL[source] ?? source)
+                        .join("、")}
+                    </span>
+                  </>
+                ) : null}
               </div>
-              {brief.missingSources.length > 0 ? (
-                <div className="brief-missing-note">
-                  本期未覆盖：
-                  {brief.missingSources
-                    .map((source) => SOURCE_LABEL[source] ?? source)
-                    .join("、")}
-                </div>
-              ) : null}
             </header>
 
             {exportMsg ? (

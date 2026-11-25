@@ -273,52 +273,65 @@ export default function WatchlistView({
 
   return (
     <div className="watchlist-view">
-      {/* 统一 44px Notion 风格顶栏 */}
+      {/* 极简 44px Notion 风格顶栏：左侧完整清单名，右侧统一图标工具栏 */}
       <header className="ws-topbar">
         <div className="ws-topbar-left">
           <div className="ws-crumb">
-            <span className="ws-crumb-muted">时刻表清单</span>
-            <span className="ws-crumb-sep">/</span>
             <span className="ws-crumb-current">{watchlist.name}</span>
+            {watchlist.status === "paused" ? (
+              <span className="nb-tag muted">已暂停</span>
+            ) : null}
           </div>
-          {watchlist.status === "paused" ? (
-            <span className="wl-paused-pill">已暂停</span>
-          ) : null}
         </div>
 
-        <div className="ws-topbar-right">
+        <div className="ws-topbar-right ws-icon-toolbar">
           <button
             type="button"
-            className="nb-btn nb-btn-primary"
+            className={`nb-icon-btn nb-tip${probing ? " spinning" : ""}`}
+            data-tip={probing ? "摸底中…" : "分批摸底"}
+            aria-label={probing ? "摸底中" : "分批摸底"}
             disabled={probing}
             onClick={() => void runBatch()}
-            title="对到期条目分批联网摸底（最多 5 条）"
           >
-            {icon("probe")}
-            {probing ? "摸底中…" : "分批摸底"}
+            {probing ? (
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                <path d="M21 12a9 9 0 1 1-3.2-6.9" strokeLinecap="round" />
+              </svg>
+            ) : (
+              icon("probe")
+            )}
           </button>
+
           <button
             type="button"
-            className={`nb-btn nb-btn-ghost${adding ? " on" : ""}`}
+            className={`nb-icon-btn nb-tip${adding ? " active" : ""}`}
+            data-tip="添加条目"
+            aria-label="添加条目"
             onClick={() => setAdding((v) => !v)}
-            title="手动添加单条竞赛"
           >
-            {icon("plus")} 添加
+            {icon("plus")}
           </button>
+
+          <span className="ws-toolbar-sep" aria-hidden="true" />
+
           <button
             type="button"
-            className="nb-btn nb-btn-ghost"
+            className="nb-icon-btn nb-tip"
+            data-tip="加入对话"
+            aria-label="加入对话"
             onClick={onAddToChat}
-            title="把清单带进对话"
           >
-            加入对话
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M20 15a3 3 0 0 1-3 3H9l-5 3v-5a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Z" />
+              <path d="M12 8v5M9.5 10.5h5" />
+            </svg>
           </button>
 
           <div className="nb-menu-anchor" ref={moreMenuRef}>
             <button
               type="button"
-              className="nb-icon-btn"
-              title="更多操作"
+              className={`nb-icon-btn nb-tip${moreMenuOpen ? " active" : ""}`}
+              data-tip="更多"
               aria-label="更多操作"
               onClick={() => setMoreMenuOpen((v) => !v)}
             >
@@ -537,8 +550,8 @@ export default function WatchlistView({
           </div>
         ) : null}
 
-        {/* 紧凑无框数据库行列表 */}
-        <div className="wl-table">
+        {/* 紧凑无框数据库行列表（使用 wl-rows 避免与导入弹窗 .wl-table 冲突） */}
+        <div className="wl-rows">
           {filtered.length === 0 ? (
             <p className="hint wl-empty-hint">没有匹配的条目。</p>
           ) : (
@@ -580,20 +593,31 @@ export default function WatchlistView({
                   </div>
 
                   <div className="wl-row-main">
-                    <div className="wl-row-title-line">
+                    <div className="wl-row-head">
                       <span className="wl-row-title">{item.name}</span>
+                      <span className={`wl-state-dot state-${item.state.toLowerCase()}`}>
+                        {STATE_LABELS[item.state] ?? item.state}
+                      </span>
+                    </div>
+
+                    <div className="wl-row-meta-line">
                       {subtitleParts.length > 0 ? (
-                        <span className="wl-row-tags">{subtitleParts.join(" · ")}</span>
+                        <span>{subtitleParts.join(" · ")}</span>
                       ) : null}
+                      {subtitleParts.length > 0 ? <span className="meta-dot">·</span> : null}
+                      <span className="wl-row-date">{dateText}</span>
                       {item.verifiedUrl ? (
-                        <button
-                          type="button"
-                          className="wl-row-ext"
-                          onClick={() => void openExternal(item.verifiedUrl!)}
-                          title="在新浏览器打开官网"
-                        >
-                          官网 {icon("external")}
-                        </button>
+                        <>
+                          <span className="meta-dot">·</span>
+                          <button
+                            type="button"
+                            className="wl-row-ext"
+                            onClick={() => void openExternal(item.verifiedUrl!)}
+                            title="在新浏览器打开官网"
+                          >
+                            官网 {icon("external")}
+                          </button>
+                        </>
                       ) : null}
                     </div>
 
@@ -621,43 +645,38 @@ export default function WatchlistView({
                     </div>
                   </div>
 
-                  <div className="wl-row-right">
-                    <div className="wl-row-status-col">
-                      <span className={`wl-state-dot state-${item.state.toLowerCase()}`}>
-                        {STATE_LABELS[item.state] ?? item.state}
-                      </span>
-                      <span className="wl-row-date">{dateText}</span>
-                    </div>
-
-                    <div className="wl-row-hover-actions">
+                  {/* 悬停浮出操作胶囊：不占用正文宽度 */}
+                  <div className="wl-row-hover-actions">
+                    <button
+                      type="button"
+                      className="nb-icon-btn nb-tip"
+                      data-tip="立即核验"
+                      aria-label="立即核验"
+                      disabled={probeItemId === item.id}
+                      onClick={() => void runProbe(item)}
+                    >
+                      {icon("probe")}
+                    </button>
+                    {item.state === "EXPIRED" ? (
                       <button
                         type="button"
-                        className="nb-icon-btn"
-                        title="立即核验"
-                        disabled={probeItemId === item.id}
-                        onClick={() => void runProbe(item)}
+                        className="nb-icon-btn nb-tip"
+                        data-tip="滚动至下一年"
+                        aria-label="滚动至下一年"
+                        onClick={() => void rollover(item)}
                       >
-                        {icon("probe")}
+                        {icon("skip")}
                       </button>
-                      {item.state === "EXPIRED" ? (
-                        <button
-                          type="button"
-                          className="nb-icon-btn"
-                          title="滚动至下一年"
-                          onClick={() => void rollover(item)}
-                        >
-                          {icon("skip")}
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="nb-icon-btn danger"
-                        title="删除条目"
-                        onClick={() => void removeItem(item)}
-                      >
-                        ×
-                      </button>
-                    </div>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="nb-icon-btn nb-tip danger"
+                      data-tip="删除"
+                      aria-label="删除条目"
+                      onClick={() => void removeItem(item)}
+                    >
+                      ×
+                    </button>
                   </div>
                 </div>
               );

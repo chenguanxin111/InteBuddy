@@ -339,51 +339,98 @@ export default function BriefArticle({
               ) : null}
 
               <div className="brief-actions">
+                <div className="brief-actions-left">
+                  <button
+                    type="button"
+                    className={`brief-icon-btn nb-tip feedback-btn${
+                      feedbackMap[item.id] === "up" ? " active-up" : ""
+                    }`}
+                    aria-pressed={feedbackMap[item.id] === "up"}
+                    data-tip={feedbackMap[item.id] === "up" ? "取消有用" : "有用"}
+                    aria-label="有用"
+                    onClick={() => onFeedback(item, "up")}
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M7 10v12" />
+                      <path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" />
+                    </svg>
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`brief-icon-btn nb-tip feedback-btn${
+                      feedbackMap[item.id] === "down" ? " active-down" : ""
+                    }`}
+                    aria-pressed={feedbackMap[item.id] === "down"}
+                    data-tip={feedbackMap[item.id] === "down" ? "取消不感兴趣" : "不感兴趣"}
+                    aria-label="不感兴趣"
+                    onClick={() => onFeedback(item, "down")}
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M17 14V2" />
+                      <path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z" />
+                    </svg>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="brief-icon-btn nb-tip"
+                    data-tip="写短评"
+                    aria-label="写短评"
+                    onClick={() => onComment(item)}
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                    </svg>
+                  </button>
+
+                  <span className="brief-actions-sep" aria-hidden="true" />
+
+                  <button
+                    type="button"
+                    className="brief-action-btn"
+                    onClick={() => onDive(item)}
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M12 3l1.7 4.7L18.5 9.5l-4.8 1.8L12 16l-1.7-4.7L5.5 9.5l4.8-1.8L12 3z" />
+                    </svg>
+                    <span>深挖</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="brief-action-btn"
+                    onClick={() => onAddContext(item)}
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M12 5v14M5 12h14" />
+                    </svg>
+                    <span>对话</span>
+                  </button>
+
+                  {annotationCount(item.id) > 0 ? (
+                    <button
+                      type="button"
+                      className="brief-action-btn annot"
+                      onClick={() => onShowAnnotations(item)}
+                    >
+                      批注 {annotationCount(item.id)}
+                    </button>
+                  ) : null}
+                </div>
+
                 <button
-                  className={`brief-action-btn feedback-btn${
-                    feedbackMap[item.id] === "up" ? " active-up" : ""
-                  }`}
-                  aria-pressed={feedbackMap[item.id] === "up"}
-                  title={feedbackMap[item.id] === "up" ? "再次点击可取消" : "有用"}
-                  onClick={() => onFeedback(item, "up")}
-                >
-                  有用
-                </button>
-                <button
-                  className={`brief-action-btn feedback-btn${
-                    feedbackMap[item.id] === "down" ? " active-down" : ""
-                  }`}
-                  aria-pressed={feedbackMap[item.id] === "down"}
-                  title={feedbackMap[item.id] === "down" ? "再次点击可取消" : "不感兴趣"}
-                  onClick={() => onFeedback(item, "down")}
-                >
-                  不感兴趣
-                </button>
-                <button className="brief-action-btn" onClick={() => onComment(item)}>
-                  短评
-                </button>
-                <button className="brief-action-btn" onClick={() => onDive(item)}>
-                  深挖
-                </button>
-                <button className="brief-action-btn" onClick={() => onAddContext(item)}>
-                  加入对话
-                </button>
-                <button
-                  className={`brief-action-btn${
-                    expandedReasons.includes(item.id) ? " on" : ""
+                  type="button"
+                  className={`brief-reason-toggle${
+                    expandedReasons.includes(item.id) ? " open" : ""
                   }`}
                   onClick={() => toggleReasons(item.id)}
                 >
-                  {expandedReasons.includes(item.id) ? "收起理由" : "推荐理由"}
+                  <span>推荐理由</span>
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+                    <path d="m4.5 6.5 3.5 3.5 3.5-3.5" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
                 </button>
-                {annotationCount(item.id) > 0 ? (
-                  <button
-                    className="brief-action-btn annot"
-                    onClick={() => onShowAnnotations(item)}
-                  >
-                    批注 {annotationCount(item.id)}
-                  </button>
-                ) : null}
               </div>
 
               {expandedReasons.includes(item.id) ? (
