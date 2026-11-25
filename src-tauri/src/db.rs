@@ -28,6 +28,12 @@ pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
     let _ = conn.execute("ALTER TABLE briefs ADD COLUMN run_id INTEGER", []);
     // 2.2B：对话消息上的确认提案（老库平滑升级，已存在时忽略错误）
     let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN proposals_json TEXT", []);
+    // 3.1A：任务级自然语言品味记忆（NULL=全局，非空=任务专属；老库平滑升级，已存在时忽略错误）
+    let _ = conn.execute("ALTER TABLE preferences ADD COLUMN task_id INTEGER", []);
+    let _ = conn.execute("ALTER TABLE preferences ADD COLUMN rule_text TEXT", []);
+    let _ = conn.execute("ALTER TABLE preferences ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE preferences ADD COLUMN paused INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE feedbacks ADD COLUMN task_id INTEGER", []);
 
     crate::logging::info(&format!("数据库就绪: {}", path.display()));
     Ok(conn)

@@ -102,7 +102,10 @@ const PLANNER_PROMPT: &str = r#"你是 InteBuddy 的情报检索规划器。输�
 6. 每组 query 都不能为空字符串。
 7. rationale 和每条 reason 用简短中文说明，方便用户看懂 Agent 为什么这么搜。
 8. 严禁为 taskPreferences 中标注【少推/避开】的主题、以及 blocks（屏蔽词）中的主题规划任何检索词；标注【多推/偏好】的主题可以适当倾斜。
-9. 只输出 JSON，不要解释或代码块标记。"#;
+9. 【反茧房】必须以当前任务自身的 topics 与 keywords 为核心展开检索，禁止因为 userProfile 里的个人身份、专业或兴趣，把跨领域任务强行掰偏成个人偏好方向。
+10. 【广度保底】3 到 5 路查询中至少保留 1 路覆盖该任务领域的广度视角或重要行业进展，不要把全部查询都缩窄成极窄细分词，确保能捕捉该领域真正重大的变化。
+11. userProfile 只用于理解阅读深度与噪音过滤，不构成对任务主题的收窄；taskPreferences 里的【少推/避开】红线只用于排除，绝不为它们生成任何检索词。
+12. 只输出 JSON，不要解释或代码块标记。"#;
 
 /// 从模型输出中容错解析检索计划：支持围栏、前后叙述文字、字段缺失或类型异常。
 pub fn parse_plan(content: &str) -> Result<SearchPlan, String> {
@@ -447,6 +450,23 @@ mod tests {
             detail: json!({}),
             enriched_text: None,
         }
+    }
+
+    #[test]
+    fn planner_prompt_enforces_anti_bubble_rules() {
+        assert!(PLANNER_PROMPT.contains("【反茧房】"), "缺少反茧房核心规则");
+        assert!(
+            PLANNER_PROMPT.contains("广度视角") && PLANNER_PROMPT.contains("至少保留 1 路"),
+            "缺少查询广度保底规则"
+        );
+        assert!(
+            PLANNER_PROMPT.contains("禁止因为 userProfile"),
+            "缺少禁止因画像掰偏跨领域任务的规则"
+        );
+        assert!(
+            PLANNER_PROMPT.contains("【少推/避开】") && PLANNER_PROMPT.contains("绝不为它们生成"),
+            "缺少禁止为少推/红线规划检索词的规则"
+        );
     }
 
     #[test]

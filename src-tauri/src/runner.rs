@@ -358,9 +358,9 @@ fn format_prefs_summary(prefs: &[crate::preferences::ActivePreference]) -> Strin
         .filter(|p| !p.target.trim().is_empty())
         .map(|p| {
             if p.weight > 0.0 {
-                format!("【多推/偏好】{}", p.target.trim())
+                format!("【多推/偏好|权重{:+.2}】{}", p.weight, p.target.trim())
             } else if p.weight < 0.0 {
-                format!("【少推/避开】{}", p.target.trim())
+                format!("【少推/避开|权重{:+.2}】{}", p.weight, p.target.trim())
             } else {
                 p.target.trim().to_string()
             }
@@ -379,7 +379,17 @@ pub async fn run_task(
     use crate::agent::planner::{self, PlannerProvider};
     use crate::agent::{emit_progress, step, status};
 
-    let (task, provider_configs, rss_feeds, metas, prefs, prefs_summary, profile_hint, exploration_enabled) = {
+    let (
+        task,
+        provider_configs,
+        rss_feeds,
+        metas,
+        prefs,
+        prefs_summary,
+        profile,
+        planner_profile,
+        exploration_enabled,
+    ) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let task = tasks::load_config(&conn, task_id)
             .map_err(|e| format!("读取任务失败: {e}"))?
@@ -387,12 +397,30 @@ pub async fn run_task(
         let configs = providers::load_configs(&conn);
         let feeds = rss::list_enabled(&conn).unwrap_or_default();
         let metas = providers::metas(&conn);
-        let prefs = crate::preferences::active_weighted(&conn).unwrap_or_default();
+        // 只取当前任务真正生效的偏好（全局 + 本任务专属），任务级规则严格隔离不串味
+        let prefs = crate::preferences::active_for_task(&conn, task_id).unwrap_or_default();
         let exploration_enabled = crate::settings::brief_exploration_enabled(&conn);
-        let profile_hint = crate::settings::profile_hint(&conn);
+        let profile = crate::settings::get_user_profile(&conn);
+        // 反茧房：balanced 模式只把阅读风格与噪音红线交给规划器，不硬塞身份/兴趣，
+        // 避免跨领域任务被个人画像强行掰偏；focused 才允许完整画像参与。
+        let planner_profile = if profile.is_focused() {
+            profile.full_text()
+        } else {
+            profile.filter_text()
+        };
         // 偏好摘要必须显式带出正负极性，否则模型会把“少推/避开”的主题当成搜索主线
         let prefs_summary = format_prefs_summary(&prefs);
-        (task, configs, feeds, metas, prefs, prefs_summary, profile_hint, exploration_enabled)
+        (
+            task,
+            configs,
+            feeds,
+            metas,
+            prefs,
+            prefs_summary,
+            profile,
+            planner_profile,
+            exploration_enabled,
+        )
     };
 
     let since = chrono::Utc::now().timestamp() - task.window_days.max(1) * 86400;
@@ -441,7 +469,7 @@ pub async fn run_task(
         emit_progress(app, task_id, step::PLAN, status::WARN, "任务没有可用的情报源，请检查信源开关与密钥配置");
     }
     let (mut plan, degraded) =
-        planner::plan_queries(cfg, &task, &available, &profile_hint, &prefs_summary).await;
+        planner::plan_queries(cfg, &task, &available, &planner_profile, &prefs_summary).await;
 
     // arXiv 延迟判定：规划与降级后若仍无有效的 arXiv 英文查询，才记入 missing
     if available.iter().any(|p| p.id == "arxiv")
@@ -510,6 +538,13 @@ pub async fn run_task(
 
     // Step 5 · LLM 批量语义审校 + 跨源合并重排
     emit_progress(app, task_id, step::RERANK, status::RUNNING, "正在语义审校与跨源合并重排");
+    let redlines_text = profile.redlines.join("、");
+    // focused 模式把兴趣方向交给重排参考；balanced 传空，与 Step 1 的行为语义保持一致
+    let interests_text = if profile.is_focused() {
+        profile.interests.join("、")
+    } else {
+        String::new()
+    };
     let top_n = 15.min(scored.len());
     let batch: Vec<crate::agent::Candidate> = scored[..top_n].to_vec();
     let (mut outcome, rerank_degraded) = if batch.is_empty() {
@@ -524,7 +559,14 @@ pub async fn run_task(
         )
     } else {
         crate::agent::rerank::rerank_candidates(
-            cfg, &task, &prefs_summary, &batch, exploration_enabled,
+            cfg,
+            &task,
+            &prefs_summary,
+            &profile.reading_style,
+            &redlines_text,
+            &interests_text,
+            &batch,
+            exploration_enabled,
         )
         .await
     };
@@ -605,9 +647,16 @@ pub async fn run_task(
             combined.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
             if !combined.is_empty() {
-                let batch2: Vec<crate::agent::Candidate> = combined[..20.min(combined.len())].to_vec();
+                let batch2: Vec<crate::agent::Candidate> = combined[..15.min(combined.len())].to_vec();
                 let (outcome2, rerank2_degraded) = crate::agent::rerank::rerank_candidates(
-                    cfg, &task, &prefs_summary, &batch2, exploration_enabled,
+                    cfg,
+                    &task,
+                    &prefs_summary,
+                    &profile.reading_style,
+                    &redlines_text,
+                    &interests_text,
+                    &batch2,
+                    exploration_enabled,
                 )
                 .await;
                 {
@@ -661,7 +710,15 @@ pub async fn run_task(
                 .collect::<Vec<_>>()
         );
 
-        let result = match llm::generate_brief(cfg, &task.name, &payload).await {
+        let result = match llm::generate_brief(
+            cfg,
+            &task.name,
+            &payload,
+            &profile.identity,
+            &profile.reading_style,
+        )
+        .await
+        {
             Ok(digest) => (digest, false),
             Err(e) => {
                 crate::logging::warn(&format!("简报生成失败，降级为原始列表: {e}"));
@@ -824,6 +881,21 @@ pub fn get_brief(conn: &Connection, id: i64) -> Result<Option<BriefView>, String
     build_brief_view(conn, id, task_id, run_id, status, digest_text, missing_text).map(Some)
 }
 
+/// 简报时间以 UTC 存储（SQLite datetime('now')），展示前统一转换为系统本地时间（东八区即北京时间）
+fn db_utc_to_local(raw: &str) -> String {
+    use chrono::TimeZone;
+    chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|naive| {
+            chrono::Utc
+                .from_utc_datetime(&naive)
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| raw.to_string())
+}
+
 /// 简报历史期数
 pub fn list_briefs(
     conn: &Connection,
@@ -847,7 +919,7 @@ pub fn list_briefs(
                 task_id: row.get(1)?,
                 task_name: row.get(2)?,
                 status: row.get(3)?,
-                created_at: row.get(4)?,
+                created_at: db_utc_to_local(&row.get::<_, String>(4)?),
                 item_count: row.get(5)?,
             })
         })
@@ -1082,6 +1154,7 @@ fn build_brief_view(
             params![id],
             |row| row.get::<_, String>(0),
         )
+        .map(|raw| db_utc_to_local(&raw))
         .unwrap_or_default();
 
     Ok(BriefView {
@@ -1362,11 +1435,40 @@ mod tests {
             },
         ];
         let summary = format_prefs_summary(&prefs);
-        assert!(summary.contains("【多推/偏好】大模型"), "多推极性丢失: {summary}");
-        assert!(summary.contains("【少推/避开】政策"), "少推极性丢失: {summary}");
-        assert!(summary.contains("【少推/避开】备案"), "少推极性丢失: {summary}");
+        assert!(
+            summary.contains("【多推/偏好|权重+2.00】大模型"),
+            "多推极性或权重丢失: {summary}"
+        );
+        assert!(
+            summary.contains("【少推/避开|权重-3.00】政策"),
+            "少推极性或权重丢失: {summary}"
+        );
+        assert!(
+            summary.contains("【少推/避开|权重-1.00】备案"),
+            "少推极性或权重丢失: {summary}"
+        );
         // 负权重绝不能退化成光秃秃的关键词，否则规划器会反向理解
         assert!(!summary.contains("keyword:政策"), "不应再输出无极性格式: {summary}");
+    }
+
+    #[test]
+    fn prefs_summary_shows_decayed_weight_with_two_decimals() {
+        let prefs = vec![
+            crate::preferences::ActivePreference {
+                kind: "rule".to_string(),
+                target: "政策通稿".to_string(),
+                weight: -0.08,
+            },
+            crate::preferences::ActivePreference {
+                kind: "rule".to_string(),
+                target: "一手基准测试".to_string(),
+                weight: 0.2,
+            },
+        ];
+        let summary = format_prefs_summary(&prefs);
+        // 必须带两位小数，模型才能判断 |weight| < 0.15 的弱负偏好是否豁免
+        assert!(summary.contains("【少推/避开|权重-0.08】政策通稿"), "{summary}");
+        assert!(summary.contains("【多推/偏好|权重+0.20】一手基准测试"), "{summary}");
     }
 
     fn sample(title: &str, snippet: &str) -> NewItem {

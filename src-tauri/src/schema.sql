@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS feedbacks (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   item_id     INTEGER REFERENCES items(id) ON DELETE CASCADE,
   brief_id    INTEGER REFERENCES briefs(id) ON DELETE SET NULL,
+  task_id     INTEGER,                                 -- 所属任务，便于按任务聚合反馈
   kind        TEXT NOT NULL,                           -- up / down / comment / to_chat
   comment     TEXT,
   target      TEXT,
@@ -121,8 +122,12 @@ CREATE TABLE IF NOT EXISTS annotations (
 
 CREATE TABLE IF NOT EXISTS preferences (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  type        TEXT NOT NULL,                           -- keyword / source / topic / category
+  type        TEXT NOT NULL,                           -- keyword / source / topic / category / rule
   target      TEXT NOT NULL,
+  task_id     INTEGER,                                 -- NULL=全局偏好；非空=仅作用于指定任务，防跨任务串味
+  rule_text   TEXT,                                    -- 人话自然语言品味规则（为空时回退读取 target）
+  pinned      INTEGER NOT NULL DEFAULT 0,              -- 1=用户显式置顶/确认，永不衰减
+  paused      INTEGER NOT NULL DEFAULT 0,              -- 1=临时暂停，不参与当前权重但保留记录
   delta       REAL NOT NULL DEFAULT 0,
   status      TEXT NOT NULL DEFAULT 'active',          -- proposed / active / revoked
   evidence    TEXT,                                    -- JSON: 来源条目与时间

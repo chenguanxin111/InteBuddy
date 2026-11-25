@@ -502,16 +502,17 @@ fn load_task_catalog(db: &Arc<Mutex<Connection>>) -> String {
         .join("\n")
 }
 
-/// 当前个人画像与可用信源，供系统提示词做增量更新与信源校验
+/// 当前个人画像与可用信源，供系统提示词做增量更新与信源校验。
+/// 画像读取结构化 UserProfile 拼出的完整背景文本，保持全系统单一真相。
 fn load_profile_and_sources(db: &Arc<Mutex<Connection>>) -> (String, String) {
     let Ok(conn) = db.lock() else {
         return ("（读取画像失败）".to_string(), "（读取信源失败）".to_string());
     };
-    let profile = settings::profile_hint(&conn);
-    let profile = if profile.trim().is_empty() {
+    let profile_text = settings::get_user_profile(&conn).full_text();
+    let profile = if profile_text.trim().is_empty() {
         "暂无".to_string()
     } else {
-        profile
+        profile_text
     };
     let available = providers::available(&conn);
     let sources = if available.is_empty() {
@@ -1540,7 +1541,12 @@ fn tool_propose_profile_update(
 
     let current_profile = {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        settings::profile_hint(&conn)
+        let text = settings::get_user_profile(&conn).full_text();
+        if text.trim().is_empty() {
+            "暂无".to_string()
+        } else {
+            text
+        }
     };
 
     let proposal_id = push_proposal(

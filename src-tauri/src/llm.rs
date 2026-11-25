@@ -1038,16 +1038,27 @@ const BRIEF_PROMPT: &str = r#"你是 InteBuddy 的情报简报编辑。输入包
 3. relation 参考该条的 recommendReason，用一句话说清"与用户关注点的关系"。
 4. 按主题分组，主题不超过 4 个；每条至少归入一个主题。
 5. keyPoints 用 3-5 条概括本期最重要的信息。
-6. 只输出 JSON，不要解释或代码块标记。"#;
+6. 输入可能包含用户身份背景与期望阅读风格：它们只用于调节表达深度、术语解释程度和 relation 的写法（可更贴合其专业视角），严禁据此隐藏、删减或弱化任何已入选条目的关键事实。
+7. 只输出 JSON，不要解释或代码块标记。"#;
 
-/// 根据入选条目生成简报结构
+/// 根据入选条目生成简报结构。
+/// identity 与 reading_style 只影响表达深度、术语解释与 relation 写法，绝不删减事实。
 pub async fn generate_brief(
     cfg: &LlmConfig,
     task_name: &str,
     items: &serde_json::Value,
+    identity: &str,
+    reading_style: &str,
 ) -> Result<BriefDigest, String> {
     let payload = serde_json::to_string(items).map_err(|e| format!("序列化条目失败: {e}"))?;
-    let user = format!("任务：{task_name}\n候选条目：{payload}");
+    let mut user = format!("任务：{task_name}\n");
+    if !identity.trim().is_empty() {
+        user.push_str(&format!("用户身份与专业背景：{}\n", identity.trim()));
+    }
+    if !reading_style.trim().is_empty() {
+        user.push_str(&format!("期望阅读风格：{}\n", reading_style.trim()));
+    }
+    user.push_str(&format!("候选条目：{payload}"));
 
     let content = post_chat(cfg, BRIEF_PROMPT, &user, true).await?;
     serde_json::from_str(strip_fences(&content)).map_err(|e| format!("解析简报失败: {e}"))

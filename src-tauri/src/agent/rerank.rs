@@ -189,8 +189,11 @@ const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入�
 4. recommendReason 用一句中文说清"为什么推荐给你"，不超过 30 字。
 5. isExploration：仅当该条不完全匹配关键词但质量较高、值得作为延伸阅读时设为 true，其余为 false。（若输入明确要求不留探索位，则全部为 false）
 6. eventGroup 用简短中文概括该条所属事件/主题。
-7. 严禁为 preferences 中标注【少推/避开】的主题、以及 blocks 中的主题保留或推荐条目；语义审校时若候选主要讨论这些主题，必须放入 rejected 并说明依据（如“命中少推主题：政策”）。标注【多推/偏好】的主题可优先保留。
-8. 严禁编造日期、数字、链接；只输出 JSON，不要解释或代码块标记。"#;
+7. 严禁为 preferences 中标注【少推/避开】的主题、以及 blocks 中的主题保留或推荐条目；语义审校时若候选主要讨论这些主题，必须放入 rejected 并说明依据（如“命中少推主题：政策”）。标注【多推/偏好】的主题可优先保留。但第 9 条的弱负偏好重大事件豁免优先。
+8. 偏好、readingStyle 与 redlines 只用于提升信息密度、过滤低质噪音，绝不能借此收窄话题范围。
+9. 【反茧房豁免】若某条是该领域真正重大的行业突破、关键发布或高价值反共识观点，即使触及 preferences 中的弱负偏好（权重绝对值小于 0.15），也应豁免保留，不得仅以“命中少推”为由淘汰。
+10. 【破茧探索位】当输入允许探索位时，8 条入选里尽量保留 1 条高质量、跨子领域或不同立场的破茧延伸阅读，把 isExploration 设为 true，并在 recommendReason 中说明它的拓展视角价值（如“补充了对立观点”“提供了跨领域迁移视角”）。
+11. 严禁编造日期、数字、链接；只输出 JSON，不要解释或代码块标记。"#;
 
 const REFLECT_PROMPT: &str = r#"你是 InteBuddy 的检索策略反思器。某情报任务首轮检索后有效条目偏少或大多重复。请换角度或放宽维度，给出 1 到 2 条新的检索词建议。
 只输出 JSON：
@@ -434,6 +437,9 @@ pub async fn rerank_candidates(
     cfg: &LlmConfig,
     task: &TaskConfig,
     prefs_summary: &str,
+    reading_style: &str,
+    redlines: &str,
+    interests: &str,
     candidates: &[Candidate],
     exploration_enabled: bool,
 ) -> (RerankOutcome, bool) {
@@ -465,6 +471,9 @@ pub async fn rerank_candidates(
         "topics": task.topics,
         "blocks": task.blocks,
         "preferences": prefs_summary,
+        "readingStyle": reading_style,
+        "redlines": redlines,
+        "interests": interests,
         "candidates": payload,
     })
     .to_string();
@@ -629,6 +638,23 @@ mod tests {
             detail: json!({"authority": 0.75, "titleHits": 1}),
             enriched_text: None,
         }
+    }
+
+    #[test]
+    fn rerank_prompt_contains_anti_bubble_exemption_and_exploration() {
+        assert!(RERANK_PROMPT.contains("【反茧房豁免】"), "缺少反茧房豁免规则");
+        assert!(
+            RERANK_PROMPT.contains("0.15"),
+            "缺少弱负偏好（权重绝对值小于 0.15）豁免阈值"
+        );
+        assert!(
+            RERANK_PROMPT.contains("【破茧探索位】") && RERANK_PROMPT.contains("isExploration"),
+            "缺少破茧探索位规则"
+        );
+        assert!(
+            RERANK_PROMPT.contains("绝不能借此收窄话题范围"),
+            "缺少偏好不得收窄话题范围的约束"
+        );
     }
 
     #[test]

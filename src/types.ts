@@ -496,14 +496,42 @@ export type RunProgressEvent = {
   detail: string;
 };
 
+export type PreferenceEvidenceItem = {
+  itemId: number | null;
+  title: string;
+  action: string;
+  comment: string;
+  createdAt: string;
+};
+
 export type PreferenceRow = {
   id: number;
   kind: string;
   target: string;
+  /** 人话自然语言规则；为空时后端已回退为 target */
+  ruleText: string;
   delta: number;
   status: string;
+  /** null 表示全局偏好；非空表示仅作用于指定任务 */
+  taskId: number | null;
+  taskName: string | null;
+  /** 1=用户显式置顶/确认，永不衰减 */
+  pinned: boolean;
+  /** 1=临时暂停，不参与当前权重 */
+  paused: boolean;
   evidenceCount: number;
+  evidenceItems: PreferenceEvidenceItem[];
   createdAt: string;
+};
+
+/** 结构化全局个人画像（全系统唯一画像真相） */
+export type UserProfile = {
+  identity: string;
+  interests: string[];
+  readingStyle: string;
+  redlines: string[];
+  /** balanced=均衡防茧房（默认），focused=深度个性化 */
+  antiBubbleMode: "balanced" | "focused";
 };
 
 export type FeedbackOutcome = {

@@ -45,6 +45,7 @@ import type {
   RssFeed,
   SchedulerSettings,
   TaskRow,
+  UserProfile,
   WatchlistTriageApplyUpdate,
   ZhihuSettings,
 } from "../types";
@@ -115,6 +116,19 @@ export const confirmPreference = (id: number) =>
   invoke<boolean>("confirm_preference", { id });
 export const revokePreference = (id: number) =>
   invoke<boolean>("revoke_preference", { id });
+
+/** 记忆页直接编辑：改规则文案、置顶常驻或暂停恢复 */
+export const updatePreference = (args: {
+  id: number;
+  ruleText?: string | null;
+  pinned?: boolean | null;
+  paused?: boolean | null;
+}) => invoke<boolean>("update_preference", args);
+
+/** 结构化全局个人画像读写 */
+export const getUserProfile = () => invoke<UserProfile>("get_user_profile");
+export const saveUserProfile = (profile: UserProfile) =>
+  invoke<void>("save_user_profile", { profile });
 
 /** 2.2B 确认卡片：偏好规则落库 */
 export const applyPreferenceProposal = (args: {

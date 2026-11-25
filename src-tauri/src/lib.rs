@@ -275,18 +275,24 @@ async fn parse_watchlist_input(
     // 收集配置（不在持锁状态下 await）
     let (cfg, vision_ok, stored_hint) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        (settings::load_llm(&conn), settings::llm_supports_vision(&conn), settings::profile_hint(&conn))
+        let profile_text = settings::get_user_profile(&conn).full_text();
+        (
+            settings::load_llm(&conn),
+            settings::llm_supports_vision(&conn),
+            profile_text,
+        )
     };
     if cfg.api_key.trim().is_empty() {
         return Err("未配置模型 API Key，请先在设置中填写".to_string());
     }
 
-    // 用户背景：优先用本次输入，其次用已存 profile.hint
+    // 用户背景：优先用本次输入，其次用结构化画像拼出的完整背景文本
     let bg = background.unwrap_or_default().trim().to_string();
     let effective_bg = if bg.is_empty() { stored_hint.clone() } else { bg.clone() };
     if !bg.is_empty() {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        settings::set_profile_hint(&conn, &bg).map_err(|e| e.to_string())?;
+        // 同步 structured 与 hint，避免两处画像各自漂移
+        settings::save_profile_text(&conn, &bg).map_err(|e| e.to_string())?;
     }
 
     // 图片：后端二次校验 vision 开关（与前端形成双保险）
@@ -470,7 +476,8 @@ async fn refine_watchlist_draft(
 ) -> Result<watchlist::RefineResult, String> {
     let (cfg, profile_hint) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        (settings::load_llm(&conn), settings::profile_hint(&conn))
+        let profile_text = settings::get_user_profile(&conn).full_text();
+        (settings::load_llm(&conn), profile_text)
     };
     if cfg.api_key.trim().is_empty() {
         return Err("未配置模型 API Key".to_string());
@@ -1407,17 +1414,20 @@ fn apply_preference_row(
         }
     }
     let delta = if direction == "prefer" { 0.2 } else { -0.2 };
+    // 全局规则写 NULL，任务专属规则写真实 task_id，杜绝跨任务串味
+    let scoped_task_id = if scope == "task" { task_id } else { None };
     let evidence = serde_json::json!({
         "source": "chat",
         "scope": scope,
-        "taskId": task_id,
+        "taskId": scoped_task_id,
         "reason": reason.unwrap_or_default(),
         "count": 1,
     });
+    // 对话中显式确认的规则默认 pinned=1（常驻不衰减），并同时写入 rule_text 与 target
     conn.execute(
-        "INSERT INTO preferences (type, target, delta, status, evidence)
-         VALUES ('rule', ?1, ?2, 'active', ?3)",
-        params![rule_text, delta, evidence.to_string()],
+        "INSERT INTO preferences (type, target, rule_text, delta, status, pinned, paused, task_id, evidence)
+         VALUES ('rule', ?1, ?1, ?2, 'active', 1, 0, ?3, ?4)",
+        params![rule_text, delta, scoped_task_id, evidence.to_string()],
     )
     .map_err(|e| e.to_string())?;
     Ok(conn.last_insert_rowid())
@@ -1489,7 +1499,41 @@ fn apply_profile_proposal(
         return Err("画像内容不能为空".to_string());
     }
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    settings::set_profile_hint(&conn, &updated_profile).map_err(|e| e.to_string())
+    // 同步更新 profile.structured 与 profile.hint，保持全系统只有一份画像真相
+    settings::save_profile_text(&conn, &updated_profile).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_user_profile(state: State<'_, AppState>) -> Result<settings::UserProfile, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(settings::get_user_profile(&conn))
+}
+
+#[tauri::command]
+fn save_user_profile(
+    state: State<'_, AppState>,
+    profile: settings::UserProfile,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    settings::save_user_profile(&conn, &profile).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_preference(
+    state: State<'_, AppState>,
+    id: i64,
+    rule_text: Option<String>,
+    pinned: Option<bool>,
+    paused: Option<bool>,
+) -> Result<bool, String> {
+    if let Some(text) = rule_text.as_deref() {
+        if text.trim().is_empty() {
+            return Err("规则文案不能为空".to_string());
+        }
+    }
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    preferences::update(&conn, id, rule_text.as_deref(), pinned, paused)
+        .map_err(|e| format!("更新偏好失败: {e}"))
 }
 
 #[tauri::command]
@@ -2484,6 +2528,9 @@ pub fn run() {
             list_preferences,
             confirm_preference,
             revoke_preference,
+            update_preference,
+            get_user_profile,
+            save_user_profile,
             apply_preference_proposal,
             apply_profile_proposal,
             apply_watchlist_triage_proposal,
@@ -2539,9 +2586,19 @@ mod tests {
             Some("用户明确要求"),
         )
         .unwrap();
-        let (kind, target, delta, status, evidence): (String, String, f64, String, String) = conn
+        let (kind, target, rule_text, delta, status, pinned, task_id, evidence): (
+            String,
+            String,
+            Option<String>,
+            f64,
+            String,
+            i64,
+            Option<i64>,
+            String,
+        ) = conn
             .query_row(
-                "SELECT type, target, delta, status, evidence FROM preferences WHERE id = ?1",
+                "SELECT type, target, rule_text, delta, status, pinned, task_id, evidence
+                   FROM preferences WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok((
@@ -2550,19 +2607,47 @@ mod tests {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
                     ))
                 },
             )
             .unwrap();
         assert_eq!(kind, "rule");
         assert_eq!(target, "少推政府通稿");
+        assert_eq!(rule_text.as_deref(), Some("少推政府通稿"), "rule_text 与 target 同步写入");
         assert!(delta < 0.0);
         assert_eq!(status, "active");
+        assert_eq!(pinned, 1, "对话确认的规则默认置顶不衰减");
+        assert!(task_id.is_none(), "全局规则 task_id 必须为 NULL");
         let evidence: serde_json::Value = serde_json::from_str(&evidence).unwrap();
         assert_eq!(evidence["source"], "chat");
         assert_eq!(evidence["scope"], "global");
         assert_eq!(evidence["count"], 1);
         assert_eq!(evidence["reason"], "用户明确要求");
+
+        // 任务级规则必须真实写入 task_id，保证任务隔离
+        conn.execute("INSERT INTO tasks (name) VALUES ('任务A')", [])
+            .unwrap();
+        let task_id = conn.last_insert_rowid();
+        let task_pref = apply_preference_row(
+            &conn,
+            "任务A专属：只看国产芯片进展",
+            "prefer",
+            "task",
+            Some(task_id),
+            None,
+        )
+        .unwrap();
+        let stored_task: Option<i64> = conn
+            .query_row(
+                "SELECT task_id FROM preferences WHERE id = ?1",
+                params![task_pref],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_task, Some(task_id));
 
         // 非法输入必须拒绝
         assert!(apply_preference_row(&conn, " ", "prefer", "global", None, None).is_err());
