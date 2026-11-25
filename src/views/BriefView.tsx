@@ -7,6 +7,7 @@ import type {
   BriefSummary,
   BriefView,
   FilteredItem,
+  PreferenceRow,
   RunProgressEvent,
   TaskRow,
   WatchlistItem,
@@ -23,6 +24,11 @@ type Props = {
   history: BriefSummary[];
   filtered: FilteredItem[];
   annotations: AnnotationRow[];
+  feedbackMap: Record<number, "up" | "down">;
+  pendingBanner: PreferenceRow | null;
+  onEnableBanner: (row: PreferenceRow) => void;
+  onDismissBanner: (row: PreferenceRow) => void;
+  onEditBanner: (row: PreferenceRow) => void;
   restoringId: number | null;
   running: boolean;
   runProgress: RunProgressEvent[];
@@ -36,7 +42,7 @@ type Props = {
   onSelectHistory: (briefId: number) => void;
   onAddBriefContext: () => void;
   onRestoreFiltered: (item: FilteredItem) => void;
-  onFeedback: (item: BriefItem, kind: "up" | "down") => void;
+  onFeedback: (item: BriefItem, kind: "up" | "down", fromSelection?: boolean) => void;
   onComment: (item: BriefItem, quote?: string) => void;
   onDive: (item: BriefItem) => void;
   onAddContext: (item: BriefItem, quote?: string) => void;
@@ -60,6 +66,11 @@ export default function BriefView({
   history,
   filtered,
   annotations,
+  feedbackMap,
+  pendingBanner,
+  onEnableBanner,
+  onDismissBanner,
+  onEditBanner,
   restoringId,
   running,
   runProgress,
@@ -116,6 +127,55 @@ export default function BriefView({
 
   return (
     <section className="brief-view">
+      {pendingBanner ? (
+        <div className="taste-banner" role="status" aria-live="polite">
+          <span className="taste-banner-icon" aria-hidden="true">
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.7"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
+            </svg>
+          </span>
+          <div className="taste-banner-body">
+            <div className="taste-banner-head">
+              <span className="taste-banner-label">
+                {pendingBanner.taskId
+                  ? `任务级品味建议 · ${pendingBanner.taskName ?? "当前任务"}`
+                  : "全局品味建议"}
+              </span>
+              <span className={`taste-pill ${pendingBanner.delta >= 0 ? "prefer" : "avoid"}`}>
+                {pendingBanner.delta >= 0 ? "优先多推" : "尽量少推"}
+              </span>
+            </div>
+            <div className="taste-banner-rule">{pendingBanner.ruleText}</div>
+          </div>
+          <div className="taste-banner-actions">
+            <button className="taste-action primary" onClick={() => onEnableBanner(pendingBanner)}>
+              启用
+            </button>
+            <button className="taste-action" onClick={() => onDismissBanner(pendingBanner)}>
+              暂不
+            </button>
+            <button className="taste-action" onClick={() => onEditBanner(pendingBanner)}>
+              去记忆页编辑
+            </button>
+            <button
+              className="taste-close"
+              title="关闭"
+              onClick={() => onDismissBanner(pendingBanner)}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      ) : null}
       <RunProgressPanel steps={runProgress} running={running} />
       {selectionKind === "today" && deadlines.length > 0 ? (
         <div className="wl-deadline-banner">
@@ -281,6 +341,7 @@ export default function BriefView({
           <BriefArticle
             brief={brief}
             annotations={annotations}
+            feedbackMap={feedbackMap}
             onFeedback={onFeedback}
             onComment={onComment}
             onDive={onDive}

@@ -15,6 +15,7 @@ import {
   listAnnotations,
   listBriefs,
   listFilteredItems,
+  listBriefFeedbacks,
   listItems,
   listProviders,
   listTasks,
@@ -29,6 +30,8 @@ import {
   listenRunProgress,
   listenTasksChanged,
   listenWatchlistOpen,
+  listenPreferenceProposed,
+  confirmPreference,
   listUpcomingDeadlines,
   refineDraft,
   listChatSessions,
@@ -65,6 +68,7 @@ import type {
   FilteredItem,
   Item,
   PlanResult,
+  PreferenceRow,
   PreviewItem,
   ProviderMeta,
   RunProgressEvent,
@@ -189,6 +193,14 @@ export default function App() {
   const [briefMessage, setBriefMessage] = useState("");
   /** 轻量提示（如“已记住偏好”），2.4 秒自动消失 */
   const [toast, setToast] = useState("");
+  /** 当前简报条目的乐观反馈映射：itemId → up/down */
+  const [feedbackMap, setFeedbackMap] = useState<Record<number, "up" | "down">>({});
+  /** 后台提炼出的待确认品味建议，按到达顺序逐条展示 */
+  const [pendingBanners, setPendingBanners] = useState<PreferenceRow[]>([]);
+  /** 每个条目最新一次反馈请求序号，用于丢弃过期响应 */
+  const feedbackSeq = useRef<Record<number, number>>({});
+  /** 当前简报 id 的即时快照，避免异步响应时闭包拿到旧简报 */
+  const briefIdRef = useRef(0);
   /** 记忆页刷新版本：确认偏好/画像后递增，强制重新拉取 */
   const [memoryVersion, setMemoryVersion] = useState(0);
   const [running, setRunning] = useState(false);
@@ -399,6 +411,7 @@ export default function App() {
     let unlistenTasks: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
     let unlistenWatchlist: (() => void) | undefined;
+    let unlistenPreference: (() => void) | undefined;
 
     void listenBriefOpen((id) => void openBriefById(id)).then((fn) => {
       if (disposed) fn();
@@ -432,6 +445,17 @@ export default function App() {
       if (disposed) fn();
       else unlistenWatchlist = fn;
     });
+    void listenPreferenceProposed((row) => {
+      // 后台提炼完成：把待确认建议排进轻量确认条，不弹窗、不抢焦点
+      setPendingBanners((prev) =>
+        prev.some((item) => item.id === row.id) ? prev : [...prev, row]
+      );
+      // 记忆页若正在展示，也能立刻看到新生成的待确认建议
+      setMemoryVersion((version) => version + 1);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenPreference = fn;
+    });
 
     return () => {
       disposed = true;
@@ -439,6 +463,7 @@ export default function App() {
       unlistenTasks?.();
       unlistenProgress?.();
       unlistenWatchlist?.();
+      unlistenPreference?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -448,6 +473,31 @@ export default function App() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  // 加载或切换简报时拉取每个条目已选的反馈，恢复按钮高亮态。
+  // 今日总览是 id=0 的虚拟简报，也要拉取（后端会汇总今天所有真实简报）。
+  useEffect(() => {
+    const currentBriefId = brief?.id;
+    briefIdRef.current = currentBriefId ?? 0;
+    if (currentBriefId === undefined) {
+      setFeedbackMap({});
+      return;
+    }
+    let disposed = false;
+    void listBriefFeedbacks(currentBriefId)
+      .then((rows) => {
+        if (disposed) return;
+        const next: Record<number, "up" | "down"> = {};
+        for (const row of rows) next[row.itemId] = row.kind;
+        setFeedbackMap(next);
+      })
+      .catch(() => {
+        if (!disposed) setFeedbackMap({});
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [brief?.id]);
 
   useEffect(() => {
     localStorage.setItem("ib.taskbar.v3", taskbarOpen ? "1" : "0");
@@ -1607,18 +1657,67 @@ export default function App() {
     }
   }
 
-  async function feedback(item: BriefItem, kind: "up" | "down") {
-    setBriefMessage("");
+  async function feedback(item: BriefItem, kind: "up" | "down", fromSelection = false) {
+    const previous = feedbackMap[item.id];
+    // 底部按钮同向再点=取消；划词浮条的赞/踩是显式打标，绝不反手取消
+    const nextKind: "up" | "down" | "cancel" = fromSelection
+      ? kind
+      : previous === kind
+        ? "cancel"
+        : kind;
+    const seq = (feedbackSeq.current[item.id] ?? 0) + 1;
+    feedbackSeq.current[item.id] = seq;
+    const briefIdAtClick = brief?.id ?? 0;
+
+    // 乐观高亮：点击瞬间先更新，接口失败再按序号回滚
+    setFeedbackMap((current) => {
+      const next = { ...current };
+      if (nextKind === "cancel") delete next[item.id];
+      else next[item.id] = nextKind;
+      return next;
+    });
+
     try {
-      const outcome = await submitFeedback(item.id, brief?.id ?? null, kind);
-      setBriefMessage(
-        outcome.proposal
-          ? `${outcome.message}（已生成偏好建议，可到「记忆」确认）`
-          : outcome.message
-      );
+      const briefIdParam = briefIdAtClick > 0 ? briefIdAtClick : null;
+      const message = await submitFeedback(item.id, briefIdParam, nextKind);
+      // 只有仍是最新一次操作、且简报没切换时才提示
+      if (feedbackSeq.current[item.id] === seq && briefIdRef.current === briefIdAtClick) {
+        setToast(message);
+      }
     } catch (e) {
-      setBriefMessage(String(e));
+      if (feedbackSeq.current[item.id] === seq && briefIdRef.current === briefIdAtClick) {
+        setFeedbackMap((current) => {
+          const next = { ...current };
+          if (previous) next[item.id] = previous;
+          else delete next[item.id];
+          return next;
+        });
+        setBriefMessage(String(e));
+      }
     }
+  }
+
+  async function enablePendingBanner(row: PreferenceRow) {
+    try {
+      await confirmPreference(row.id);
+      setToast("已启用该品味规则");
+      setMemoryVersion((version) => version + 1);
+    } catch (e) {
+      setToast(String(e));
+    } finally {
+      setPendingBanners((prev) => prev.filter((item) => item.id !== row.id));
+    }
+  }
+
+  /** 暂不：只关闭横条，提案仍保留在记忆页，可随时启用 */
+  function dismissPendingBanner(row: PreferenceRow) {
+    setPendingBanners((prev) => prev.filter((item) => item.id !== row.id));
+    setToast("已收起，可在记忆页随时启用或撤销");
+  }
+
+  function editPendingBannerInMemory(row: PreferenceRow) {
+    dismissPendingBanner(row);
+    setWorkspace("memory");
   }
 
   async function saveMark(item: BriefItem, action: string, quote: string, note = "") {
@@ -1634,8 +1733,9 @@ export default function App() {
     if (!commentTarget) return;
     const { item, quote } = commentTarget;
     try {
-      const outcome = await submitFeedback(item.id, brief?.id ?? null, "comment", text);
-      setBriefMessage(outcome.message);
+      const briefIdParam = (brief?.id ?? 0) > 0 ? (brief?.id ?? null) : null;
+      const message = await submitFeedback(item.id, briefIdParam, "comment", text);
+      setToast(message);
     } catch (e) {
       setBriefMessage(String(e));
     }
@@ -1700,6 +1800,11 @@ export default function App() {
             history={history}
             filtered={filtered}
             annotations={annotations}
+            feedbackMap={feedbackMap}
+            pendingBanner={pendingBanners[0] ?? null}
+            onEnableBanner={(row) => void enablePendingBanner(row)}
+            onDismissBanner={dismissPendingBanner}
+            onEditBanner={editPendingBannerInMemory}
             restoringId={restoringId}
             running={running}
             runProgress={

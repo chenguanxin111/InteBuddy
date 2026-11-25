@@ -16,6 +16,27 @@ pub struct EvidenceItem {
     pub created_at: String,
 }
 
+/// 简报里每个条目的当前反馈状态（用于前端恢复按钮高亮）
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefFeedbackState {
+    pub item_id: i64,
+    pub kind: String,
+}
+
+/// 待提炼的未聚合反馈明细（含条目标题与摘要，供模型判断规律）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskFeedbackEvidence {
+    pub id: i64,
+    pub item_id: Option<i64>,
+    pub title: String,
+    pub snippet: String,
+    pub action: String,
+    pub comment: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreferenceRow {
@@ -34,13 +55,6 @@ pub struct PreferenceRow {
     pub evidence_count: i64,
     pub evidence_items: Vec<EvidenceItem>,
     pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FeedbackOutcome {
-    pub proposal: Option<PreferenceRow>,
-    pub message: String,
 }
 
 pub struct ActivePreference {
@@ -129,89 +143,174 @@ pub fn list(conn: &Connection) -> rusqlite::Result<Vec<PreferenceRow>> {
     rows.collect()
 }
 
-/// 记录一次反馈；同类同向累计 2 次时生成偏好提案。
-pub fn submit(
+/// 简报里每个条目当前已选的反馈（up/down），用于前端恢复按钮高亮。
+/// brief_id <= 0 视为「今日总览」虚拟简报：汇总今天所有真实简报里各条目的最新状态。
+pub fn list_brief_feedbacks(
     conn: &Connection,
-    item_id: i64,
-    brief_id: Option<i64>,
-    kind: &str,
-    comment: Option<&str>,
-    target: &str,
-    target_kind: &str,
-) -> rusqlite::Result<FeedbackOutcome> {
-    conn.execute(
-        "INSERT INTO feedbacks (item_id, brief_id, kind, comment, target, aggregated)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0)",
-        params![item_id, brief_id, kind, comment, target],
-    )?;
-
-    if kind != "up" && kind != "down" {
-        return Ok(FeedbackOutcome {
-            proposal: None,
-            message: "短评已记录".to_string(),
-        });
-    }
-
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM feedbacks
-          WHERE target = ?1 AND kind = ?2 AND aggregated = 0",
-        params![target, kind],
-        |row| row.get(0),
-    )?;
-
-    if count < 2 {
-        return Ok(FeedbackOutcome {
-            proposal: None,
-            message: format!(
-                "已记录：{}「{target}」（同类 {count}/2）",
-                if kind == "up" { "偏好" } else { "不偏好" }
-            ),
-        });
-    }
-
-    // 把参与聚合的反馈明细写入 evidence.items，供记忆页展示证据条目
-    let evidence_items: Vec<Value> = {
+    brief_id: i64,
+) -> rusqlite::Result<Vec<BriefFeedbackState>> {
+    let pairs: Vec<(Option<i64>, String)> = if brief_id <= 0 {
         let mut stmt = conn.prepare(
-            "SELECT f.item_id, COALESCE(i.title, ''), f.kind, COALESCE(f.comment, ''), f.created_at
-               FROM feedbacks f LEFT JOIN items i ON i.id = f.item_id
-              WHERE f.target = ?1 AND f.kind = ?2 AND f.aggregated = 0
-              ORDER BY f.id DESC",
+            "SELECT f.item_id, f.kind
+               FROM feedbacks f JOIN briefs b ON b.id = f.brief_id
+              WHERE f.kind IN ('up','down') AND f.brief_id IS NOT NULL
+                AND date(b.created_at, 'localtime') = date('now', 'localtime')
+              ORDER BY f.id ASC",
         )?;
-        let rows = stmt.query_map(params![target, kind], |row| {
-            Ok(serde_json::json!({
-                "itemId": row.get::<_, Option<i64>>(0)?,
-                "title": row.get::<_, String>(1)?,
-                "action": row.get::<_, String>(2)?,
-                "comment": row.get::<_, String>(3)?,
-                "createdAt": row.get::<_, String>(4)?,
-            }))
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT item_id, kind FROM feedbacks
+              WHERE brief_id = ?1 AND kind IN ('up','down')
+              ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![brief_id], |row| {
+            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    let delta = if kind == "up" { 0.2 } else { -0.2 };
-    let evidence = serde_json::json!({ "count": count, "items": evidence_items });
+    let mut latest: std::collections::BTreeMap<i64, String> = std::collections::BTreeMap::new();
+    for (item_id, kind) in pairs {
+        if let Some(item_id) = item_id {
+            latest.insert(item_id, kind);
+        }
+    }
+    Ok(latest
+        .into_iter()
+        .map(|(item_id, kind)| BriefFeedbackState { item_id, kind })
+        .collect())
+}
+
+/// 取消某条目在某期简报下的赞/踩：删除该条目全部 up/down 残留行，避免旧库重复行复活
+pub fn cancel_votes(
+    conn: &Connection,
+    item_id: i64,
+    brief_id: Option<i64>,
+) -> rusqlite::Result<usize> {
     conn.execute(
-        "INSERT INTO preferences (type, target, delta, status, evidence)
-         VALUES (?1, ?2, ?3, 'proposed', ?4)",
-        params![target_kind, target, delta, evidence.to_string()],
+        "DELETE FROM feedbacks
+          WHERE item_id = ?1 AND brief_id IS ?2 AND kind IN ('up','down')",
+        params![item_id, brief_id],
+    )
+}
+
+/// 该任务及全局下所有未撤销的规则（active / proposed），供提炼时避免重复建议
+pub fn rules_for_task(conn: &Connection, task_id: i64) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(NULLIF(TRIM(rule_text), ''), target)
+           FROM preferences
+          WHERE status IN ('active','proposed')
+            AND (task_id IS NULL OR task_id = ?1)
+          ORDER BY id DESC",
+    )?;
+    let rows = stmt.query_map(params![task_id], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
+/// 落库前的精确去重：同任务或全局下已存在同文案的 active/proposed 规则
+pub fn exists_similar_rule(
+    conn: &Connection,
+    task_id: i64,
+    rule_text: &str,
+) -> rusqlite::Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM preferences
+          WHERE status IN ('active','proposed')
+            AND (task_id IS NULL OR task_id = ?1)
+            AND TRIM(COALESCE(NULLIF(TRIM(rule_text), ''), target)) = TRIM(?2)",
+        params![task_id, rule_text],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// 核对这批反馈 id 是否仍然存在（用户可能已取消删除），返回仍存在的 id
+pub fn existing_feedback_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare("SELECT 1 FROM feedbacks WHERE id = ?1")?;
+    let mut existing = Vec::new();
+    for id in ids {
+        if stmt.query_row(params![id], |_| Ok(())).optional()?.is_some() {
+            existing.push(*id);
+        }
+    }
+    Ok(existing)
+}
+
+/// 某任务下尚未聚合的反馈明细（含条目标题与摘要，供模型判断共同规律）
+pub fn unaggregated_for_task(
+    conn: &Connection,
+    task_id: i64,
+) -> rusqlite::Result<Vec<TaskFeedbackEvidence>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.item_id, COALESCE(i.title, ''), COALESCE(i.snippet, ''),
+                f.kind, COALESCE(f.comment, ''), f.created_at
+           FROM feedbacks f LEFT JOIN items i ON i.id = f.item_id
+          WHERE f.aggregated = 0 AND f.task_id = ?1
+          ORDER BY f.id ASC",
+    )?;
+    let rows = stmt.query_map(params![task_id], |row| {
+        Ok(TaskFeedbackEvidence {
+            id: row.get(0)?,
+            item_id: row.get(1)?,
+            title: row.get(2)?,
+            snippet: row.get(3)?,
+            action: row.get(4)?,
+            comment: row.get(5)?,
+            created_at: row.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// 写入一条任务级 proposed 提案，evidence 为完整结构化反馈数组
+pub fn insert_proposed(
+    conn: &Connection,
+    task_id: Option<i64>,
+    rule_text: &str,
+    direction: &str,
+    reason: &str,
+    evidence: &[TaskFeedbackEvidence],
+) -> rusqlite::Result<PreferenceRow> {
+    let delta = if direction == "avoid" { -0.2 } else { 0.2 };
+    let items: Vec<Value> = evidence
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "itemId": entry.item_id,
+                "title": entry.title,
+                "action": entry.action,
+                "comment": entry.comment,
+                "createdAt": entry.created_at,
+            })
+        })
+        .collect();
+    let evidence_json = serde_json::json!({
+        "count": items.len(),
+        "reason": reason,
+        "items": items,
+    });
+    conn.execute(
+        "INSERT INTO preferences (type, target, rule_text, delta, status, task_id, pinned, paused, evidence)
+         VALUES ('rule', ?1, ?1, ?2, 'proposed', ?3, 0, 0, ?4)",
+        params![rule_text, delta, task_id, evidence_json.to_string()],
     )?;
     let id = conn.last_insert_rowid();
+    by_id(conn, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
 
-    conn.execute(
-        "UPDATE feedbacks SET aggregated = 1
-          WHERE target = ?1 AND kind = ?2 AND aggregated = 0",
-        params![target, kind],
-    )?;
-
-    let proposal = by_id(conn, id)?;
-    Ok(FeedbackOutcome {
-        proposal,
-        message: format!(
-            "已累计 {count} 次同类反馈，建议{}「{target}」",
-            if delta > 0.0 { "多推" } else { "少推" }
-        ),
-    })
+/// 把一批反馈标记为已聚合，避免重复提炼同一批记录
+pub fn mark_aggregated(conn: &Connection, ids: &[i64]) -> rusqlite::Result<()> {
+    for id in ids {
+        conn.execute(
+            "UPDATE feedbacks SET aggregated = 1 WHERE id = ?1",
+            params![id],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn confirm(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
@@ -263,34 +362,6 @@ fn weighted_value(delta: f64, created_at: &str, pinned: bool) -> f64 {
         .map(|time| (now - time).num_days().max(0) as f64)
         .unwrap_or(0.0);
     delta * 0.5_f64.powf(age_days / 30.0)
-}
-
-/// 生效中的偏好（全量），权重按 30 天半衰期衰减，pinned 不衰减。
-pub fn active_weighted(conn: &Connection) -> rusqlite::Result<Vec<ActivePreference>> {
-    let mut stmt = conn.prepare(
-        "SELECT type, COALESCE(NULLIF(TRIM(rule_text), ''), target), delta, created_at, pinned
-           FROM preferences WHERE status = 'active' AND paused = 0",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, f64>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, i64>(4)? != 0,
-        ))
-    })?;
-
-    let mut out = Vec::new();
-    for row in rows {
-        let (kind, target, delta, created_at, pinned) = row?;
-        out.push(ActivePreference {
-            kind,
-            target,
-            weight: weighted_value(delta, &created_at, pinned),
-        });
-    }
-    Ok(out)
 }
 
 /// 当前任务真正生效的偏好：status=active、未暂停，且为全局规则或本任务专属规则。
@@ -371,29 +442,172 @@ mod tests {
         conn.last_insert_rowid()
     }
 
+    fn insert_feedback(
+        conn: &Connection,
+        item_id: i64,
+        brief_id: Option<i64>,
+        task_id: Option<i64>,
+        kind: &str,
+        comment: Option<&str>,
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO feedbacks (item_id, brief_id, task_id, kind, comment, aggregated)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+            params![item_id, brief_id, task_id, kind, comment],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn insert_brief(conn: &Connection, task_id: Option<i64>) -> i64 {
+        conn.execute(
+            "INSERT INTO briefs (trigger, task_id, status, digest) VALUES ('manual', ?1, 'ready', '{}')",
+            params![task_id],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
     #[test]
-    fn two_same_feedbacks_create_proposal_and_can_be_revoked() {
+    fn insert_proposed_persists_full_evidence_and_task_scope() {
         let conn = memory_db();
+        let task_id = insert_task(&conn, "AI 大模型动向");
+        let brief_id = insert_brief(&conn, Some(task_id));
+        insert_feedback(&conn, 1, Some(brief_id), Some(task_id), "down", None);
+        insert_feedback(
+            &conn,
+            2,
+            Some(brief_id),
+            Some(task_id),
+            "comment",
+            Some("这种空泛融资通稿没信息量"),
+        );
 
-        let first = submit(&conn, 1, None, "down", None, "课程广告", "keyword").unwrap();
-        assert!(first.proposal.is_none(), "一次反馈不应生成偏好");
+        let evidence = unaggregated_for_task(&conn, task_id).unwrap();
+        assert_eq!(evidence.len(), 2, "应读出该任务下未聚合反馈");
+        let proposal = insert_proposed(
+            &conn,
+            Some(task_id),
+            "减少无实质进展的泛泛融资通稿",
+            "avoid",
+            "多条反馈都对空泛融资消息点了不感兴趣",
+            &evidence,
+        )
+        .unwrap();
 
-        let second = submit(&conn, 2, None, "down", None, "课程广告", "keyword").unwrap();
-        let proposal = second.proposal.expect("两次同类反馈应生成提案");
-        assert_eq!(proposal.target, "课程广告");
-        assert_eq!(proposal.rule_text, "课程广告", "rule_text 为空时应回退 target");
-        assert!(proposal.delta < 0.0);
         assert_eq!(proposal.status, "proposed");
+        assert_eq!(proposal.task_id, Some(task_id));
+        assert_eq!(proposal.task_name.as_deref(), Some("AI 大模型动向"));
+        assert_eq!(proposal.rule_text, "减少无实质进展的泛泛融资通稿");
+        assert_eq!(proposal.target, proposal.rule_text);
+        assert!(proposal.delta < 0.0);
+        assert!(!proposal.pinned);
         assert_eq!(proposal.evidence_count, 2);
-        assert_eq!(proposal.evidence_items.len(), 2, "应解析出两条证据明细");
+        assert_eq!(proposal.evidence_items.len(), 2, "应写入完整 evidence 数组");
+        assert_eq!(proposal.evidence_items[0].title, "t1");
+        assert!(proposal
+            .evidence_items
+            .iter()
+            .any(|entry| entry.action == "comment" && entry.comment.contains("融资")));
 
-        assert!(confirm(&conn, proposal.id).unwrap());
-        let active = active_weighted(&conn).unwrap();
-        assert_eq!(active.len(), 1);
-        assert!(active[0].weight < 0.0);
+        // 提炼返回的 reason 必须写进 evidence JSON，供记忆页展示
+        let evidence_raw: String = conn
+            .query_row(
+                "SELECT evidence FROM preferences WHERE id = ?1",
+                params![proposal.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let evidence_json: serde_json::Value = serde_json::from_str(&evidence_raw).unwrap();
+        assert_eq!(
+            evidence_json["reason"],
+            "多条反馈都对空泛融资消息点了不感兴趣"
+        );
 
-        assert!(revoke(&conn, proposal.id).unwrap());
-        assert!(active_weighted(&conn).unwrap().is_empty());
+        // 聚合后这批反馈不再出现在待提炼集合，避免每点一次都重算同一批
+        let ids: Vec<i64> = evidence.iter().map(|entry| entry.id).collect();
+        mark_aggregated(&conn, &ids).unwrap();
+        assert!(unaggregated_for_task(&conn, task_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_brief_feedbacks_returns_latest_state_per_item() {
+        let conn = memory_db();
+        let brief_id = insert_brief(&conn, None);
+        insert_feedback(&conn, 1, Some(brief_id), None, "up", None);
+        insert_feedback(&conn, 1, Some(brief_id), None, "down", None);
+        insert_feedback(&conn, 2, Some(brief_id), None, "down", None);
+
+        let states = list_brief_feedbacks(&conn, brief_id).unwrap();
+        assert_eq!(states.len(), 2, "每个条目只保留最新一条反馈");
+        let item1 = states.iter().find(|state| state.item_id == 1).unwrap();
+        assert_eq!(item1.kind, "down", "改点后应恢复为最新状态");
+        let item2 = states.iter().find(|state| state.item_id == 2).unwrap();
+        assert_eq!(item2.kind, "down");
+    }
+
+    #[test]
+    fn cancel_votes_removes_highlight_and_clears_unaggregated() {
+        let conn = memory_db();
+        let task_id = insert_task(&conn, "任务A");
+        let brief_id = insert_brief(&conn, Some(task_id));
+        // 模拟旧库残留：同条目同简报存在重复 up 行
+        insert_feedback(&conn, 1, Some(brief_id), Some(task_id), "up", None);
+        insert_feedback(&conn, 1, Some(brief_id), Some(task_id), "up", None);
+        assert_eq!(list_brief_feedbacks(&conn, brief_id).unwrap().len(), 1);
+        assert_eq!(unaggregated_for_task(&conn, task_id).unwrap().len(), 2);
+
+        let removed = cancel_votes(&conn, 1, Some(brief_id)).unwrap();
+        assert_eq!(removed, 2, "取消应删除该条目全部 up/down 残留行");
+        assert!(list_brief_feedbacks(&conn, brief_id).unwrap().is_empty());
+        assert!(unaggregated_for_task(&conn, task_id).unwrap().is_empty(), "取消后未聚合集合应清空");
+    }
+
+    #[test]
+    fn list_brief_feedbacks_zero_returns_today_across_briefs() {
+        let conn = memory_db();
+        let brief_a = insert_brief(&conn, None);
+        let brief_b = insert_brief(&conn, None);
+        insert_feedback(&conn, 1, Some(brief_a), None, "up", None);
+        insert_feedback(&conn, 2, Some(brief_b), None, "down", None);
+        // 昨天的简报不应计入今日总览
+        conn.execute(
+            "INSERT INTO briefs (trigger, status, digest, created_at)
+             VALUES ('manual', 'ready', '{}', datetime('now','localtime','-2 days'))",
+            [],
+        )
+        .unwrap();
+        let old_brief = conn.last_insert_rowid();
+        insert_feedback(&conn, 1, Some(old_brief), None, "down", None);
+
+        let states = list_brief_feedbacks(&conn, 0).unwrap();
+        assert_eq!(states.len(), 2, "只汇总今天所有简报里的条目状态");
+        assert_eq!(states.iter().find(|s| s.item_id == 1).unwrap().kind, "up", "不应被昨天的 down 覆盖");
+        assert_eq!(states.iter().find(|s| s.item_id == 2).unwrap().kind, "down");
+    }
+
+    #[test]
+    fn exists_similar_rule_detects_proposed_and_paused_rules() {
+        let conn = memory_db();
+        let task_id = insert_task(&conn, "任务A");
+        let brief_id = insert_brief(&conn, Some(task_id));
+        insert_feedback(&conn, 1, Some(brief_id), Some(task_id), "down", None);
+        let evidence = unaggregated_for_task(&conn, task_id).unwrap();
+        assert!(!exists_similar_rule(&conn, task_id, "减少泛泛融资通稿").unwrap());
+
+        insert_proposed(
+            &conn,
+            Some(task_id),
+            "减少泛泛融资通稿",
+            "avoid",
+            "反馈一致",
+            &evidence,
+        )
+        .unwrap();
+        assert!(
+            exists_similar_rule(&conn, task_id, "减少泛泛融资通稿").unwrap(),
+            "已存在的 proposed 规则必须被识别，避免重复提炼"
+        );
     }
 
     #[test]
@@ -443,7 +657,7 @@ mod tests {
         insert_pref(&conn, "置顶规则", 0.2, None, true, false, "datetime('now','-40 days')");
         insert_pref(&conn, "普通规则", 0.2, None, false, false, "datetime('now','-40 days')");
 
-        let active = active_weighted(&conn).unwrap();
+        let active = active_for_task(&conn, 0).unwrap();
         let pinned = active.iter().find(|p| p.target == "置顶规则").unwrap();
         let unpinned = active.iter().find(|p| p.target == "普通规则").unwrap();
         assert!((pinned.weight - 0.2).abs() < 1e-9, "pinned=1 永不衰减");

@@ -1468,6 +1468,141 @@ body.chat-resizing {
   color: #2d5c4d;
 }
 
+/* 反馈按钮乐观高亮：有用=柔和浅墨绿，不感兴趣=柔和浅砖红 */
+.feedback-btn.active-up {
+  border-color: #b7d5c4;
+  background: #e4f0e9;
+  color: #1f4b3a;
+  font-weight: 600;
+}
+
+.feedback-btn.active-down {
+  border-color: #e6c6bd;
+  background: #f7eae6;
+  color: #a5483f;
+  font-weight: 600;
+}
+
+/* ---------- 品味建议浮出确认条 ---------- */
+.taste-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  background: #fffdf8;
+  border: 1px solid #c8ddd1;
+  border-radius: 10px;
+  box-shadow: 0 6px 20px rgba(45, 92, 77, 0.08);
+  animation: taste-banner-in 0.22s ease-out;
+}
+
+.taste-banner-icon {
+  display: inline-flex;
+  color: #2d5c4d;
+  margin-top: 2px;
+}
+
+.taste-banner-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.taste-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.taste-banner-label {
+  font-size: 12px;
+  color: #7a756b;
+  letter-spacing: 0.02em;
+}
+
+.taste-pill {
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.taste-pill.prefer {
+  background: #e4f0e9;
+  color: #1f4b3a;
+}
+
+.taste-pill.avoid {
+  background: #f7eae6;
+  color: #a5483f;
+}
+
+.taste-banner-rule {
+  margin-top: 4px;
+  font-size: 13.5px;
+  color: #2f2b24;
+  line-height: 1.5;
+}
+
+.taste-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.taste-action {
+  padding: 5px 10px;
+  border: 1px solid #dfe8e2;
+  border-radius: 8px;
+  background: #fff;
+  color: #4c4841;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.taste-action:hover {
+  border-color: #b9d2c4;
+  color: #2d5c4d;
+}
+
+.taste-action.primary {
+  border-color: #2d5c4d;
+  background: #2d5c4d;
+  color: #fff;
+}
+
+.taste-action.primary:hover {
+  background: #245043;
+}
+
+.taste-close {
+  border: none;
+  background: transparent;
+  color: #a7a198;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.taste-close:hover {
+  color: #6b665d;
+}
+
+@keyframes taste-banner-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 /* ---------- 条目视图 ---------- */
 .items-view {
   flex: 1;

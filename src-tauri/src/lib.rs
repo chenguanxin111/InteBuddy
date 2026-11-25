@@ -1634,193 +1634,317 @@ fn toggle_task_status(
     tasks::toggle_status(&conn, id).map_err(|e| format!("切换任务状态失败: {e}"))
 }
 
+/// 同一任务的后台品味提炼互斥标记，防止连点触发并发提炼
+static DISTILLING_TASKS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
+/// 提交反馈：同步阶段只做毫秒级写库，绝不阻塞在 LLM 调用上。
+/// 真正的品味提炼交给后台异步任务，完成后通过事件推送提案。
 #[tauri::command]
 async fn submit_feedback(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     item_id: i64,
     brief_id: Option<i64>,
     kind: String,
     comment: Option<String>,
-) -> Result<preferences::FeedbackOutcome, String> {
-    if !matches!(kind.as_str(), "up" | "down" | "comment") {
+) -> Result<String, String> {
+    if !matches!(kind.as_str(), "up" | "down" | "comment" | "cancel") {
         return Err("未知的反馈类型".to_string());
     }
+    let comment_text = comment.unwrap_or_default().trim().to_string();
+    if kind == "comment" && comment_text.is_empty() {
+        return Err("短评内容不能为空".to_string());
+    }
 
-    let (title, snippet, source, task_name, cfg) = {
+    let (task_id, task_name, cfg, should_distill) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
 
-        let (title, snippet, source): (String, Option<String>, String) = conn
-            .query_row(
-                "SELECT title, snippet, source FROM items WHERE id = ?1",
-                params![item_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(|e| format!("条目不存在: {e}"))?;
+        // brief_id 为 0/空（今日总览虚拟简报）时回溯真实 brief 与 task，绝不把 0 写进外键列
+        let (real_brief_id, task_id) = resolve_feedback_target(&conn, item_id, brief_id)?;
 
-        let task_config = brief_id
-            .and_then(|brief| {
-                conn.query_row(
-                    "SELECT task_id FROM briefs WHERE id = ?1",
-                    params![brief],
-                    |row| row.get::<_, Option<i64>>(0),
+        if kind == "cancel" {
+            // 删除该条目在该简报下所有 up/down 残留，旧库重复行也不会复活
+            preferences::cancel_votes(&conn, item_id, real_brief_id)
+                .map_err(|e| format!("取消反馈失败: {e}"))?;
+        } else if kind == "up" || kind == "down" {
+            // 同条目同简报同向去重；反向则原地更新状态，避免重复累计
+            let existing: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT id, kind FROM feedbacks
+                      WHERE item_id = ?1 AND brief_id IS ?2 AND kind IN ('up','down')
+                      ORDER BY id DESC LIMIT 1",
+                    params![item_id, real_brief_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match existing {
+                Some((_id, old)) if old == kind => {}
+                Some((id, _)) => {
+                    conn.execute(
+                        "UPDATE feedbacks SET kind = ?2, task_id = ?3, aggregated = 0 WHERE id = ?1",
+                        params![id, kind, task_id],
+                    )
+                    .map_err(|e| format!("更新反馈失败: {e}"))?;
+                }
+                None => {
+                    conn.execute(
+                        "INSERT INTO feedbacks (item_id, brief_id, task_id, kind, comment, aggregated)
+                         VALUES (?1, ?2, ?3, ?4, NULL, 0)",
+                        params![item_id, real_brief_id, task_id, kind],
+                    )
+                    .map_err(|e| format!("记录反馈失败: {e}"))?;
+                }
+            }
+        } else {
+            conn.execute(
+                "INSERT INTO feedbacks (item_id, brief_id, task_id, kind, comment, aggregated)
+                 VALUES (?1, ?2, ?3, 'comment', ?4, 0)",
+                params![item_id, real_brief_id, task_id, comment_text],
+            )
+            .map_err(|e| format!("保存短评失败: {e}"))?;
+        }
+
+        let cfg = settings::load_llm(&conn);
+        let task_name = task_id
+            .and_then(|id| {
+                conn.query_row(
+                    "SELECT name FROM tasks WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
                 .ok()
                 .flatten()
             })
-            .and_then(|task_id| tasks::load_config(&conn, task_id).ok().flatten());
+            .unwrap_or_default();
 
-        let task_name = match task_config {
-            Some(config) => config.name,
-            None => String::new(),
+        // 取消反馈绝不触发后台提炼
+        let should_distill = if kind == "cancel" {
+            false
+        } else {
+            match task_id {
+                Some(id) if !cfg.api_key.trim().is_empty() => {
+                    let pending = preferences::unaggregated_for_task(&conn, id)
+                        .map_err(|e| e.to_string())?;
+                    let has_vote = pending
+                        .iter()
+                        .any(|entry| entry.action == "up" || entry.action == "down");
+                    let strong_comment = kind == "comment" && comment_text.chars().count() > 4;
+                    (pending.len() >= 2 && has_vote) || strong_comment
+                }
+                _ => false,
+            }
         };
 
-        (
-            title,
-            snippet.unwrap_or_default(),
-            source,
-            task_name,
-            settings::load_llm(&conn),
-        )
+        (task_id, task_name, cfg, should_distill)
     };
 
-    // 赞踩与短评都交给模型判断：具体内容类型 + 倾向
-    let mut note = String::new();
-    let mut stored_kind = kind.clone();
-    let mut target = String::new();
-    let target_kind = "keyword";
-    let text = format!("{title} {snippet}").to_lowercase();
-
-    if kind == "comment" {
-        let comment_text = comment.as_deref().unwrap_or("").trim().to_string();
-        if comment_text.is_empty() {
-            return Err("短评内容不能为空".to_string());
-        }
-
-        let mut decided: Option<(String, String)> = None;
-        for attempt in 0..2 {
-            let extra = if attempt == 0 {
-                None
-            } else {
-                Some("请重新判断：给出明确倾向，并选一个确实出现在原文中的具体内容形态词。")
-            };
-
-            if let Ok(result) =
-                llm::interpret_comment(&cfg, &comment_text, &title, &snippet, extra).await
-            {
-                let sentiment = result.sentiment.trim().to_lowercase();
-                let category = result.category.trim().to_lowercase();
-                let known = matches!(
-                    category.as_str(),
-                    "policy"
-                        | "filing"
-                        | "funding"
-                        | "course"
-                        | "product"
-                        | "research"
-                        | "competition"
-                        | "advertisement"
-                );
-                let candidate = llm::canonical_target(&category, &result.target);
-                let usable = if known {
-                    !candidate.is_empty()
-                } else {
-                    !candidate.is_empty()
-                        && text.contains(&candidate.to_lowercase())
-                        && !llm::is_broad_target(&candidate)
-                };
-
-                if (sentiment == "like" || sentiment == "dislike") && usable {
-                    if !result.reason.trim().is_empty() {
-                        note = format!("（{}）", result.reason.trim());
-                    }
-                    decided = Some((candidate, sentiment));
-                    break;
-                }
-            }
-        }
-
-        match decided {
-            Some((value, sentiment)) => {
-                stored_kind = if sentiment == "like" {
-                    "up".to_string()
-                } else {
-                    "down".to_string()
-                };
-                target = value;
-            }
-            None => {
-                note = "（未识别出明确偏好，已存档）".to_string();
-            }
-        }
-    } else {
-        let mut picked: Option<String> = None;
-        for attempt in 0..2 {
-            let extra = if attempt == 0 {
-                None
-            } else {
-                Some("上一次结果太宽泛或不在原文中，请换成更具体、且确实出现在标题或摘要里的内容形态词。")
-            };
-
-            if let Ok(result) =
-                llm::feedback_target(&cfg, &title, &snippet, &task_name, extra).await
-            {
-                let category = result.category.trim().to_lowercase();
-                let known = matches!(
-                    category.as_str(),
-                    "policy"
-                        | "filing"
-                        | "funding"
-                        | "course"
-                        | "product"
-                        | "research"
-                        | "competition"
-                        | "advertisement"
-                );
-                let candidate = llm::canonical_target(&category, &result.target);
-                let usable = if known {
-                    !candidate.is_empty()
-                } else {
-                    !candidate.is_empty()
-                        && text.contains(&candidate.to_lowercase())
-                        && !llm::is_broad_target(&candidate)
-                };
-
-                if usable {
-                    picked = Some(candidate);
-                    break;
-                }
-            }
-        }
-
-        match picked {
-            Some(value) => target = value,
-            None => {
-                note = "（未能判断内容类别，暂按来源处理）".to_string();
-                target = source;
-            }
+    if should_distill {
+        if let Some(task_id) = task_id {
+            spawn_task_distill(app, state.db.clone(), cfg, task_id, task_name);
         }
     }
 
+    Ok(match kind.as_str() {
+        "up" => "已记录有用".to_string(),
+        "down" => "已记录不感兴趣".to_string(),
+        "cancel" => "已取消反馈".to_string(),
+        _ => "短评已保存".to_string(),
+    })
+}
+
+/// 解析反馈真正归属的简报与任务。
+/// brief_id 为空或 <= 0（今日总览虚拟简报）时，回溯该情报所属的最新真实简报，绝不让 0 进入外键列。
+fn resolve_feedback_target(
+    conn: &Connection,
+    item_id: i64,
+    brief_id: Option<i64>,
+) -> Result<(Option<i64>, Option<i64>), String> {
+    let latest = |conn: &Connection| -> Result<Option<(i64, Option<i64>)>, String> {
+        conn.query_row(
+            "SELECT b.id, b.task_id FROM brief_items bi
+               JOIN briefs b ON b.id = bi.brief_id
+              WHERE bi.item_id = ?1
+              ORDER BY b.id DESC LIMIT 1",
+            params![item_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    };
+
+    if let Some(id) = brief_id.filter(|id| *id > 0) {
+        let task: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT task_id FROM briefs WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match task {
+            Some(Some(task_id)) => return Ok((Some(id), Some(task_id))),
+            Some(None) => return Ok((Some(id), latest(conn)?.and_then(|(_, task)| task))),
+            None => {}
+        }
+    }
+
+    Ok(match latest(conn)? {
+        Some((id, task_id)) => (Some(id), task_id),
+        None => (None, None),
+    })
+}
+
+/// 简报里每个条目的当前反馈状态，供前端加载/切换简报时恢复高亮
+#[tauri::command]
+fn list_brief_feedbacks(
+    state: State<'_, AppState>,
+    brief_id: i64,
+) -> Result<Vec<preferences::BriefFeedbackState>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let mut outcome = preferences::submit(
-        &conn,
-        item_id,
-        brief_id,
-        &stored_kind,
-        comment.as_deref(),
-        &target,
-        target_kind,
-    )
-    .map_err(|e| format!("记录反馈失败: {e}"))?;
+    preferences::list_brief_feedbacks(&conn, brief_id)
+        .map_err(|e| format!("读取反馈状态失败: {e}"))
+}
 
-    logging::info(&format!(
-        "反馈已记录: item={item_id} kind={kind} target={target}"
-    ));
+/// 后台提炼的互斥守卫：无论正常结束、提前返回还是 panic，Drop 都会释放任务锁
+struct DistillGuard {
+    task_id: i64,
+}
 
-    if !note.is_empty() {
-        outcome.message = format!("{}{}", outcome.message, note);
+impl Drop for DistillGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = DISTILLING_TASKS.lock() {
+            guard.retain(|id| *id != self.task_id);
+        }
     }
-    Ok(outcome)
+}
+
+fn try_acquire_distill(task_id: i64) -> Option<DistillGuard> {
+    let mut guard = DISTILLING_TASKS.lock().ok()?;
+    if guard.contains(&task_id) {
+        return None;
+    }
+    guard.push(task_id);
+    Some(DistillGuard { task_id })
+}
+
+/// 启动后台提炼：按 task_id 互斥，连点只跑一次；任何失败都只记日志不影响主流程
+fn spawn_task_distill(
+    app: tauri::AppHandle,
+    db: Arc<Mutex<Connection>>,
+    cfg: settings::LlmConfig,
+    task_id: i64,
+    task_name: String,
+) {
+    let Some(guard) = try_acquire_distill(task_id) else {
+        return;
+    };
+
+    tauri::async_runtime::spawn(async move {
+        // 守卫随闭包作用域存活，任务结束自动释放互斥标记
+        let _guard = guard;
+        if let Err(e) = distill_task(&app, db, &cfg, task_id, &task_name).await {
+            logging::warn(&format!("任务级品味提炼失败 task={task_id}: {e}"));
+        }
+    });
+}
+
+async fn distill_task(
+    app: &tauri::AppHandle,
+    db: Arc<Mutex<Connection>>,
+    cfg: &settings::LlmConfig,
+    task_id: i64,
+    task_name: &str,
+) -> Result<(), String> {
+    // 锁内只做快速读写，绝不跨 await 持有连接锁
+    let (evidence, existing_rules) = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let evidence = preferences::unaggregated_for_task(&conn, task_id)
+            .map_err(|e| e.to_string())?;
+        if evidence.is_empty() {
+            return Ok(());
+        }
+        // 传给模型的已有规则必须覆盖 active 与 proposed（含全局），避免重复提炼已待确认的同类建议
+        let rules = preferences::rules_for_task(&conn, task_id).map_err(|e| e.to_string())?;
+        (evidence, rules)
+    };
+
+    let feedbacks_payload: Vec<serde_json::Value> = evidence
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "title": entry.title,
+                "snippet": entry.snippet.chars().take(150).collect::<String>(),
+                "action": entry.action,
+                "comment": entry.comment,
+            })
+        })
+        .collect();
+    let feedbacks_json =
+        serde_json::to_string(&feedbacks_payload).unwrap_or_else(|_| "[]".to_string());
+    let rules_json = serde_json::to_string(&existing_rules).unwrap_or_else(|_| "[]".to_string());
+
+    let result =
+        llm::distill_task_preference(cfg, task_name, &feedbacks_json, &rules_json).await?;
+
+    if !result.should_propose || result.rule_text.trim().is_empty() {
+        // 攒够 3 条仍无规律才标记已处理，避免每点一次都反复重算同一批无关记录
+        if evidence.len() >= 3 {
+            let conn = db.lock().map_err(|e| e.to_string())?;
+            let ids: Vec<i64> = evidence.iter().map(|entry| entry.id).collect();
+            preferences::mark_aggregated(&conn, &ids).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+
+    let proposal = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let ids: Vec<i64> = evidence.iter().map(|entry| entry.id).collect();
+
+        // 竞态防护：模型返回期间用户可能已取消并删除这批反馈，全部仍存在才允许落库
+        let still_exist =
+            preferences::existing_feedback_ids(&conn, &ids).map_err(|e| e.to_string())?;
+        if still_exist.len() != ids.len() {
+            logging::info(&format!(
+                "品味提炼放弃：反馈已被取消 task={task_id} {} / {}",
+                still_exist.len(),
+                ids.len()
+            ));
+            return Ok(());
+        }
+
+        // 精确去重：已存在同文案的 active/proposed 规则时不再重复写入
+        if preferences::exists_similar_rule(&conn, task_id, result.rule_text.trim())
+            .map_err(|e| e.to_string())?
+        {
+            preferences::mark_aggregated(&conn, &ids).map_err(|e| e.to_string())?;
+            logging::info(&format!(
+                "品味提炼去重：规则已存在，跳过 task={task_id} rule={}",
+                result.rule_text.trim()
+            ));
+            return Ok(());
+        }
+
+        let proposal = preferences::insert_proposed(
+            &conn,
+            Some(task_id),
+            result.rule_text.trim(),
+            &result.direction,
+            result.reason.trim(),
+            &evidence,
+        )
+        .map_err(|e| e.to_string())?;
+        preferences::mark_aggregated(&conn, &ids).map_err(|e| e.to_string())?;
+        proposal
+    };
+
+    let _ = app.emit("preference://proposed", &proposal);
+    logging::info(&format!(
+        "已生成任务级品味建议 task={task_id} rule={}",
+        proposal.rule_text
+    ));
+    Ok(())
 }
 
 #[tauri::command]
@@ -2525,6 +2649,7 @@ pub fn run() {
             rollover_watchlist_item,
             list_upcoming_deadlines,
             submit_feedback,
+            list_brief_feedbacks,
             list_preferences,
             confirm_preference,
             revoke_preference,
@@ -2572,6 +2697,70 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("schema.sql")).unwrap();
         conn
+    }
+
+    #[test]
+    fn resolve_feedback_target_never_writes_zero_foreign_key() {
+        let conn = memory_db();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO tasks (name) VALUES ('AI 大模型动向')", [])
+            .unwrap();
+        let task_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (id, source, title, url, url_norm) VALUES (1, 'arxiv', 't1', 'u1', 'u1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO briefs (trigger, task_id, status, digest) VALUES ('manual', ?1, 'ready', '{}')",
+            params![task_id],
+        )
+        .unwrap();
+        let brief_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO brief_items (brief_id, item_id, section, rank) VALUES (?1, 1, 'main', 0)",
+            params![brief_id],
+        )
+        .unwrap();
+
+        // 虚拟今日总览的 0 号 brief 直接写库会触发外键错误，这正是要修复的问题
+        assert!(
+            conn.execute(
+                "INSERT INTO feedbacks (item_id, brief_id, kind, aggregated) VALUES (1, 0, 'up', 0)",
+                [],
+            )
+            .is_err(),
+            "brief_id=0 应触发外键错误"
+        );
+
+        // 传入 0 / 空 / 真实 id 都应解析到真实 brief 与 task，写入不再报外键错
+        for requested in [Some(0_i64), None, Some(brief_id)] {
+            let (resolved_brief, resolved_task) =
+                resolve_feedback_target(&conn, 1, requested).unwrap();
+            assert_eq!(resolved_brief, Some(brief_id));
+            assert_eq!(resolved_task, Some(task_id));
+            conn.execute(
+                "INSERT INTO feedbacks (item_id, brief_id, task_id, kind, aggregated)
+                 VALUES (1, ?1, ?2, 'up', 0)",
+                params![resolved_brief, resolved_task],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM feedbacks WHERE item_id = 1", [])
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn resolve_feedback_target_returns_none_when_item_has_no_brief() {
+        let conn = memory_db();
+        conn.execute(
+            "INSERT INTO items (id, source, title, url, url_norm) VALUES (2, 'arxiv', 't2', 'u2', 'u2')",
+            [],
+        )
+        .unwrap();
+        let (brief, task) = resolve_feedback_target(&conn, 2, Some(0)).unwrap();
+        assert_eq!(brief, None);
+        assert_eq!(task, None);
     }
 
     #[test]

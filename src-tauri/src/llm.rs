@@ -1064,136 +1064,112 @@ pub async fn generate_brief(
     serde_json::from_str(strip_fences(&content)).map_err(|e| format!("解析简报失败: {e}"))
 }
 
-const FEEDBACK_PROMPT: &str = r#"你是 InteBuddy 的反馈解析器。输入是一条内容的标题、摘要和所属任务。用户对这条内容点了"有用"或"不感兴趣"。
+const DISTILL_PROMPT: &str = r#"你是 InteBuddy 的任务级品味提炼器。输入：任务名称、该任务最近几条未聚合的用户反馈（每条含标题、摘要前150字、动作 up/down/comment、用户短评），以及该任务已有生效规则。
 
-请判断这条内容属于哪一类内容形态，输出 JSON：
-{"category":"policy|filing|funding|course|product|research|competition|advertisement|other","target":"具体说明词","reason":"一句话说明"}
+请从这几条反馈中提炼一条「任务级自然语言品味规则」，严格输出 JSON：
+{"shouldPropose":true,"direction":"prefer","ruleText":"一句精炼具体的自然语言品味规则（12到30字）","reason":"一句话说明为什么提炼出这条规则"}
 
-category 定义：
-- policy：政策法规、政府部署、规划、官方通稿
-- filing：备案、资质、审批
-- funding：融资、财报、上市
-- course：课程、培训、招生广告
-- product：产品发布、版本更新
-- research：论文、研究进展
-- competition：竞赛、赛事、认证
-- advertisement：营销导流、软文
-- other：无法归入以上类别
+质量铁律与反茧房原则：
+1. 必须提炼具体的「内容形态、信息深度或视角偏好」，例如「优先保留带基准测试数据的开源模型发布」「减少无实质进展的泛泛融资通稿」；绝对不要输出空泛的大类词。
+2. 不要把某一篇新闻里的单个公司名或人名当成永久封杀规则，否则会形成信息茧房。
+3. 如果反馈彼此无关、没有共同规律，或用户短评只是随意感叹（如「不错」「看看」）没有明确取舍，或与已有规则重复，直接返回 shouldPropose 为 false，宁缺毋滥。
+4. 严禁编造反馈里没有出现过的原因。
+5. direction 只能是 prefer 或 avoid；shouldPropose 为 false 时 ruleText 与 reason 可为空。
+6. 只输出 JSON，不要解释或代码块标记。"#;
 
-规则：
-1. target 只在 category 为 other 时必填，必须是原文中出现的内容类型词，不能是机构名、项目名、地名等专有名词。
-2. 只输出 JSON，不要解释或代码块标记。"#;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct FeedbackTarget {
-    #[serde(default, deserialize_with = "de_string")]
-    pub category: String,
-    #[serde(default, deserialize_with = "de_string")]
-    pub target: String,
-    #[serde(default, deserialize_with = "de_string")]
+pub struct DistillResult {
+    pub should_propose: bool,
+    pub direction: String,
+    pub rule_text: String,
     pub reason: String,
 }
 
-/// 把模型给出的内容类别映射成稳定的中文偏好目标
-pub fn canonical_target(category: &str, fallback: &str) -> String {
-    let label = match category.trim().to_lowercase().as_str() {
-        "policy" => "政策",
-        "filing" => "备案",
-        "funding" => "融资",
-        "course" => "课程",
-        "product" => "产品发布",
-        "research" => "论文",
-        "competition" => "竞赛",
-        "advertisement" => "营销",
-        _ => "",
-    };
+/// 容错解析品味提炼结果：围栏、前后叙述、缺字段、shouldPropose=false 全部兜底
+pub fn parse_distill_result(content: &str) -> DistillResult {
+    let text = strip_fences(content);
+    let value = serde_json::from_str::<serde_json::Value>(text)
+        .or_else(|_| {
+            let start = text.find('{').ok_or_else(|| {
+                serde_json::Error::io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "no json object",
+                ))
+            })?;
+            let end = text.rfind('}').ok_or_else(|| {
+                serde_json::Error::io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "no json end",
+                ))
+            })?;
+            serde_json::from_str(&text[start..=end])
+        })
+        .unwrap_or(serde_json::Value::Null);
 
-    if label.is_empty() {
-        fallback.trim().to_string()
-    } else {
-        label.to_string()
+    let should_propose = value
+        .get("shouldPropose")
+        .or_else(|| value.get("should_propose"))
+        .map(|v| {
+            v.as_bool().unwrap_or_else(|| {
+                v.as_str()
+                    .map(|s| s.trim().eq_ignore_ascii_case("true"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    let direction = value
+        .get("direction")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let rule_text = value
+        .get("ruleText")
+        .or_else(|| value.get("rule_text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let reason = value
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if !should_propose || rule_text.is_empty() {
+        return DistillResult {
+            should_propose: false,
+            direction: String::new(),
+            rule_text: String::new(),
+            reason,
+        };
+    }
+    DistillResult {
+        should_propose: true,
+        direction: if direction == "avoid" {
+            "avoid".to_string()
+        } else {
+            "prefer".to_string()
+        },
+        rule_text,
+        reason,
     }
 }
 
-/// 从被反馈的条目里概括出具体的内容类型词，用于生成偏好目标
-pub async fn feedback_target(
+/// 从一批任务反馈中异步提炼任务级自然语言品味规则（宁缺毋滥，防信息茧房）
+pub async fn distill_task_preference(
     cfg: &LlmConfig,
-    title: &str,
-    snippet: &str,
     task_name: &str,
-    extra: Option<&str>,
-) -> Result<FeedbackTarget, String> {
-    let mut user = format!("任务：{task_name}\n标题：{title}\n摘要：{snippet}");
-    if let Some(extra) = extra {
-        user.push_str(&format!("\n补充要求：{extra}"));
-    }
-
-    let content = post_chat(cfg, FEEDBACK_PROMPT, &user, true).await?;
-    serde_json::from_str(strip_fences(&content)).map_err(|e| format!("解析反馈目标失败: {e}"))
-}
-
-/// 宽泛词检查：这些词一旦成为偏好目标，会误伤整个领域
-pub fn is_broad_target(target: &str) -> bool {
-    let target = target.trim();
-    if target.chars().count() < 2 {
-        return true;
-    }
-    matches!(
-        target.to_lowercase().as_str(),
-        "人工智能" | "ai" | "大模型" | "科技" | "行业" | "新闻" | "资讯" | "技术" | "内容"
-    )
-}
-
-const COMMENT_PROMPT: &str = r#"你是 InteBuddy 的短评解析器。输入是用户对一条内容的短评，以及该内容的标题和摘要。
-
-请判断用户对这类内容的态度，并判断内容形态，输出 JSON：
-{"category":"policy|filing|funding|course|product|research|competition|advertisement|other","target":"具体说明词","sentiment":"like|dislike|neutral","reason":"一句话说明"}
-
-category 定义：
-- policy：政策法规、政府部署、规划、官方通稿
-- filing：备案、资质、审批
-- funding：融资、财报、上市
-- course：课程、培训、招生广告
-- product：产品发布、版本更新
-- research：论文、研究进展
-- competition：竞赛、赛事、认证
-- advertisement：营销导流、软文
-- other：无法归入以上类别
-
-规则：
-1. sentiment 为 neutral 时表示短评没有表达明确取舍（如"收到""看看"）。
-2. target 只在 category 为 other 时必填，且不能是机构名、项目名、地名等专有名词。
-3. 只输出 JSON，不要解释或代码块标记。"#;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CommentInterpret {
-    #[serde(default, deserialize_with = "de_string")]
-    pub category: String,
-    #[serde(default, deserialize_with = "de_string")]
-    pub target: String,
-    #[serde(default, deserialize_with = "de_string")]
-    pub sentiment: String,
-    #[serde(default, deserialize_with = "de_string")]
-    pub reason: String,
-}
-
-/// 把短评解析为偏好信号：倾向 + 具体内容类型
-pub async fn interpret_comment(
-    cfg: &LlmConfig,
-    comment: &str,
-    title: &str,
-    snippet: &str,
-    extra: Option<&str>,
-) -> Result<CommentInterpret, String> {
-    let mut user = format!("短评：{comment}\n标题：{title}\n摘要：{snippet}");
-    if let Some(extra) = extra {
-        user.push_str(&format!("\n补充要求：{extra}"));
-    }
-
-    let content = post_chat(cfg, COMMENT_PROMPT, &user, true).await?;
-    serde_json::from_str(strip_fences(&content)).map_err(|e| format!("解析短评失败: {e}"))
+    feedbacks_json: &str,
+    existing_rules: &str,
+) -> Result<DistillResult, String> {
+    let user = format!(
+        "任务名称：{task_name}\n最近反馈（JSON）：{feedbacks_json}\n已有生效规则（JSON）：{existing_rules}"
+    );
+    let content = post_chat(cfg, DISTILL_PROMPT, &user, true).await?;
+    Ok(parse_distill_result(&content))
 }
 
 /// 连通性测试：发一条极短请求，返回模型回复片段与耗时。
@@ -1338,20 +1314,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_category_to_stable_label() {
-        assert_eq!(canonical_target("policy", "中试基地"), "政策");
-        assert_eq!(canonical_target("funding", "英伟达"), "融资");
-        assert_eq!(canonical_target("other", "招聘"), "招聘");
-        assert_eq!(canonical_target("", "招聘"), "招聘");
+    fn parse_distill_result_reads_valid_json() {
+        let raw = r#"```json
+{"shouldPropose":true,"direction":"avoid","ruleText":"减少无实质进展的泛泛融资通稿","reason":"多条反馈都对空泛融资消息点了不感兴趣"}
+```"#;
+        let parsed = parse_distill_result(raw);
+        assert!(parsed.should_propose);
+        assert_eq!(parsed.direction, "avoid");
+        assert_eq!(parsed.rule_text, "减少无实质进展的泛泛融资通稿");
+        assert!(parsed.reason.contains("融资"));
     }
 
     #[test]
-    fn rejects_broad_targets() {
-        assert!(is_broad_target("人工智能"));
-        assert!(is_broad_target("AI"));
-        assert!(is_broad_target("大模型"));
-        assert!(!is_broad_target("政策"));
-        assert!(!is_broad_target("备案"));
+    fn parse_distill_result_falls_back_to_false() {
+        // shouldPropose=false 明确拒绝
+        let parsed = parse_distill_result(r#"{"shouldPropose":false,"reason":"反馈彼此无关"}"#);
+        assert!(!parsed.should_propose);
+        assert!(parsed.rule_text.is_empty());
+
+        // 非法 JSON / 空内容 / 缺字段都要安全兜底
+        assert!(!parse_distill_result("这不是 JSON").should_propose);
+        assert!(!parse_distill_result("").should_propose);
+        assert!(!parse_distill_result(r#"{"direction":"prefer"}"#).should_propose);
+
+        // shouldPropose 为 true 但 ruleText 为空时也不能落库
+        let empty_rule = parse_distill_result(r#"{"shouldPropose":true,"direction":"prefer","ruleText":"   "}"#);
+        assert!(!empty_rule.should_propose);
+
+        // 字符串形式的布尔值也要兼容
+        let string_true = parse_distill_result(
+            r#"前言 {"shouldPropose":"true","direction":"prefer","ruleText":"优先保留带基准测试数据的模型发布"} 后记"#,
+        );
+        assert!(string_true.should_propose);
+        assert_eq!(string_true.direction, "prefer");
     }
 
     #[test]

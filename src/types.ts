@@ -534,9 +534,10 @@ export type UserProfile = {
   antiBubbleMode: "balanced" | "focused";
 };
 
-export type FeedbackOutcome = {
-  proposal: PreferenceRow | null;
-  message: string;
+/** 简报里每个条目当前已选的反馈状态 */
+export type BriefFeedbackState = {
+  itemId: number;
+  kind: "up" | "down";
 };
 
 export type LlmSettings = {

@@ -7,7 +7,8 @@ import { SOURCE_LABEL } from "../types";
 type Props = {
   brief: BriefView;
   annotations: AnnotationRow[];
-  onFeedback: (item: BriefItem, kind: "up" | "down") => void;
+  feedbackMap: Record<number, "up" | "down">;
+  onFeedback: (item: BriefItem, kind: "up" | "down", fromSelection?: boolean) => void;
   onComment: (item: BriefItem, quote?: string) => void;
   onDive: (item: BriefItem) => void;
   onAddContext: (item: BriefItem, quote?: string) => void;
@@ -63,6 +64,7 @@ function recommendationReasons(item: BriefItem): string[] {
 export default function BriefArticle({
   brief,
   annotations,
+  feedbackMap,
   onFeedback,
   onComment,
   onDive,
@@ -254,7 +256,8 @@ export default function BriefArticle({
       return;
     }
 
-    onFeedback(mark.item, action);
+    // 划词浮条的赞/踩是显式批注动作，标记 fromSelection，不要走按钮的取消切换逻辑
+    onFeedback(mark.item, action, true);
     onSaveAnnotation(mark.item, action, mark.text);
   }
 
@@ -347,10 +350,24 @@ export default function BriefArticle({
               ) : null}
 
               <div className="brief-actions">
-                <button className="chip-btn" onClick={() => onFeedback(item, "up")}>
+                <button
+                  className={`chip-btn feedback-btn${
+                    feedbackMap[item.id] === "up" ? " active-up" : ""
+                  }`}
+                  aria-pressed={feedbackMap[item.id] === "up"}
+                  title={feedbackMap[item.id] === "up" ? "再次点击可取消" : "有用"}
+                  onClick={() => onFeedback(item, "up")}
+                >
                   有用
                 </button>
-                <button className="chip-btn" onClick={() => onFeedback(item, "down")}>
+                <button
+                  className={`chip-btn feedback-btn${
+                    feedbackMap[item.id] === "down" ? " active-down" : ""
+                  }`}
+                  aria-pressed={feedbackMap[item.id] === "down"}
+                  title={feedbackMap[item.id] === "down" ? "再次点击可取消" : "不感兴趣"}
+                  onClick={() => onFeedback(item, "down")}
+                >
                   不感兴趣
                 </button>
                 <button className="chip-btn" onClick={() => onComment(item)}>

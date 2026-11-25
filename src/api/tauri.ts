@@ -31,7 +31,7 @@ import type {
   ChatResult,
   ChatTurn,
   Draft,
-  FeedbackOutcome,
+  BriefFeedbackState,
   FetchResult,
   FetchedPage,
   FilteredItem,
@@ -79,18 +79,23 @@ export const restoreFilteredItem = (briefId: number, itemId: number) =>
   invoke<BriefView | null>("restore_filtered_item", { briefId, itemId });
 export const runTaskNow = (id: number) => invoke<RunSummary>("run_task_now", { id });
 
+/** 提交反馈：后端毫秒级写库后立即返回一句即时结果，品味提炼在后台异步进行 */
 export const submitFeedback = (
   itemId: number,
   briefId: number | null,
   kind: string,
   comment?: string
 ) =>
-  invoke<FeedbackOutcome>("submit_feedback", {
+  invoke<string>("submit_feedback", {
     itemId,
     briefId,
     kind,
     comment: comment ?? null,
   });
+
+/** 拉取某期简报里每个条目当前的反馈状态，用于恢复按钮高亮 */
+export const listBriefFeedbacks = (briefId: number) =>
+  invoke<BriefFeedbackState[]>("list_brief_feedbacks", { briefId });
 
 export const listAnnotations = () => invoke<AnnotationRow[]>("list_annotations");
 export const saveAnnotation = (
@@ -347,3 +352,7 @@ export const listenTasksChanged = (handler: () => void) =>
 /** 订阅任务执行进度；返回 UnlistenFn 供组件卸载时清理 */
 export const listenRunProgress = (handler: (event: RunProgressEvent) => void) =>
   listen<RunProgressEvent>("run://progress", (event) => handler(event.payload));
+
+/** 任务级品味建议生成后推送的待确认提案 */
+export const listenPreferenceProposed = (handler: (row: PreferenceRow) => void) =>
+  listen<PreferenceRow>("preference://proposed", (event) => handler(event.payload));
