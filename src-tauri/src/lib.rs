@@ -257,6 +257,17 @@ fn save_brief_settings(
 
 // ---------- 1.3 节点事件追踪：追踪清单 ----------
 
+/// 清单解析背景只影响当次解析：有本次输入就用本次，否则回退已保存画像。
+/// 绝不在解析时写回全局画像，避免把聊天句子污染进身份与专业背景。
+fn resolve_watchlist_background(conn: &Connection, background: Option<String>) -> String {
+    let bg = background.unwrap_or_default().trim().to_string();
+    if bg.is_empty() {
+        settings::get_user_profile(conn).full_text()
+    } else {
+        bg
+    }
+}
+
 /// 解析清单输入：文件字节（base64 已由前端解码）或纯文本或图片 data URL。
 /// 只返回预览，不写库；用户确认后再调用 create_watchlist_with_items。
 #[tauri::command]
@@ -272,28 +283,20 @@ async fn parse_watchlist_input(
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let is_image = matches!(ext.as_str(), "jpg" | "jpeg" | "png");
 
-    // 收集配置（不在持锁状态下 await）
-    let (cfg, vision_ok, stored_hint) = {
+    // 收集配置（不在持锁状态下 await）；background 仅作本次解析的临时上下文
+    let (cfg, vision_ok, effective_bg) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        let profile_text = settings::get_user_profile(&conn).full_text();
         (
             settings::load_llm(&conn),
             settings::llm_supports_vision(&conn),
-            profile_text,
+            resolve_watchlist_background(&conn, background),
         )
     };
     if cfg.api_key.trim().is_empty() {
         return Err("未配置模型 API Key，请先在设置中填写".to_string());
     }
 
-    // 用户背景：优先用本次输入，其次用结构化画像拼出的完整背景文本
-    let bg = background.unwrap_or_default().trim().to_string();
-    let effective_bg = if bg.is_empty() { stored_hint.clone() } else { bg.clone() };
-    if !bg.is_empty() {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
-        // 同步 structured 与 hint，避免两处画像各自漂移
-        settings::save_profile_text(&conn, &bg).map_err(|e| e.to_string())?;
-    }
+    // 注意：绝不在解析时 save_profile_text，全局画像只能由记忆页主动保存或画像确认卡确认后写入
 
     // 图片：后端二次校验 vision 开关（与前端形成双保险）
     if is_image {
@@ -2697,6 +2700,29 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("schema.sql")).unwrap();
         conn
+    }
+
+    #[test]
+    fn watchlist_background_never_overwrites_saved_profile() {
+        let conn = memory_db();
+        settings::save_profile_text(&conn, "大三计算机专业学生，主攻系统安全").unwrap();
+
+        // 传入聊天里的 background 时，仅作为本次解析上下文，绝不写回画像
+        let bg = resolve_watchlist_background(&conn, Some("帮我整理这份竞赛清单".to_string()));
+        assert_eq!(bg, "帮我整理这份竞赛清单");
+        assert_eq!(
+            settings::get_user_profile(&conn).identity,
+            "大三计算机专业学生，主攻系统安全",
+            "解析清单不得篡改已保存的个人画像"
+        );
+
+        // 未传 background 时回退已保存画像，同样不改写
+        let fallback = resolve_watchlist_background(&conn, None);
+        assert!(fallback.contains("大三计算机专业学生"));
+        assert_eq!(
+            settings::get_user_profile(&conn).identity,
+            "大三计算机专业学生，主攻系统安全"
+        );
     }
 
     #[test]

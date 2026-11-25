@@ -54,6 +54,10 @@ pub struct PreferenceRow {
     pub paused: bool,
     pub evidence_count: i64,
     pub evidence_items: Vec<EvidenceItem>,
+    /// 偏好提炼 / 对话确认时给出的理由
+    pub evidence_reason: String,
+    /// 证据来源：feedback（赞踩与短评）或 chat（对话确认）
+    pub evidence_source: String,
     pub created_at: String,
 }
 
@@ -67,13 +71,14 @@ const SELECT_PREFIX: &str = "SELECT p.id, p.type, p.target, p.rule_text, p.delta
      p.task_id, t.name, p.pinned, p.paused, p.evidence, p.created_at \
      FROM preferences p LEFT JOIN tasks t ON t.id = p.task_id";
 
-/// 解析 evidence JSON：兼容新格式 {"count":n,"items":[...]}、顶层数组与旧格式 {"count":2}。
-fn parse_evidence(raw: Option<&str>) -> (i64, Vec<EvidenceItem>) {
+/// 解析 evidence JSON：兼容新格式 {"count":n,"reason":..,"source":..,"items":[...]}、
+/// 顶层数组与旧格式 {"count":2}。
+fn parse_evidence(raw: Option<&str>) -> (i64, Vec<EvidenceItem>, String, String) {
     let Some(text) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
-        return (1, Vec::new());
+        return (1, Vec::new(), String::new(), String::new());
     };
     let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return (1, Vec::new());
+        return (1, Vec::new(), String::new(), String::new());
     };
     let items = value
         .get("items")
@@ -85,7 +90,27 @@ fn parse_evidence(raw: Option<&str>) -> (i64, Vec<EvidenceItem>) {
         .get("count")
         .and_then(Value::as_i64)
         .unwrap_or(items.len() as i64);
-    (count.max(1), items)
+    let reason = value
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let source = value
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // 旧数据没有 source：有反馈明细即视为 feedback，否则留空
+    let source = if !source.is_empty() {
+        source
+    } else if !items.is_empty() {
+        "feedback".to_string()
+    } else {
+        String::new()
+    };
+    (count.max(1), items, reason, source)
 }
 
 fn evidence_item(value: &Value) -> Option<EvidenceItem> {
@@ -113,7 +138,8 @@ fn row_to_pref(row: &rusqlite::Row<'_>) -> rusqlite::Result<PreferenceRow> {
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| target.clone());
     let evidence: Option<String> = row.get(10)?;
-    let (evidence_count, evidence_items) = parse_evidence(evidence.as_deref());
+    let (evidence_count, evidence_items, evidence_reason, evidence_source) =
+        parse_evidence(evidence.as_deref());
     Ok(PreferenceRow {
         id: row.get(0)?,
         kind: row.get(1)?,
@@ -127,6 +153,8 @@ fn row_to_pref(row: &rusqlite::Row<'_>) -> rusqlite::Result<PreferenceRow> {
         paused: row.get::<_, i64>(9)? != 0,
         evidence_count,
         evidence_items,
+        evidence_reason,
+        evidence_source,
         created_at: row.get(11)?,
     })
 }

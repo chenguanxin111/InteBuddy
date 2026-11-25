@@ -1838,7 +1838,7 @@ export default function App() {
           <ItemsView items={items} total={total} onRefreshed={() => void refreshAll()} />
         ) : null}
 
-        {workspace === "memory" ? <MemoryView key={memoryVersion} /> : null}
+        {workspace === "memory" ? <MemoryView refreshSignal={memoryVersion} /> : null}
         {workspace === "settings" ? (
           <SettingsView onProvidersChanged={() => void refreshProviders()} />
         ) : null}

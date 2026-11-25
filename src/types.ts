@@ -521,6 +521,10 @@ export type PreferenceRow = {
   paused: boolean;
   evidenceCount: number;
   evidenceItems: PreferenceEvidenceItem[];
+  /** 提炼或对话确认时给出的理由 */
+  evidenceReason: string;
+  /** 证据来源：feedback（赞踩短评）或 chat（对话确认） */
+  evidenceSource: string;
   createdAt: string;
 };
 
