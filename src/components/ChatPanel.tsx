@@ -5,6 +5,7 @@ import type {
   ChatMessage,
   ChatSessionRow,
   ChatStepView,
+  CopilotProposal,
   Draft,
   PreviewItem,
   ProviderMeta,
@@ -12,6 +13,7 @@ import type {
 import { CONTEXT_LABEL } from "../types";
 import DraftCard from "./DraftCard";
 import WatchlistDraftCard from "./WatchlistDraftCard";
+import ProposalCards, { type ProposalConfirmOverride } from "./ProposalCards";
 import MarkdownText from "./MarkdownText";
 import { prepareFile, type PreparedFile, validateFile } from "../api/fileReader";
 
@@ -72,6 +74,38 @@ const ICON_PATHS: Record<string, ReactNode> = {
       <path d="M10 11v5M14 11v5" />
     </>
   ),
+  search: (
+    <>
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="m16 16 4 4" />
+    </>
+  ),
+  doc: (
+    <>
+      <path d="M7 3h7l4 4v14H7z" />
+      <path d="M14 3v4h4M10 12h5M10 16h5" />
+    </>
+  ),
+  bubble: (
+    <>
+      <path d="M20 15a3 3 0 0 1-3 3H9l-5 3v-5a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Z" />
+      <path d="M9.6 8.4a2.2 2.2 0 1 1 3 2c-.7.4-1 .9-1 1.6" />
+      <path d="M11.6 14.6h.01" />
+    </>
+  ),
+  list: (
+    <>
+      <path d="M4 6h1M4 12h1M4 18h1" />
+      <path d="M9 6h11M9 12h11M9 18h11" />
+    </>
+  ),
+  checklist: (
+    <>
+      <path d="m3 6 1.5 1.5L7.5 4.5" />
+      <path d="m3 12 1.5 1.5L7.5 10.5" />
+      <path d="M11 6h10M11 12h10M11 18h10" />
+    </>
+  ),
 };
 
 function icon(name: keyof typeof ICON_PATHS, className = "icon"): ReactNode {
@@ -89,6 +123,18 @@ function icon(name: keyof typeof ICON_PATHS, className = "icon"): ReactNode {
       {ICON_PATHS[name]}
     </svg>
   );
+}
+
+/** 按步骤文案匹配 Agent 实际调用的工具图标 */
+function stepToolIcon(label: string): ReactNode {
+  if (/联网|检索|搜索/.test(label)) return icon("search");
+  if (/抓取|网页/.test(label)) return icon("doc");
+  if (/知乎/.test(label)) return icon("bubble");
+  if (/确认卡|生成.*卡/.test(label)) return icon("checklist");
+  if (/简报/.test(label)) return icon("doc");
+  if (/暂停|恢复|启动|控制任务/.test(label)) return icon("refresh");
+  if (/清单|追踪/.test(label)) return icon("list");
+  return null;
 }
 
 /** 历史会话时间：刚刚 / N 分钟前 / N 小时前 / 昨天 / MM-DD */
@@ -119,6 +165,9 @@ function StepsBar({ steps, streaming }: { steps: ChatStepView[]; streaming?: boo
         ) : (
           <span className="steps-check">{icon("check")}</span>
         )}
+        {streaming && latest ? (
+          <span className="steps-tool" aria-hidden="true">{stepToolIcon(latest.label)}</span>
+        ) : null}
         <span className="steps-label">
           {streaming ? latest?.label ?? "正在准备…" : `已完成 ${doneCount} 个步骤`}
         </span>
@@ -131,6 +180,7 @@ function StepsBar({ steps, streaming }: { steps: ChatStepView[]; streaming?: boo
               <span className={`step-mark ${step.status}`}>
                 {step.status === "running" ? <span className="steps-spinner" /> : step.status === "warn" ? "!" : icon("check")}
               </span>
+              <span className="step-tool" aria-hidden="true">{stepToolIcon(step.label)}</span>
               <span className="step-text">{step.label}</span>
             </li>
           ))}
@@ -179,7 +229,20 @@ type Props = {
   onPatchDraft: (messageId: number, patch: Partial<Draft>) => void;
   onConfirmDraft: (message: ChatMessage) => void;
   onRefineDraft: (messageId: number) => void;
-  onDiscardDraft: (messageId: number) => void;
+  onDiscardDraft: (message: ChatMessage) => void;
+  /** 多张 task_change 提案时，按提案维度独立编辑 / 确认 / 微调 */
+  onPatchProposalDraft: (messageId: number, proposalId: string, patch: Partial<Draft>) => void;
+  onConfirmTaskProposal: (message: ChatMessage, proposal: CopilotProposal) => void;
+  onRefineTaskProposal: (message: ChatMessage, proposal: CopilotProposal) => void;
+  /** 正在提交的卡片 id（proposal.id 或 msg-<messageId>），用于禁用确认按钮 */
+  busyIds: string[];
+  /** 2.2C 品味记忆 / 画像 / 清单分级确认卡 */
+  onConfirmProposal: (
+    message: ChatMessage,
+    proposal: CopilotProposal,
+    override?: ProposalConfirmOverride
+  ) => void;
+  onDiscardProposal: (message: ChatMessage, proposal: CopilotProposal) => void;
   /** 附件随发送一起处理；mode 决定走普通对话还是解析为追踪清单 */
   onFilesAttached: (files: PreparedFile[], text: string, mode: AttachmentMode) => void;
   /** 追踪计划草稿卡操作 */
@@ -201,6 +264,8 @@ export default function ChatPanel({
   onOpen, onClose, onWidthChange, onInputChange, onSend, onStop, onRegenerate,
   onNewConversation, onSelectSession, onDeleteSession, onRemoveContext,
   onCancelRefine, onToggleExpand, onPatchDraft, onConfirmDraft, onRefineDraft, onDiscardDraft,
+  onPatchProposalDraft, onConfirmTaskProposal, onRefineTaskProposal, busyIds,
+  onConfirmProposal, onDiscardProposal,
   onFilesAttached, onPatchWatchlistItem, onRemoveWatchlistItem, onRenameWatchlistDraft,
   onConfirmWatchlist, onDiscardWatchlist, onStartWatchlistRefine, onExitWatchlistRefine, onLocateDraft,
 }: Props) {
@@ -211,6 +276,8 @@ export default function ChatPanel({
   const [menuOpen, setMenuOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [showJump, setShowJump] = useState(false);
+  /** 多张任务卡各自展开字段，按 proposal.id 记录 */
+  const [expandedCards, setExpandedCards] = useState<string[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
@@ -510,20 +577,71 @@ export default function ChatPanel({
                 </div>
               ) : null}
 
-              {message.draft ? (
+              {(message.proposals ?? []).some((proposal) => proposal.kind === "task_change") ? (
+                message.proposals!
+                  .filter(
+                    (
+                      proposal
+                    ): proposal is Extract<CopilotProposal, { kind: "task_change" }> =>
+                      proposal.kind === "task_change"
+                  )
+                  .map((proposal) => (
+                    <div className="ai-card" key={proposal.id}>
+                      <DraftCard
+                        message={{
+                          ...message,
+                          draft: proposal.payload.draft,
+                          action: proposal.payload.action,
+                          taskId: proposal.payload.taskId,
+                          confirmed: proposal.status === "confirmed",
+                          discarded: proposal.status === "discarded",
+                          superseded: false,
+                        }}
+                        providers={providers}
+                        expanded={expandedCards.includes(proposal.id)}
+                        busy={busyIds.includes(proposal.id)}
+                        onToggle={() =>
+                          setExpandedCards((current) =>
+                            current.includes(proposal.id)
+                              ? current.filter((id) => id !== proposal.id)
+                              : [...current, proposal.id]
+                          )
+                        }
+                        onPatch={(patch) => onPatchProposalDraft(message.id, proposal.id, patch)}
+                        onConfirm={() => onConfirmTaskProposal(message, proposal)}
+                        onRefine={() => onRefineTaskProposal(message, proposal)}
+                        onDiscard={() => onDiscardProposal(message, proposal)}
+                      />
+                    </div>
+                  ))
+              ) : message.draft ? (
                 <div className="ai-card">
                   <DraftCard
                     message={message}
                     providers={providers}
                     expanded={expandedId === message.id}
+                    busy={busyIds.includes(`msg-${message.id}`)}
                     onToggle={() => onToggleExpand(message.id)}
                     onPatch={(patch) => onPatchDraft(message.id, patch)}
                     onConfirm={() => onConfirmDraft(message)}
                     onRefine={() => onRefineDraft(message.id)}
-                    onDiscard={() => onDiscardDraft(message.id)}
+                    onDiscard={() => onDiscardDraft(message)}
                   />
                 </div>
               ) : null}
+
+              {message.proposals
+                ?.filter((proposal) => proposal.kind !== "task_change")
+                .map((proposal) => (
+                  <div className="ai-card" key={proposal.id}>
+                    <ProposalCards
+                      proposal={proposal}
+                      busy={busyIds.includes(proposal.id)}
+                      onConfirm={(target, override) => onConfirmProposal(message, target, override)}
+                      onDiscard={(target) => onDiscardProposal(message, target)}
+                    />
+                  </div>
+                ))}
 
               {message.watchlistDraft ? (
                 <div className="ai-card">

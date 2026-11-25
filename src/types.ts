@@ -177,9 +177,13 @@ export type ChatMessage = {
   action?: "create" | "update";
   taskId?: number | null;
   confirmed?: boolean;
+  /** 任务变更卡被放弃（不删除消息，只降级展示） */
+  discarded?: boolean;
   failed?: boolean;
   superseded?: boolean;
   contexts?: string[];
+  /** 2.2C 本轮 Agent 生成的状态变更确认卡 */
+  proposals?: CopilotProposal[];
   /** 流式状态：正文仍在追加 */
   streaming?: boolean;
   /** 后端持久化后的消息 id（会话历史用） */

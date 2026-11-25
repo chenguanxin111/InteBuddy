@@ -43,6 +43,10 @@ import {
   listenChatDelta,
   listenChatDone,
   listenChatError,
+  applyPreferenceProposal,
+  applyProfileProposal,
+  applyWatchlistTriageProposal,
+  updateChatMessageProposals,
 } from "./api/tauri";
 import type {
   AnnotationRow,
@@ -55,6 +59,8 @@ import type {
   ChatParentItem,
   ChatSessionRow,
   ChatStepView,
+  CopilotProposal,
+  CopilotProposalStatus,
   Draft,
   FilteredItem,
   Item,
@@ -73,6 +79,7 @@ import type {
 import { CONTEXT_LABEL, SOURCE_LABEL } from "./types";
 import Sidebar from "./components/Sidebar";
 import ChatPanel from "./components/ChatPanel";
+import type { ProposalConfirmOverride } from "./components/ProposalCards";
 import CommentModal from "./components/CommentModal";
 import TaskEditorModal from "./components/TaskEditorModal";
 import BriefWorkspace from "./views/BriefView";
@@ -108,6 +115,7 @@ function messageFromRow(row: StoredChatMessage): ChatMessage {
   // 兼容旧数据：历史版本曾把“当前阅读视角”塞进显式上下文，重载后不应再显示成假胶囊
   const explicitContexts = contextsRaw?.filter((item) => item.kind !== "view");
   const plan = parseJson<PlanResult>(row.draftJson);
+  const savedProposals = parseJson<CopilotProposal[]>(row.proposalsJson);
   const message: ChatMessage = {
     // 负数 id 避免与本轮临时自增 id 冲突
     id: -row.id,
@@ -121,7 +129,13 @@ function messageFromRow(row: StoredChatMessage): ChatMessage {
     contextPayload: explicitContexts?.length ? explicitContexts : undefined,
     steps: parseJson<ChatStepView[]>(row.stepsJson) ?? undefined,
   };
-  if (plan && row.role === "assistant") {
+  if (row.role !== "assistant") return message;
+
+  // 新会话优先用 proposalsJson 还原；老会话回落到 draftJson，保证已确认状态不复活
+  if (savedProposals?.length) {
+    // 任务变更卡按提案逐张渲染，不再折叠成一条 message.draft
+    message.proposals = savedProposals;
+  } else if (plan) {
     message.draft = plan.draft;
     message.action = plan.action;
     message.taskId = plan.taskId;
@@ -173,6 +187,10 @@ export default function App() {
   const [filtered, setFiltered] = useState<FilteredItem[]>([]);
   const [briefError, setBriefError] = useState("");
   const [briefMessage, setBriefMessage] = useState("");
+  /** 轻量提示（如“已记住偏好”），2.4 秒自动消失 */
+  const [toast, setToast] = useState("");
+  /** 记忆页刷新版本：确认偏好/画像后递增，强制重新拉取 */
+  const [memoryVersion, setMemoryVersion] = useState(0);
   const [running, setRunning] = useState(false);
   const [runProgress, setRunProgress] = useState<RunProgressEvent[]>([]);
   const [progressTaskId, setProgressTaskId] = useState<number | null>(null);
@@ -185,6 +203,13 @@ export default function App() {
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [chatContext, setChatContext] = useState<ChatContext[]>([]);
   const [refineTargetId, setRefineTargetId] = useState<number | null>(null);
+  /** 微调目标若是一张 task_change 提案，记录 proposal.id 以支持多卡独立微调 */
+  const [refineProposalId, setRefineProposalId] = useState<string | null>(null);
+  /** 正在提交的卡片 id（proposal.id 或 msg-<messageId>），用于防连点 */
+  const [busyIds, setBusyIds] = useState<string[]>([]);
+  const busyRef = useRef<Set<string>>(new Set());
+  /** 始终指向最新消息列表，避免多卡连续确认时用旧快照覆盖彼此状态 */
+  const messagesRef = useRef<ChatMessage[]>([]);
   /** 显式追踪计划探讨态：指向当前正在探讨的追踪计划草稿卡消息 id */
   const [watchlistRefineId, setWatchlistRefineId] = useState<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -290,6 +315,7 @@ export default function App() {
       setSessionId(id);
       setExpandedId(null);
       setRefineTargetId(null);
+      setRefineProposalId(null);
       setWatchlistRefineId(null);
       setChatContext([]);
     } catch (e) {
@@ -493,6 +519,8 @@ export default function App() {
       listenChatDone((event) => {
         const active = streamRef.current;
         if (!active || event.requestId !== active.requestId) return;
+        // 任务变更卡按 proposals 逐张渲染；plan 仅用于兼容旧后端
+        const plan = event.plan ?? null;
         setMessages((current) => {
           let next = current.map((message) =>
             message.id === active.assistantId
@@ -501,18 +529,19 @@ export default function App() {
                   text: event.fullText || message.text,
                   streaming: false,
                   messageId: event.messageId,
-                  ...(event.plan
+                  ...(event.proposals?.length ? { proposals: event.proposals } : {}),
+                  ...(plan && !event.proposals?.length
                     ? {
-                        draft: event.plan.draft,
-                        action: event.plan.action,
-                        taskId: event.plan.taskId,
+                        draft: plan.draft,
+                        action: plan.action,
+                        taskId: plan.taskId,
                       }
                     : {}),
                 }
               : message
           );
-          // 停止时还没产出任何内容：删掉空占位，避免留下空回复
-          if (!event.fullText.trim() && !event.plan) {
+          // 停止时还没产出任何内容（也没有确认卡）：删掉空占位，避免留下空回复
+          if (!event.fullText.trim() && !plan && !event.proposals?.length) {
             next = next.filter((message) => message.id !== active.assistantId);
           }
           return next;
@@ -546,6 +575,12 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("ib.chatwidth.v1", String(chatWidth));
   }, [chatWidth]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(""), 2400);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -920,7 +955,10 @@ export default function App() {
           : m
       )
     );
-    if (refineTargetId === message.id) setRefineTargetId(null);
+    if (refineTargetId === message.id) {
+      setRefineTargetId(null);
+      setRefineProposalId(null);
+    }
     if (watchlistRefineId === message.id) setWatchlistRefineId(null);
   }
 
@@ -1074,10 +1112,19 @@ export default function App() {
       contextPayload.map((item) => `${item.kind}/${item.title}/${item.content.length}字`)
     );
 
+    // 微调目标：支持老的单草稿消息，也支持多张 task_change 里的某一张
     const refineTarget =
       refineTargetId != null
-        ? messages.find((message) => message.id === refineTargetId && message.draft)
+        ? messages.find((message) => message.id === refineTargetId)
         : undefined;
+    const refineProposal =
+      refineTarget && refineProposalId
+        ? refineTarget.proposals?.find(
+            (item): item is Extract<CopilotProposal, { kind: "task_change" }> =>
+              item.id === refineProposalId && item.kind === "task_change"
+          )
+        : undefined;
+    const refineDraftValue = refineProposal ? refineProposal.payload.draft : refineTarget?.draft;
     // 显式探讨态：只有点过「继续探讨」/刚解析生成草稿，消息才送去微调追踪计划。
     // 退出探讨后消息走普通对话；任务草稿微调（refineTargetId）优先。
     const activeWatchlist =
@@ -1152,29 +1199,46 @@ export default function App() {
       return;
     }
 
-    if (refineTarget && refineTarget.draft) {
+    if (refineTarget && refineDraftValue) {
       setMessages((current) => [
         ...current,
         { id: nextId(), role: "user", text, contexts: contextLabels },
       ]);
       setSending(true);
       try {
-        const updated = await refineDraft(refineTarget.draft, text);
-        setMessages((current) => [
-          ...current.map((message) =>
-            message.id === refineTarget.id ? { ...message, superseded: true } : message
-          ),
-          {
-            id: nextId(),
-            role: "assistant",
-            text: "已按你的要求调整草稿（原草稿保留为历史）。",
+        const updated = await refineDraft(refineDraftValue, text);
+        if (refineProposal && refineProposalId) {
+          // 多卡独立微调：就地替换该提案的草稿，原卡继续待确认
+          const proposals = markProposal(refineTarget, refineProposalId, "pending", {
             draft: updated,
-            action: refineTarget.action,
-            taskId: refineTarget.taskId,
-          },
-        ]);
+          });
+          await persistProposals(refineTarget.messageId, proposals);
+          setMessages((current) => [
+            ...current,
+            {
+              id: nextId(),
+              role: "assistant",
+              text: "已按你的要求调整这张任务草稿，确认无误后可启用（原草稿内容已被替换）。",
+            },
+          ]);
+        } else {
+          setMessages((current) => [
+            ...current.map((message) =>
+              message.id === refineTarget.id ? { ...message, superseded: true } : message
+            ),
+            {
+              id: nextId(),
+              role: "assistant",
+              text: "已按你的要求调整草稿（原草稿保留为历史）。",
+              draft: updated,
+              action: refineTarget.action,
+              taskId: refineTarget.taskId,
+            },
+          ]);
+          setExpandedId(null);
+        }
         setRefineTargetId(null);
-        setExpandedId(null);
+        setRefineProposalId(null);
         setChatContext([]);
       } catch (e) {
         setMessages((current) => [
@@ -1202,53 +1266,252 @@ export default function App() {
     );
   }
 
-  async function confirmDraft(message: ChatMessage) {
-    if (!message.draft) return;
-    if (refineTargetId === message.id) setRefineTargetId(null);
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  /** 防连点：同一张卡提交中直接忽略后续点击，finally 释放 */
+  async function runBusy(key: string, task: () => Promise<void>) {
+    if (busyRef.current.has(key)) return;
+    busyRef.current.add(key);
+    setBusyIds([...busyRef.current]);
     try {
-      if (message.action === "update" && message.taskId != null) {
-        await updateTask(message.taskId, message.draft);
-        setMessages((current) =>
-          current.map((item) =>
-            item.id === message.id ? { ...item, confirmed: true, text: "任务已更新。" } : item
-          )
-        );
-      } else {
-        const task = await createTask(message.draft);
-        setMessages((current) =>
-          current.map((item) =>
-            item.id === message.id ? { ...item, confirmed: true, text: "任务已启用。" } : item
-          )
-        );
-        setSelection({ kind: "task", taskId: task.id });
-        setWorkspace("brief");
-        void loadBrief({ kind: "task", taskId: task.id });
-      }
-      // 已确认的草稿同步落库，避免重开软件或切换会话后草稿卡复活成待确认
-      if (message.messageId != null) {
-        await clearChatMessageDraft(message.messageId).catch((e) =>
-          console.warn("[chat] 清理已确认草稿失败", e)
-        );
-      }
-      await refreshAll();
-    } catch (e) {
-      setMessages((current) => [
-        ...current,
-        { id: nextId(), role: "assistant", text: String(e), failed: true },
-      ]);
+      await task();
+    } finally {
+      busyRef.current.delete(key);
+      setBusyIds([...busyRef.current]);
     }
   }
 
-  function discardDraft(messageId: number) {
-    const target = messages.find((message) => message.id === messageId);
-    if (refineTargetId === messageId) setRefineTargetId(null);
-    setMessages((current) => current.filter((message) => message.id !== messageId));
-    // 放弃草稿：库里同步删掉这条消息，避免重载后复活
-    if (target?.messageId != null) {
-      void deleteChatMessage(target.messageId).catch((e) =>
+  /** 提案里的任务草稿：按 proposal.id 独立编辑字段 */
+  function patchProposalDraft(messageId: number, proposalId: string, patch: Partial<Draft>) {
+    setMessages((current) =>
+      current.map((message) => {
+        if (message.id !== messageId || !message.proposals) return message;
+        return {
+          ...message,
+          proposals: message.proposals.map((item) =>
+            item.id === proposalId && item.kind === "task_change"
+              ? {
+                  ...item,
+                  payload: { ...item.payload, draft: { ...item.payload.draft, ...patch } },
+                }
+              : item
+          ),
+        };
+      })
+    );
+  }
+
+  /** 老会话（只有 draftJson、没有 proposals）的任务草稿确认 */
+  async function confirmDraft(message: ChatMessage) {
+    if (!message.draft) return;
+    if (refineTargetId === message.id) {
+      setRefineTargetId(null);
+      setRefineProposalId(null);
+    }
+    await runBusy(`msg-${message.id}`, async () => {
+      try {
+        if (message.action === "update" && message.taskId != null) {
+          await updateTask(message.taskId, message.draft!);
+          // 保留 Copilot 原有说明正文，只弹出轻量提示
+          setMessages((current) =>
+            current.map((item) => (item.id === message.id ? { ...item, confirmed: true } : item))
+          );
+          setToast("任务已更新");
+          // 任务条件变了，当前简报视图一并重载
+          void loadBrief(selection);
+        } else {
+          const task = await createTask(message.draft!);
+          setMessages((current) =>
+            current.map((item) => (item.id === message.id ? { ...item, confirmed: true } : item))
+          );
+          setToast("任务已启用");
+          setSelection({ kind: "task", taskId: task.id });
+          setWorkspace("brief");
+          void loadBrief({ kind: "task", taskId: task.id });
+        }
+        // 已确认的草稿同步落库，避免重开软件或切换会话后草稿卡复活成待确认
+        if (message.messageId != null) {
+          await clearChatMessageDraft(message.messageId).catch((e) =>
+            console.warn("[chat] 清理已确认草稿失败", e)
+          );
+        }
+        await refreshAll();
+      } catch (e) {
+        setMessages((current) => [
+          ...current,
+          { id: nextId(), role: "assistant", text: String(e), failed: true },
+        ]);
+      }
+    });
+  }
+
+  /** 提案流里的单张任务变更卡确认：多张卡可各自独立提交 */
+  async function confirmTaskProposal(message: ChatMessage, proposal: CopilotProposal) {
+    if (proposal.kind !== "task_change") return;
+    const payload = proposal.payload;
+    await runBusy(proposal.id, async () => {
+      try {
+        if (payload.action === "update" && payload.taskId != null) {
+          await updateTask(payload.taskId, payload.draft);
+          setToast("任务已更新");
+          void loadBrief(selection);
+        } else {
+          const task = await createTask(payload.draft);
+          setToast("任务已启用");
+          setSelection({ kind: "task", taskId: task.id });
+          setWorkspace("brief");
+          void loadBrief({ kind: "task", taskId: task.id });
+        }
+        const proposals = markProposal(message, proposal.id, "confirmed", {
+          draft: payload.draft,
+        });
+        await persistProposals(message.messageId, proposals);
+        if (message.messageId != null) {
+          await clearChatMessageDraft(message.messageId).catch((e) =>
+            console.warn("[chat] 清理已确认草稿失败", e)
+          );
+        }
+        await refreshAll();
+      } catch (e) {
+        setMessages((current) => [
+          ...current,
+          { id: nextId(), role: "assistant", text: String(e), failed: true },
+        ]);
+      }
+    });
+  }
+
+  /** 老会话的草稿放弃：删除消息，避免重载后复活 */
+  function discardDraft(message: ChatMessage) {
+    if (refineTargetId === message.id) {
+      setRefineTargetId(null);
+      setRefineProposalId(null);
+    }
+    setMessages((current) => current.filter((item) => item.id !== message.id));
+    if (message.messageId != null) {
+      void deleteChatMessage(message.messageId).catch((e) =>
         console.warn("[chat] 删除已放弃草稿失败", e)
       );
     }
+  }
+
+  /**
+   * 把某条提案状态（及用户微调后的 payload）写回消息。
+   * payloadPatch 用于持久化确认前修改过的 ruleText / updatedProfile / 剩余 updates。
+   */
+  function markProposal(
+    message: ChatMessage,
+    proposalId: string,
+    status: CopilotProposalStatus,
+    payloadPatch?: Record<string, unknown>
+  ): CopilotProposal[] {
+    // 以最新消息里的 proposals 为基准，多张卡连续确认时不会互相覆盖状态
+    const latest = messagesRef.current.find((item) => item.id === message.id);
+    const proposals = (latest?.proposals ?? message.proposals ?? []).map((item) =>
+      item.id === proposalId
+        ? {
+            ...item,
+            status,
+            ...(payloadPatch ? { payload: { ...item.payload, ...payloadPatch } } : {}),
+          }
+        : item
+    ) as CopilotProposal[];
+    setMessages((current) =>
+      current.map((item) => (item.id === message.id ? { ...item, proposals } : item))
+    );
+    return proposals;
+  }
+
+  async function persistProposals(
+    messageId: number | null | undefined,
+    proposals: CopilotProposal[]
+  ) {
+    if (messageId == null) return;
+    try {
+      await updateChatMessageProposals(messageId, JSON.stringify(proposals));
+    } catch (e) {
+      console.warn("[chat] 提案状态持久化失败", e);
+    }
+  }
+
+  /** 2.2C 品味记忆 / 画像 / 清单分级确认卡：确认后落库 + 全应用刷新 */
+  async function confirmProposal(
+    message: ChatMessage,
+    proposal: CopilotProposal,
+    override?: ProposalConfirmOverride
+  ) {
+    await runBusy(proposal.id, async () => {
+      try {
+        let payloadPatch: Record<string, unknown> | undefined;
+        if (proposal.kind === "preference_update") {
+          const ruleText =
+            override?.kind === "preference_update"
+              ? override.ruleText.trim()
+              : proposal.payload.ruleText.trim();
+          if (!ruleText) return;
+          await applyPreferenceProposal({
+            ruleText,
+            direction: proposal.payload.direction,
+            scope: proposal.payload.scope,
+            taskId: proposal.payload.taskId ?? undefined,
+            reason: proposal.payload.reason || null,
+          });
+          // 用户微调后的措辞写回提案，重载后卡片显示修改后的内容
+          payloadPatch = { ruleText };
+          setToast("已记住这条偏好");
+          // 正在记忆页时立即刷新，切回时也能看到最新偏好
+          setMemoryVersion((value) => value + 1);
+        } else if (proposal.kind === "profile_update") {
+          const updatedProfile =
+            override?.kind === "profile_update"
+              ? override.updatedProfile.trim()
+              : proposal.payload.updatedProfile.trim();
+          if (!updatedProfile) return;
+          await applyProfileProposal(updatedProfile);
+          payloadPatch = { updatedProfile };
+          setToast("个人画像已更新");
+          setMemoryVersion((value) => value + 1);
+        } else if (proposal.kind === "watchlist_triage") {
+          const itemIds =
+            override?.kind === "watchlist_triage"
+              ? override.itemIds
+              : proposal.payload.updates.map((item) => item.itemId);
+          const keptUpdates = proposal.payload.updates.filter((item) =>
+            itemIds.includes(item.itemId)
+          );
+          const updates = keptUpdates.map((item) => ({
+            itemId: item.itemId,
+            priority: item.newPriority,
+            reason: item.reason || undefined,
+          }));
+          if (updates.length === 0) return;
+          const applied = await applyWatchlistTriageProposal(updates);
+          // 被剔除的条目从提案 payload 移除，重载后不再显示
+          payloadPatch = { updates: keptUpdates };
+          setToast(`已调整 ${applied} 项竞赛分级`);
+          await refreshWatchlists();
+          await refreshDeadlines();
+          // 正在看追踪清单时直接重拉当前清单，避免改名/重名导致漏刷
+          if (selection.kind === "watchlist") {
+            setWatchlistItems(await getWatchlistItems(selection.watchlistId));
+          }
+        }
+        const proposals = markProposal(message, proposal.id, "confirmed", payloadPatch);
+        await persistProposals(message.messageId, proposals);
+      } catch (e) {
+        setMessages((current) => [
+          ...current,
+          { id: nextId(), role: "assistant", text: String(e), failed: true },
+        ]);
+      }
+    });
+  }
+
+  async function discardProposal(message: ChatMessage, proposal: CopilotProposal) {
+    const proposals = markProposal(message, proposal.id, "discarded");
+    await persistProposals(message.messageId, proposals);
   }
 
   function startNewConversation() {
@@ -1257,6 +1520,7 @@ export default function App() {
     setSessionId(null);
     setExpandedId(null);
     setRefineTargetId(null);
+    setRefineProposalId(null);
     setWatchlistRefineId(null);
     setChatContext([]);
     setChatOpen(true);
@@ -1388,8 +1652,15 @@ export default function App() {
     void loadBrief({ kind: "task", taskId: task.id });
   }
 
-  const refineName =
-    messages.find((message) => message.id === refineTargetId)?.draft?.name ?? "";
+  const refineName = (() => {
+    const target = messages.find((message) => message.id === refineTargetId);
+    if (!target) return "";
+    if (refineProposalId) {
+      const proposal = target.proposals?.find((item) => item.id === refineProposalId);
+      if (proposal?.kind === "task_change") return proposal.payload.draft.name;
+    }
+    return target.draft?.name ?? "";
+  })();
   const watchlistRefineName =
     messages.find((message) => message.id === watchlistRefineId)?.watchlistDraft?.name ?? "";
 
@@ -1462,7 +1733,7 @@ export default function App() {
           <ItemsView items={items} total={total} onRefreshed={() => void refreshAll()} />
         ) : null}
 
-        {workspace === "memory" ? <MemoryView /> : null}
+        {workspace === "memory" ? <MemoryView key={memoryVersion} /> : null}
         {workspace === "settings" ? (
           <SettingsView onProvidersChanged={() => void refreshProviders()} />
         ) : null}
@@ -1523,7 +1794,10 @@ export default function App() {
           onRemoveContext={(id) =>
             setChatContext((current) => current.filter((item) => item.id !== id))
           }
-          onCancelRefine={() => setRefineTargetId(null)}
+          onCancelRefine={() => {
+            setRefineTargetId(null);
+            setRefineProposalId(null);
+          }}
           onToggleExpand={(messageId) =>
             setExpandedId((current) => (current === messageId ? null : messageId))
           }
@@ -1536,6 +1810,22 @@ export default function App() {
             requestAnimationFrame(() => composerRef.current?.focus());
           }}
           onDiscardDraft={discardDraft}
+          onPatchProposalDraft={patchProposalDraft}
+          onConfirmTaskProposal={(message, proposal) =>
+            void confirmTaskProposal(message, proposal)
+          }
+          onRefineTaskProposal={(message, proposal) => {
+            setRefineTargetId(message.id);
+            setRefineProposalId(proposal.id);
+            setChatContext([]);
+            setChatOpen(true);
+            requestAnimationFrame(() => composerRef.current?.focus());
+          }}
+          busyIds={busyIds}
+          onConfirmProposal={(message, proposal, override) =>
+            void confirmProposal(message, proposal, override)
+          }
+          onDiscardProposal={(message, proposal) => void discardProposal(message, proposal)}
           onFilesAttached={(files, text, mode) => void handleFilesAttached(files, text, mode)}
           onPatchWatchlistItem={patchWatchlistItem}
           onRemoveWatchlistItem={removeWatchlistItem}
@@ -1594,6 +1884,8 @@ export default function App() {
           }
         />
       ) : null}
+
+      {toast ? <div className="app-toast">{toast}</div> : null}
     </div>
   );
 }
