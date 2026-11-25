@@ -1126,7 +1126,7 @@ async fn run_stream_turn(
     }
 
     // 1) 会话、历史与配置（历史要在写入本轮用户消息之前取）
-    let (session_id, history, cfg, briefs, available) = {
+    let (session_id, history, cfg) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let sid = match session_id {
             Some(id) if chat::get_session(&conn, id).map_err(|e| e.to_string())?.is_some() => id,
@@ -1155,8 +1155,6 @@ async fn run_stream_turn(
             sid,
             history,
             settings::load_llm(&conn),
-            tasks::briefs(&conn).map_err(|e| e.to_string())?,
-            providers::available(&conn),
         )
     };
 
@@ -1201,12 +1199,8 @@ async fn run_stream_turn(
         "running",
     );
 
-    // 3) 意图判断：只有“引用原句/单条情报”才强制普通问答；
-    //    附件（截图、文档）不阻断任务修改，否则用户贴一张编辑页截图就没法让 Agent 改任务了
-    let has_attached = context
-        .iter()
-        .any(|c| c.kind == "quote" || c.kind == "item");
-    let wants_plan = !has_attached && looks_like_task_intent(&text);
+    // 3) 2.2B：不再用关键词硬猜任务意图，所有对话统一交给 Copilot，
+    //    由模型决定是只读查询、生成确认卡还是控制任务。
 
     emit_chat_step(
         &app,
@@ -1217,188 +1211,6 @@ async fn run_stream_turn(
         "正在整合会话与阅读视角上下文",
         "done",
     );
-
-    if wants_plan {
-        logging::info(&format!(
-            "chat 意图=任务草稿 request={request_id} 文本={}",
-            preview(&text, 60)
-        ));
-        emit_chat_step(
-            &app,
-            &request_id,
-            session_id,
-            &mut steps,
-            "plan",
-            "正在解析监控任务草稿",
-            "running",
-        );
-        let mut plan_context: Vec<llm::ChatContext> =
-            context.iter().map(StreamContext::to_chat_context).collect();
-        // 把当前阅读视角也带进规划：用户正开着某个任务简报说“改成 00:30”时可直接锁定 taskId
-        if let Some(view) = active_view_context
-            .as_deref()
-            .map(str::trim)
-            .filter(|view| !view.is_empty())
-        {
-            plan_context.push(llm::ChatContext {
-                kind: "view".to_string(),
-                title: "当前阅读视角".to_string(),
-                content: view.to_string(),
-            });
-        }
-        // 带上最近 6 轮历史：用户只说“把时间改成 0:15”时也能认出上一轮聊的是哪个任务
-        let plan_history: Vec<(String, String)> = history
-            .iter()
-            .skip(history.len().saturating_sub(6))
-            .map(|turn| (turn.role.clone(), turn.content.clone()))
-            .collect();
-
-        let plan_result = tokio::select! {
-            _ = &mut rx => {
-                // 解析草稿期间也能被立刻停止
-                emit_chat_step(
-                    &app,
-                    &request_id,
-                    session_id,
-                    &mut steps,
-                    "plan",
-                    "已停止生成",
-                    "warn",
-                );
-                let _ = app.emit(
-                    "chat://done",
-                    serde_json::json!({
-                        "requestId": request_id,
-                        "sessionId": session_id,
-                        "messageId": serde_json::Value::Null,
-                        "fullText": "",
-                        "stopped": true,
-                        "plan": serde_json::Value::Null,
-                    }),
-                );
-                return Ok(StreamTurnReceipt {
-                    session_id,
-                    message_id: None,
-                });
-            }
-            res = llm::chat_turn(&cfg, &text, &briefs, &plan_context, &available, &plan_history) => res,
-        };
-
-        match plan_result {
-            Ok(result) if result.mode == "plan" => {
-                let Some(mut plan) = result.plan else {
-                    let msg = "没有从这句话里提取到任务配置，请换个说法再试".to_string();
-                    logging::warn(&format!(
-                        "chat 任务草稿为空 request={request_id} 文本={}",
-                        preview(&text, 60)
-                    ));
-                    let _ = app.emit(
-                        "chat://error",
-                        serde_json::json!({
-                            "requestId": request_id,
-                            "sessionId": session_id,
-                            "message": msg,
-                        }),
-                    );
-                    return Err(msg);
-                };
-                if plan.action == "update" {
-                    let valid = plan
-                        .task_id
-                        .map(|id| briefs.iter().any(|b| b.id == id))
-                        .unwrap_or(false);
-                    if !valid {
-                        plan.action = "create".to_string();
-                        plan.task_id = None;
-                        if plan.reply.is_empty() {
-                            plan.reply = "没有找到要修改的任务，先按新任务处理。".to_string();
-                        }
-                    }
-                }
-
-                emit_chat_step(
-                    &app,
-                    &request_id,
-                    session_id,
-                    &mut steps,
-                    "plan",
-                    "已生成监控任务草稿",
-                    "done",
-                );
-
-                if plan.reply.trim().is_empty() {
-                    plan.reply = "已生成新的任务草稿，确认后会生效。".to_string();
-                }
-                let reply = plan.reply.clone();
-                let _ = app.emit(
-                    "chat://delta",
-                    serde_json::json!({
-                        "requestId": request_id,
-                        "sessionId": session_id,
-                        "content": reply,
-                    }),
-                );
-
-                let draft_json = serde_json::to_string(&plan).ok();
-                let steps_json = serde_json::to_string(&steps).ok();
-                let message_id = {
-                    let conn = db.lock().map_err(|e| e.to_string())?;
-                    chat::append_message(
-                        &conn,
-                        session_id,
-                        "assistant",
-                        &reply,
-                        None,
-                        steps_json.as_deref(),
-                        draft_json.as_deref(),
-                    )
-                    .map_err(|e| e.to_string())?
-                };
-
-                let _ = app.emit(
-                    "chat://done",
-                    serde_json::json!({
-                        "requestId": request_id,
-                        "sessionId": session_id,
-                        "messageId": message_id,
-                        "fullText": reply,
-                        "stopped": false,
-                        "plan": plan,
-                    }),
-                );
-                return Ok(StreamTurnReceipt {
-                    session_id,
-                    message_id: Some(message_id),
-                });
-            }
-            Ok(_) => {
-                // 模型判断并非建任务：退回普通回答，避免功能误判
-                emit_chat_step(
-                    &app,
-                    &request_id,
-                    session_id,
-                    &mut steps,
-                    "plan",
-                    "未识别到明确的建任务意图，转为普通回答",
-                    "warn",
-                );
-            }
-            Err(e) => {
-                logging::warn(&format!(
-                    "chat 任务草稿解析失败 request={request_id}: {e}"
-                ));
-                let _ = app.emit(
-                    "chat://error",
-                    serde_json::json!({
-                        "requestId": request_id,
-                        "sessionId": session_id,
-                        "message": e,
-                    }),
-                );
-                return Err(e);
-            }
-        }
-    }
 
     // 4) 普通问答：逐字流式输出 Markdown
     emit_chat_step(
@@ -1469,23 +1281,31 @@ async fn run_stream_turn(
         if outcome.stopped { "warn" } else { "done" },
     );
 
-    let message_id = if outcome.text.trim().is_empty() {
+    let proposals_json = if outcome.proposals.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&outcome.proposals).ok()
+    };
+    let message_id = if outcome.text.trim().is_empty() && proposals_json.is_none() {
         None
     } else {
         let steps_json = serde_json::to_string(&steps).ok();
         let conn = db.lock().map_err(|e| e.to_string())?;
-        Some(
-            chat::append_message(
-                &conn,
-                session_id,
-                "assistant",
-                &outcome.text,
-                None,
-                steps_json.as_deref(),
-                None,
-            )
-            .map_err(|e| e.to_string())?,
+        let message_id = chat::append_message(
+            &conn,
+            session_id,
+            "assistant",
+            &outcome.text,
+            None,
+            steps_json.as_deref(),
+            None,
         )
+        .map_err(|e| e.to_string())?;
+        if let Some(json) = proposals_json.as_deref() {
+            chat::update_message_proposals(&conn, message_id, Some(json))
+                .map_err(|e| e.to_string())?;
+        }
+        Some(message_id)
     };
 
     let _ = app.emit(
@@ -1497,6 +1317,7 @@ async fn run_stream_turn(
             "fullText": outcome.text,
             "stopped": outcome.stopped,
             "plan": serde_json::Value::Null,
+            "proposals": outcome.proposals,
         }),
     );
     Ok(StreamTurnReceipt {
@@ -1543,83 +1364,153 @@ fn preview(text: &str, max: usize) -> String {
     out
 }
 
-/// 是否明确表达建/改监控任务意图（仅在没有原句或单条情报上下文时才会被调用）
-fn looks_like_task_intent(text: &str) -> bool {
-    // 明确的任务动作词：命中即为任务意图
-    const ACTIONS: [&str; 16] = [
-        "新建任务",
-        "创建任务",
-        "修改任务",
-        "更新任务",
-        "监控任务",
-        "屏蔽词",
-        "定时提醒",
-        "改频率",
-        "帮我盯",
-        "帮我监控",
-        "帮我建",
-        "帮我创建",
-        "帮我追踪",
-        "帮我关注",
-        "建一个",
-        "创建一个",
-    ];
-    // 修改动作 + 修改对象：用户要求改时间/频率/配置时也应进入草稿流程
-    const EDIT_VERBS: [&str; 6] = ["改成", "改到", "改为", "调整为", "修改", "换到"];
-    const EDIT_TARGETS: [&str; 10] = [
-        "时间", "几点", "点钟", "分", "频率", "关键词", "屏蔽", "信源", "每天", "每周",
-    ];
-    // 宽泛词：必须与频率/规则词同时出现才算任务意图
-    const BROAD: [&str; 8] = ["关注", "追踪", "提醒", "推送", "订阅", "日报", "周报", "监控"];
-    const RULES: [&str; 13] = [
-        "每天",
-        "每周",
-        "每日",
-        "定时",
-        "几点",
-        "早上",
-        "晚上",
-        "频率",
-        "别推",
-        "不要推",
-        "最新进展",
-        "动态",
-        "行业",
-    ];
-
-    let lower = text.to_lowercase();
-    if ACTIONS.iter().any(|word| lower.contains(word)) {
-        return true;
-    }
-    // 明显提问语气（如“还是9点啊，你刚才修改成功了吗”）不劫持为建任务
-    if is_question_like(&lower) {
-        return false;
-    }
-    let edit_verb = EDIT_VERBS.iter().any(|word| lower.contains(word));
-    let edit_target = EDIT_TARGETS.iter().any(|word| lower.contains(word)) || has_clock_time(&lower);
-    if edit_verb && edit_target {
-        return true;
-    }
-    let broad = BROAD.iter().any(|word| lower.contains(word));
-    let rule = RULES.iter().any(|word| lower.contains(word));
-    broad && rule
+/// 确认卡片落库的输入项
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TriageApplyInput {
+    item_id: i64,
+    priority: String,
+    reason: Option<String>,
 }
 
-/// 粗判提问语气：问号、疑问词或句末“吗”
-fn is_question_like(lower: &str) -> bool {
-    const MARKERS: [&str; 7] = ["?", "？", "什么", "怎么", "为什么", "哪", "吗"];
-    MARKERS.iter().any(|marker| lower.contains(marker))
+/// 写入一条对话产生的偏好规则（可直接单测的核心实现）
+fn apply_preference_row(
+    conn: &Connection,
+    rule_text: &str,
+    direction: &str,
+    scope: &str,
+    task_id: Option<i64>,
+    reason: Option<&str>,
+) -> Result<i64, String> {
+    let rule_text = rule_text.trim();
+    if rule_text.is_empty() {
+        return Err("偏好规则不能为空".to_string());
+    }
+    if !matches!(direction, "prefer" | "avoid") {
+        return Err("direction 只能是 prefer 或 avoid".to_string());
+    }
+    if !matches!(scope, "global" | "task") {
+        return Err("scope 只能是 global 或 task".to_string());
+    }
+    if scope == "task" {
+        let Some(id) = task_id else {
+            return Err("scope=task 时必须提供 taskId".to_string());
+        };
+        let exists = conn
+            .query_row("SELECT id FROM tasks WHERE id = ?1", params![id], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if exists.is_none() {
+            return Err(format!("任务 #{id} 不存在，偏好规则未落库"));
+        }
+    }
+    let delta = if direction == "prefer" { 0.2 } else { -0.2 };
+    let evidence = serde_json::json!({
+        "source": "chat",
+        "scope": scope,
+        "taskId": task_id,
+        "reason": reason.unwrap_or_default(),
+        "count": 1,
+    });
+    conn.execute(
+        "INSERT INTO preferences (type, target, delta, status, evidence)
+         VALUES ('rule', ?1, ?2, 'active', ?3)",
+        params![rule_text, delta, evidence.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(conn.last_insert_rowid())
 }
 
-/// 检测 0:15 / 8:30 / 08:30 这类冒号时间格式，用于识别“把时间改成 0:15”
-fn has_clock_time(lower: &str) -> bool {
-    let chars: Vec<char> = lower.chars().collect();
-    chars.windows(4).any(|window| {
-        window[0].is_ascii_digit()
-            && window[1] == ':'
-            && window[2].is_ascii_digit()
-            && window[3].is_ascii_digit()
-    })
+/// 逐条应用清单分级，并同步重算排期（P2 清空、P2 升回 P0/P1 立即重排）
+fn apply_watchlist_triage_rows(
+    conn: &Connection,
+    updates: &[TriageApplyInput],
+) -> Result<usize, String> {
+    let mut applied = 0usize;
+    for update in updates {
+        let priority = update.priority.trim().to_uppercase();
+        if !matches!(priority.as_str(), "P0" | "P1" | "P2") {
+            continue;
+        }
+        let Some(item) = watchlist::store::get_item(conn, update.item_id).map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        // 空字符串绝不能写进 triage_reason，否则 COALESCE('', 原值) 会把原理由抹掉
+        let reason = update
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        conn.execute(
+            "UPDATE watchlist_items
+                SET priority = ?2,
+                    triage_reason = COALESCE(?3, triage_reason),
+                    updated_at = datetime('now')
+              WHERE id = ?1",
+            params![update.item_id, priority, reason],
+        )
+        .map_err(|e| e.to_string())?;
+        // 用更新前的旧分级判断是否需要重新排期
+        watchlist::apply_priority_schedule(conn, &item, &priority).map_err(|e| e.to_string())?;
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+#[tauri::command]
+fn apply_preference_proposal(
+    state: State<'_, AppState>,
+    rule_text: String,
+    direction: String,
+    scope: String,
+    task_id: Option<i64>,
+    reason: Option<String>,
+) -> Result<i64, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    apply_preference_row(
+        &conn,
+        &rule_text,
+        &direction,
+        &scope,
+        task_id,
+        reason.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn apply_profile_proposal(
+    state: State<'_, AppState>,
+    updated_profile: String,
+) -> Result<(), String> {
+    if updated_profile.trim().is_empty() {
+        return Err("画像内容不能为空".to_string());
+    }
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    settings::set_profile_hint(&conn, &updated_profile).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn apply_watchlist_triage_proposal(
+    state: State<'_, AppState>,
+    updates: Vec<TriageApplyInput>,
+) -> Result<usize, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    apply_watchlist_triage_rows(&conn, &updates)
+}
+
+/// 卡片确认或放弃后写回最新状态，防止切换会话/重启后复活
+#[tauri::command]
+fn update_chat_message_proposals(
+    state: State<'_, AppState>,
+    message_id: i64,
+    proposals_json: String,
+) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    chat::update_message_proposals(&conn, message_id, Some(&proposals_json))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2593,6 +2484,10 @@ pub fn run() {
             list_preferences,
             confirm_preference,
             revoke_preference,
+            apply_preference_proposal,
+            apply_profile_proposal,
+            apply_watchlist_triage_proposal,
+            update_chat_message_proposals,
             create_task,
             list_tasks,
             delete_task,
@@ -2626,49 +2521,158 @@ mod tests {
         assert_eq!(sanitize_file_stem("  ..  "), "intebuddy");
     }
 
-    #[test]
-    fn task_intent_needs_action_or_frequency_rule() {
-        // 明确动作词直接命中
-        assert!(looks_like_task_intent("帮我新建任务跟踪大模型备案"));
-        assert!(looks_like_task_intent("帮我盯一下这个比赛"));
-        assert!(looks_like_task_intent("把屏蔽词改成抽签"));
-        // 宽泛词 + 频率/规则词才算
-        assert!(looks_like_task_intent("关注这个赛事，每天推送给我"));
-        assert!(looks_like_task_intent("每周提醒我一次政策更新"));
-        // 宽泛词单独出现不触发
-        assert!(!looks_like_task_intent("关注一下这条新闻"));
-        assert!(!looks_like_task_intent("这条推送给谁"));
-        // 明显提问语气不触发
-        assert!(!looks_like_task_intent("今天第 2 条有什么值得关注的"));
-        assert!(!looks_like_task_intent("这个赛道每周都有新论文吗"));
-        assert!(!looks_like_task_intent("为什么每天都有这么多推送？"));
-        // 纯频率词没有任务动作也不触发
-        assert!(!looks_like_task_intent("我每天早上八点起床"));
+    fn memory_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        conn
     }
 
     #[test]
-    fn natural_task_requests_are_detected() {
-        // 自然语言的新任务要求：应进入任务草稿规划
-        assert!(looks_like_task_intent("我想关注固态电池最新进展"));
-        assert!(looks_like_task_intent("帮我建一个看游戏行业动态的日报"));
-        assert!(looks_like_task_intent("帮我追踪一下 AI 芯片动态"));
-        assert!(looks_like_task_intent("创建一个每周推送的行业周报"));
-        // 疑问句仍然不被劫持
-        assert!(!looks_like_task_intent("今天第 2 条有什么值得关注的"));
-        assert!(!looks_like_task_intent("这个清单里有哪些 P0？"));
-        assert!(!looks_like_task_intent("你的日报是怎么生成的？"));
+    fn apply_preference_proposal_writes_active_rule() {
+        let conn = memory_db();
+        let id = apply_preference_row(
+            &conn,
+            "少推政府通稿",
+            "avoid",
+            "global",
+            None,
+            Some("用户明确要求"),
+        )
+        .unwrap();
+        let (kind, target, delta, status, evidence): (String, String, f64, String, String) = conn
+            .query_row(
+                "SELECT type, target, delta, status, evidence FROM preferences WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(kind, "rule");
+        assert_eq!(target, "少推政府通稿");
+        assert!(delta < 0.0);
+        assert_eq!(status, "active");
+        let evidence: serde_json::Value = serde_json::from_str(&evidence).unwrap();
+        assert_eq!(evidence["source"], "chat");
+        assert_eq!(evidence["scope"], "global");
+        assert_eq!(evidence["count"], 1);
+        assert_eq!(evidence["reason"], "用户明确要求");
+
+        // 非法输入必须拒绝
+        assert!(apply_preference_row(&conn, " ", "prefer", "global", None, None).is_err());
+        assert!(apply_preference_row(&conn, "x", "neutral", "global", None, None).is_err());
+        assert!(apply_preference_row(&conn, "x", "prefer", "task", None, None).is_err());
+        assert!(
+            apply_preference_row(&conn, "x", "prefer", "task", Some(999_999), None).is_err(),
+            "不存在的 taskId 必须拒绝落库"
+        );
     }
 
     #[test]
-    fn task_edit_requests_are_detected() {
-        // 修改时间/频率/配置 → 应进入任务草稿卡
-        assert!(looks_like_task_intent("你把时间改成0:15分，我测试一下"));
-        assert!(looks_like_task_intent("把存储芯片动向的推送时间改为 00:15"));
-        assert!(looks_like_task_intent("频率调整为每周"));
-        assert!(looks_like_task_intent("把关键词换到固态电池"));
-        // 纯疑问句不劫持
-        assert!(!looks_like_task_intent("还是9点啊，你刚才修改成功了吗"));
-        assert!(!looks_like_task_intent("还是9点啊，你刚才修改成功了吗？"));
-        assert!(!looks_like_task_intent("为什么时间还是 9 点？"));
+    fn apply_watchlist_triage_updates_priority_and_schedule() {
+        let conn = memory_db();
+        conn.execute(
+            "INSERT INTO watchlists (name, status) VALUES ('竞赛清单', 'active')",
+            [],
+        )
+        .unwrap();
+        let watchlist_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO watchlist_items
+                (watchlist_id, name, priority, state, exact_deadline, next_check_at)
+             VALUES (?1, '蓝桥杯', 'P1', 'CONFIRMED', '2027-06-01', '2099-01-01 00:00:00')",
+            params![watchlist_id],
+        )
+        .unwrap();
+        let item_id = conn.last_insert_rowid();
+
+        let applied = apply_watchlist_triage_rows(
+            &conn,
+            &[TriageApplyInput {
+                item_id,
+                priority: "P2".to_string(),
+                reason: Some("今年暂缓".to_string()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied, 1);
+        let (priority, next_check, reason): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT priority, next_check_at, triage_reason FROM watchlist_items WHERE id = ?1",
+                params![item_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(priority, "P2");
+        assert!(next_check.is_none(), "P2 必须清空排期");
+        assert_eq!(reason.as_deref(), Some("今年暂缓"));
+
+        // P2 升回 P0：重新排期
+        let applied = apply_watchlist_triage_rows(
+            &conn,
+            &[TriageApplyInput {
+                item_id,
+                priority: "P0".to_string(),
+                reason: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied, 1);
+        let (priority, next_check, reason): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT priority, next_check_at, triage_reason FROM watchlist_items WHERE id = ?1",
+                params![item_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(priority, "P0");
+        assert!(next_check.is_some(), "P2 升回 P0 必须重新排期");
+        assert_eq!(reason.as_deref(), Some("今年暂缓"), "未传 reason 时保留原值");
+
+        // 空字符串 reason 不能把原 triage_reason 抹掉
+        let applied = apply_watchlist_triage_rows(
+            &conn,
+            &[TriageApplyInput {
+                item_id,
+                priority: "P1".to_string(),
+                reason: Some("   ".to_string()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied, 1);
+        let (priority, reason): (String, Option<String>) = conn
+            .query_row(
+                "SELECT priority, triage_reason FROM watchlist_items WHERE id = ?1",
+                params![item_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(priority, "P1");
+        assert_eq!(reason.as_deref(), Some("今年暂缓"), "空白 reason 必须保留原值");
+
+        // 非法分级与不存在的 id 直接跳过
+        let applied = apply_watchlist_triage_rows(
+            &conn,
+            &[
+                TriageApplyInput {
+                    item_id,
+                    priority: "高".to_string(),
+                    reason: None,
+                },
+                TriageApplyInput {
+                    item_id: 999_999,
+                    priority: "P0".to_string(),
+                    reason: None,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(applied, 0);
     }
 }

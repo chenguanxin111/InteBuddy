@@ -98,7 +98,7 @@ async fn tick(app: &AppHandle) {
     }
 }
 
-fn notify(app: &AppHandle, count: usize, brief_id: Option<i64>) {
+pub(crate) fn notify(app: &AppHandle, count: usize, brief_id: Option<i64>) {
     use tauri_plugin_notification::NotificationExt;
 
     let body = if count == 1 {

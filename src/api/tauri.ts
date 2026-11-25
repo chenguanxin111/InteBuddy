@@ -45,6 +45,7 @@ import type {
   RssFeed,
   SchedulerSettings,
   TaskRow,
+  WatchlistTriageApplyUpdate,
   ZhihuSettings,
 } from "../types";
 
@@ -114,6 +115,27 @@ export const confirmPreference = (id: number) =>
   invoke<boolean>("confirm_preference", { id });
 export const revokePreference = (id: number) =>
   invoke<boolean>("revoke_preference", { id });
+
+/** 2.2B 确认卡片：偏好规则落库 */
+export const applyPreferenceProposal = (args: {
+  ruleText: string;
+  direction: "prefer" | "avoid";
+  scope: "global" | "task";
+  taskId?: number | null;
+  reason?: string | null;
+}) => invoke<number>("apply_preference_proposal", args);
+
+/** 2.2B 确认卡片：个人画像落库 */
+export const applyProfileProposal = (updatedProfile: string) =>
+  invoke<void>("apply_profile_proposal", { updatedProfile });
+
+/** 2.2B 确认卡片：批量分级落库并重算排期 */
+export const applyWatchlistTriageProposal = (updates: WatchlistTriageApplyUpdate[]) =>
+  invoke<number>("apply_watchlist_triage_proposal", { updates });
+
+/** 2.2B 卡片确认/放弃后写回消息状态，避免重启复活 */
+export const updateChatMessageProposals = (messageId: number, proposalsJson: string) =>
+  invoke<boolean>("update_chat_message_proposals", { messageId, proposalsJson });
 
 export const getLlmSettings = () => invoke<LlmSettings>("get_llm_settings");
 export const saveLlmSettings = (

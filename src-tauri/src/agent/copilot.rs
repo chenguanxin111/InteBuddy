@@ -4,7 +4,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
@@ -12,7 +13,7 @@ use crate::llm::{self, ChatContext, ToolCall};
 use crate::runner;
 use crate::settings::LlmConfig;
 use crate::watchlist::store::{list_all_active_items, list_watchlists, WatchlistItemRow};
-use crate::{logging, providers, tools};
+use crate::{logging, providers, settings, tasks, tools};
 
 /// 单轮对话最多执行 4 轮工具调用；第 5 次调用强制不带 tools，直接基于证据总结
 pub const MAX_TOOL_ROUNDS: usize = 4;
@@ -22,12 +23,87 @@ const DEFAULT_DIVE_QUESTION: &str =
 
 const SOURCE_NOTE: &str = "以下内容引用自知乎直答，回答用户时请明确标注引用自知乎直答";
 
-/// Copilot 一轮对话的结果：正文、步骤与是否被用户停止
+/// Copilot 一轮对话的结果：正文、步骤、确认提案与是否被用户停止
 #[derive(Debug, Clone, Default)]
 pub struct CopilotOutcome {
     pub text: String,
     pub stopped: bool,
     pub steps: Vec<Value>,
+    /// 本轮生成的状态变更确认卡（持久化到 chat_messages.proposals_json）
+    pub proposals: Vec<CopilotProposal>,
+}
+
+/// 统一的确认提案：只读查询自动执行，状态变更一律生成卡片，严禁静默写库
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotProposal {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskChangePayload {
+    action: String,
+    task_id: Option<i64>,
+    draft: llm::TaskDraft,
+    reply: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreferenceUpdatePayload {
+    scope: String,
+    task_id: Option<i64>,
+    task_name: Option<String>,
+    rule_text: String,
+    direction: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileUpdatePayload {
+    patch_summary: String,
+    current_profile: String,
+    updated_profile: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WatchlistTriagePayload {
+    summary: String,
+    updates: Vec<TriageUpdateItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TriageUpdateItem {
+    item_id: i64,
+    item_name: String,
+    watchlist_name: String,
+    old_priority: String,
+    new_priority: String,
+    reason: String,
+}
+
+fn push_proposal(
+    proposals: &mut Vec<CopilotProposal>,
+    request_id: &str,
+    kind: &str,
+    payload: Value,
+) -> String {
+    // 带 request_id 前缀，避免同一会话多条消息里的 prop-1 相互冲突
+    let id = format!("{request_id}-prop-{}", proposals.len() + 1);
+    proposals.push(CopilotProposal {
+        id: id.clone(),
+        kind: kind.to_string(),
+        status: "pending".to_string(),
+        payload,
+    });
+    id
 }
 
 /// 编排主流程：流式回答 + 工具调用循环
@@ -45,7 +121,14 @@ pub async fn run(
     image_data_url: Option<&str>,
     cancel: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<CopilotOutcome, String> {
-    let system = build_system_prompt(active_view_context, context);
+    let (profile, sources) = load_profile_and_sources(&db);
+    let system = build_system_prompt(
+        active_view_context,
+        context,
+        &load_task_catalog(&db),
+        &profile,
+        &sources,
+    );
     let mut messages = Vec::new();
     messages.push(json!({ "role": "system", "content": system }));
     for (role, content) in history {
@@ -62,6 +145,7 @@ pub async fn run(
 
     let tools = tools_schema();
     let mut steps: Vec<Value> = Vec::new();
+    let mut proposals: Vec<CopilotProposal> = Vec::new();
     let mut final_text = String::new();
     let mut round = 0usize;
     let mut tools_disabled = false;
@@ -74,6 +158,7 @@ pub async fn run(
                 text: final_text,
                 stopped: true,
                 steps,
+                proposals,
             });
         }
         let allow_tools = !tools_disabled && round < MAX_TOOL_ROUNDS;
@@ -141,6 +226,7 @@ pub async fn run(
                 text: final_text,
                 stopped: true,
                 steps,
+                proposals,
             });
         }
 
@@ -162,6 +248,7 @@ pub async fn run(
                     text: final_text,
                     stopped: true,
                     steps,
+                    proposals,
                 });
             }
             let step_id = format!("tool-{round}-{index}");
@@ -178,9 +265,9 @@ pub async fn run(
 
             let result = tokio::select! {
                 _ = &mut *cancel => {
-                    return Ok(CopilotOutcome { text: final_text, stopped: true, steps });
+                    return Ok(CopilotOutcome { text: final_text, stopped: true, steps, proposals });
                 }
-                result = execute_tool(&db, &call.name, &args) => result,
+                result = execute_tool(app, &db, cfg, &call.name, &args, &mut proposals, request_id) => result,
             };
 
             let (payload, status, label) = match result {
@@ -243,10 +330,17 @@ pub async fn run(
         text: final_text,
         stopped: false,
         steps,
+        proposals,
     })
 }
 
-fn build_system_prompt(active_view_context: Option<&str>, context: &[ChatContext]) -> String {
+fn build_system_prompt(
+    active_view_context: Option<&str>,
+    context: &[ChatContext],
+    task_catalog: &str,
+    profile: &str,
+    sources: &str,
+) -> String {
     let today = chrono::Local::now().format("%Y年%m月%d日 %A").to_string();
     let context_text = if context.is_empty() {
         "（无）".to_string()
@@ -273,22 +367,112 @@ fn build_system_prompt(active_view_context: Option<&str>, context: &[ChatContext
         .unwrap_or("无");
 
     format!(
-        "你是 InteBuddy 的伴随对话助手，可以自主调用只读工具获取实时信息或读取本地数据。\n\
+        "你是 InteBuddy 的伴随对话助手，可以自主调用工具获取实时信息、读取本地数据，或为状态变更生成确认卡片。\n\
          今天是 {today}。\n\n\
-         可用工具与调用时机：\n\
-         1. search_intel：需要最新外部信息时做联网检索；\n\
-         2. fetch_webpage：用户给出链接或需要查看某个网页正文时抓取；\n\
-         3. deep_dive_with_zhihu：需要深挖某条情报、且已知条目 id 时调用；\n\
-         4. query_watchlist：查询本地追踪清单、最近截止或参赛优先级；\n\
-         5. get_brief_detail：读取今日/最新或指定简报的详情。\n\
+         只读工具与调用时机：\n\
+         1. search_intel：查实时新闻、最新进展时联网检索；\n\
+         2. fetch_webpage：用户给出链接或需要看具体网页正文时抓取；\n\
+         3. deep_dive_with_zhihu：需要知乎社区深度解析、且已知条目 id 时调用；\n\
+         4. query_watchlist：查竞赛清单、最近截止或参赛优先级；\n\
+         5. get_brief_detail：查简报全文或指定简报详情。\n\n\
+         状态变更工具（一律只生成确认卡片，绝不直接写库）：\n\
+         6. propose_task_change：新建或修改监控任务（改时间、频率、关键词、屏蔽词、信源）；update 时必须传 task_id，只传要改的字段；\n\
+         7. propose_preference_update：用户表达以后想多看 / 少看某类内容；\n\
+         8. propose_profile_update：根据对话更新个人背景画像；\n\
+         9. propose_watchlist_triage：批量调整竞赛条目的 P0/P1/P2 分级；\n\
+         10. control_task：用户明确要求立即执行、暂停或恢复某个任务。\n\
          工具返回 {{\"error\": ...}} 时不要中断，向用户简要说明失败原因，并尝试替代工具或基于已有信息回答。\n\n\
-         铁律：\n\
-         1. 严禁编造事实；工具和上下文都没有的信息，必须明确说明未提供。\n\
-         2. 涉及横向对比、多条数据罗列时，使用标准 Markdown 表格（表头 + |---| 分隔行）。\n\
-         3. 你只能调用只读工具，严禁在未调用修改工具时声称“已修改数据库 / 已修改任务 / 已保存 / 已暂停”。\n\n\
+         提案铁律：\n\
+         1. 只读查询工具可直接执行；凡新建/修改任务、表达以后想多看或少看某类内容、更新个人背景画像、批量调整竞赛优先级，必须调用对应的 propose_* 工具弹出确认卡。\n\
+         2. 在用户点击确认之前，严禁声称“我已为你改好 / 已保存 / 已暂停”；正确说法是“已为你生成确认卡，点击确认后生效”。\n\
+         3. 用户明确要求立即执行、暂停或恢复任务时，调用 control_task。\n\
+         4. 严禁编造事实；工具和上下文都没有的信息，必须明确说明未提供。\n\
+         5. 涉及横向对比、多条数据罗列时，使用标准 Markdown 表格（表头 + |---| 分隔行）。\n\
+         6. 严禁在未调用修改工具时声称“已修改数据库 / 已修改任务 / 已保存 / 已暂停”。\n\n\
+         当前个人画像（更新画像时必须在此基础上增补，严禁整体清空原内容）：\n{profile}\n\n\
+         当前系统已启用可用的情报源（propose_task_change 的 sources 只能从这些里选）：\n{sources}\n\n\
+         现有监控任务清单（用户提到任务时按这里的精确 id 取 task_id，不要猜）：\n{task_catalog}\n\n\
          用户当前屏幕正在查看的内容（仅在用户问及“当前/今天/第几条/这个清单”等指代问题时参考）：\n{view}\n\n\
          用户挂载上下文：\n{context_text}"
     )
+}
+
+/// 把现有监控任务压成紧凑清单注入系统提示词，让模型直接拿到精确 task_id
+fn load_task_catalog(db: &Arc<Mutex<Connection>>) -> String {
+    let Ok(conn) = db.lock() else {
+        return "（读取任务清单失败）".to_string();
+    };
+    let Ok(rows) = tasks::list(&conn) else {
+        return "（读取任务清单失败）".to_string();
+    };
+    if rows.is_empty() {
+        return "（暂无监控任务）".to_string();
+    }
+    rows.iter()
+        .map(|row| {
+            let draft = tasks::load_draft(&conn, row.id).ok().flatten();
+            let keywords = draft
+                .as_ref()
+                .map(|draft| draft.keywords.iter().take(5).cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            let blocks = draft
+                .as_ref()
+                .map(|draft| draft.blocks.iter().take(5).cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            let sources = draft
+                .as_ref()
+                .map(|draft| draft.sources.clone())
+                .unwrap_or_default();
+            format!(
+                "- id={} | {} | status={} | {} {} | 关键词: {} | 屏蔽: {} | 信源: {}",
+                row.id,
+                row.name,
+                row.status,
+                row.freq_type,
+                row.freq_time,
+                if keywords.is_empty() {
+                    "无".to_string()
+                } else {
+                    keywords.join("、")
+                },
+                if blocks.is_empty() {
+                    "无".to_string()
+                } else {
+                    blocks.join("、")
+                },
+                if sources.is_empty() {
+                    "无".to_string()
+                } else {
+                    sources.join("、")
+                },
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 当前个人画像与可用信源，供系统提示词做增量更新与信源校验
+fn load_profile_and_sources(db: &Arc<Mutex<Connection>>) -> (String, String) {
+    let Ok(conn) = db.lock() else {
+        return ("（读取画像失败）".to_string(), "（读取信源失败）".to_string());
+    };
+    let profile = settings::profile_hint(&conn);
+    let profile = if profile.trim().is_empty() {
+        "暂无".to_string()
+    } else {
+        profile
+    };
+    let available = providers::available(&conn);
+    let sources = if available.is_empty() {
+        "（暂无可用信源，请先到设置页配置并填写密钥）".to_string()
+    } else {
+        available
+            .iter()
+            .map(|provider| format!("{}（{}）", provider.id, provider.name))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    (profile, sources)
 }
 
 fn emit_step(
@@ -364,6 +548,52 @@ fn arg_i64(args: &Value, key: &str) -> Option<i64> {
     match args.get(key)? {
         Value::Number(number) => number.as_i64(),
         Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// 字符串数组参数：字段未传或 null 返回 None（保留原值）；
+/// 显式传入数组（含空数组）返回 Some，用于支持“清空屏蔽词”这类操作。
+fn arg_str_vec(args: &Value, key: &str) -> Option<Vec<String>> {
+    match args.get(key)? {
+        Value::Null => None,
+        Value::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(|text| text.trim().to_string()))
+                .filter(|text| !text.is_empty())
+                .collect(),
+        ),
+        // 也容忍模型把数组写成逗号/顿号分隔的字符串
+        Value::String(text) => Some(
+            text.split(['，', ',', '、'])
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// 整数数组参数：字段未传或 null 返回 None；显式空数组返回 Some（用于清空 weekly 星期）
+fn arg_i64_vec(args: &Value, key: &str) -> Option<Vec<i64>> {
+    match args.get(key)? {
+        Value::Null => None,
+        Value::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::Number(number) => number.as_i64(),
+                    Value::String(text) => text.trim().parse().ok(),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Value::String(text) => Some(
+            text.split(',')
+                .filter_map(|part| part.trim().parse().ok())
+                .collect(),
+        ),
         _ => None,
     }
 }
@@ -467,17 +697,136 @@ pub fn tools_schema() -> Value {
                     "required": []
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "propose_task_change",
+                "description": "生成新建或修改监控任务的确认卡片。严禁直接写库。修改时只传需要改的字段，未传字段保留原任务配置；用户只说改时间时只传 freq_time。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["create", "update"], "description": "create=新建任务，update=修改已有任务" },
+                        "task_id": { "type": "integer", "description": "update 时必填，取系统提示词任务清单里的精确 id" },
+                        "name": { "type": "string", "description": "任务名称，不超过 30 字" },
+                        "topics": { "type": "array", "items": { "type": "string" }, "description": "主题数组，1-3 个" },
+                        "keywords": { "type": "array", "items": { "type": "string" }, "description": "检索词数组，5-8 个，含同义词与英文写法" },
+                        "blocks": { "type": "array", "items": { "type": "string" }, "description": "屏蔽词数组" },
+                        "sources": {
+                            "type": "array",
+                            "items": { "type": "string", "enum": ["zhihu_site", "zhihu_global", "arxiv", "rss", "tavily", "exa"] }
+                        },
+                        "freq_type": { "type": "string", "enum": ["manual", "daily", "weekly"] },
+                        "freq_time": { "type": "string", "description": "执行时间 HH:MM，支持 0:32 这类写法，后端会自动补零" },
+                        "freq_days": { "type": "array", "items": { "type": "integer" }, "description": "weekly 时的星期数组 1-7（1=周一）" },
+                        "time_window_days": { "type": "integer", "description": "检索时间窗天数，默认 7" },
+                        "max_per_source": { "type": "integer", "description": "每个信源最多抓取条数，默认 20" },
+                        "reply": { "type": "string", "description": "一句话说明本次改动点" }
+                    },
+                    "required": ["action", "reply"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "propose_preference_update",
+                "description": "生成“以后多看/少看某类内容”的偏好确认卡片。严禁直接写库。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scope": { "type": "string", "enum": ["global", "task"], "description": "global=全局偏好，task=只作用于某个任务" },
+                        "task_id": { "type": "integer", "description": "scope=task 时必填" },
+                        "rule_text": { "type": "string", "description": "自然语言的品味规则，如“少推政府通稿”" },
+                        "direction": { "type": "string", "enum": ["prefer", "avoid"], "description": "prefer=多看，avoid=少看" },
+                        "reason": { "type": "string", "description": "提炼出的原因" }
+                    },
+                    "required": ["scope", "rule_text", "direction", "reason"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "propose_profile_update",
+                "description": "生成个人背景画像更新确认卡片。严禁直接写 settings。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "patch_summary": { "type": "string", "description": "一句话总结本次画像改动" },
+                        "updated_profile": { "type": "string", "description": "建议更新后的完整画像文本" }
+                    },
+                    "required": ["patch_summary", "updated_profile"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "propose_watchlist_triage",
+                "description": "生成批量调整竞赛条目分级的确认卡片。严禁直接写库。只接受 P0/P1/P2。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "updates": {
+                            "type": "array",
+                            "description": "分级调整项",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "item_id": { "type": "integer", "description": "watchlist_items 的条目 id" },
+                                    "priority": { "type": "string", "enum": ["P0", "P1", "P2"] },
+                                    "reason": { "type": "string", "description": "一句话调整理由" }
+                                },
+                                "required": ["item_id", "priority"]
+                            }
+                        },
+                        "summary": { "type": "string", "description": "可选：一句话说明本次调整" }
+                    },
+                    "required": ["updates"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "control_task",
+                "description": "立即执行、暂停或恢复某个监控任务。会直接改变任务状态。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "integer", "description": "任务 id，取系统提示词任务清单里的精确 id" },
+                        "action": { "type": "string", "enum": ["run_now", "pause", "resume"], "description": "run_now=立即执行，pause=暂停，resume=恢复" }
+                    },
+                    "required": ["task_id", "action"]
+                }
+            }
         }
     ])
 }
 
-async fn execute_tool(db: &Arc<Mutex<Connection>>, name: &str, args: &Value) -> Result<Value, String> {
+async fn execute_tool(
+    app: &AppHandle,
+    db: &Arc<Mutex<Connection>>,
+    cfg: &LlmConfig,
+    name: &str,
+    args: &Value,
+    proposals: &mut Vec<CopilotProposal>,
+    request_id: &str,
+) -> Result<Value, String> {
     match name {
         "search_intel" => tool_search_intel(db, args).await,
         "fetch_webpage" => tool_fetch_webpage(args).await,
         "deep_dive_with_zhihu" => tool_deep_dive(db, args).await,
         "query_watchlist" => tool_query_watchlist(db, args).await,
         "get_brief_detail" => tool_get_brief_detail(db, args).await,
+        "propose_task_change" => tool_propose_task_change(db, args, proposals, request_id),
+        "propose_preference_update" => {
+            tool_propose_preference_update(db, args, proposals, request_id)
+        }
+        "propose_profile_update" => tool_propose_profile_update(db, args, proposals, request_id),
+        "propose_watchlist_triage" => tool_propose_watchlist_triage(db, args, proposals, request_id),
+        "control_task" => tool_control_task(app, db, cfg, args).await,
         other => Ok(json!({ "error": format!("未知工具：{other}") })),
     }
 }
@@ -505,6 +854,16 @@ fn tool_running_label(name: &str, args: &Value) -> String {
             None => "正在查询本地追踪清单".to_string(),
         },
         "get_brief_detail" => "正在读取简报详情".to_string(),
+        "propose_task_change" => "正在生成任务变更确认卡".to_string(),
+        "propose_preference_update" => "正在生成偏好更新确认卡".to_string(),
+        "propose_profile_update" => "正在生成画像更新确认卡".to_string(),
+        "propose_watchlist_triage" => "正在生成清单分级确认卡".to_string(),
+        "control_task" => match arg_str(args, "action").as_deref() {
+            Some("pause") => "正在暂停任务".to_string(),
+            Some("resume") => "正在恢复任务".to_string(),
+            Some("run_now") => "正在启动任务后台执行".to_string(),
+            _ => "正在控制任务".to_string(),
+        },
         other => format!("正在执行工具：{other}"),
     }
 }
@@ -528,6 +887,14 @@ fn tool_done_label(name: &str, payload: &Value) -> String {
             payload["count"].as_u64().unwrap_or(0)
         ),
         "get_brief_detail" => "简报详情读取完成".to_string(),
+        "propose_task_change" => "已生成任务变更确认卡".to_string(),
+        "propose_preference_update" => "已生成偏好更新确认卡".to_string(),
+        "propose_profile_update" => "已生成画像更新确认卡".to_string(),
+        "propose_watchlist_triage" => "已生成清单分级确认卡".to_string(),
+        "control_task" => payload["message"]
+            .as_str()
+            .map(|message| clip(message, 40))
+            .unwrap_or_else(|| "任务控制完成".to_string()),
         other => format!("{other} 执行完成"),
     }
 }
@@ -884,6 +1251,508 @@ async fn tool_get_brief_detail(db: &Arc<Mutex<Connection>>, args: &Value) -> Res
     }))
 }
 
+/// 工具六：生成新建/修改任务确认卡，绝不直接写 tasks 表
+fn tool_propose_task_change(
+    db: &Arc<Mutex<Connection>>,
+    args: &Value,
+    proposals: &mut Vec<CopilotProposal>,
+    request_id: &str,
+) -> Result<Value, String> {
+    let action = arg_str(args, "action").unwrap_or_default();
+    if action != "create" && action != "update" {
+        return Ok(json!({ "error": "action 只能是 create 或 update" }));
+    }
+    let task_id = arg_i64(args, "task_id");
+
+    let (mut draft, available) = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let available = providers::available(&conn);
+        let draft = if action == "update" {
+            let Some(id) = task_id else {
+                return Ok(json!({ "error": "修改任务必须提供 task_id，请从系统提示词的任务清单中取精确 id" }));
+            };
+            match tasks::load_draft(&conn, id).map_err(|e| e.to_string())? {
+                Some(draft) => draft,
+                None => {
+                    return Ok(json!({
+                        "error": format!("任务 #{id} 不存在，请核对任务清单后重试，或改用 action=create 新建任务")
+                    }));
+                }
+            }
+        } else {
+            llm::TaskDraft {
+                name: String::new(),
+                topics: Vec::new(),
+                keywords: Vec::new(),
+                blocks: Vec::new(),
+                sources: Vec::new(),
+                freq: llm::DraftFrequency {
+                    freq_type: "daily".to_string(),
+                    time: "08:30".to_string(),
+                },
+                time_window_days: 0,
+                max_per_source: 0,
+                freq_days: Vec::new(),
+                missing: Vec::new(),
+                question: String::new(),
+            }
+        };
+        (draft, available)
+    };
+
+    // 只覆盖模型本次明确传入的字段，未传字段保留原任务值。
+    // topics/keywords 传空数组视为无意义（不允许清空检索词），blocks/freq_days 允许显式清空。
+    if let Some(value) = arg_str(args, "name") {
+        draft.name = value;
+    }
+    if let Some(value) = arg_str_vec(args, "topics").filter(|values| !values.is_empty()) {
+        draft.topics = value;
+    }
+    if let Some(value) = arg_str_vec(args, "keywords").filter(|values| !values.is_empty()) {
+        draft.keywords = value;
+    }
+    if let Some(value) = arg_str_vec(args, "blocks") {
+        draft.blocks = value;
+    }
+    if action == "update" {
+        // 修改任务时若显式换了信源：只保留当前可用源；全部不可用时保留原信源并提示
+        if let Some(value) = arg_str_vec(args, "sources").filter(|values| !values.is_empty()) {
+            let allowed: Vec<&str> = available.iter().map(|provider| provider.id.as_str()).collect();
+            let filtered: Vec<String> = value
+                .into_iter()
+                .filter(|source| allowed.contains(&source.as_str()))
+                .collect();
+            if filtered.is_empty() {
+                return Ok(json!({
+                    "error": "你指定的信源当前均未启用或未配置密钥，已保留原任务信源。请改用当前可用信源重试"
+                }));
+            }
+            draft.sources = filtered;
+        }
+    } else if let Some(value) = arg_str_vec(args, "sources") {
+        draft.sources = value;
+    }
+    if let Some(value) = arg_str(args, "freq_type") {
+        draft.freq.freq_type = value;
+    }
+    if let Some(value) = arg_str(args, "freq_time") {
+        // 先做严格校验：非法时间（0点32 / 25:00）直接回结构化错误，
+        // 不能静默落入 normalize 的 08:30 兜底，否则用户会以为改成功了。
+        match llm::normalize_time(&value) {
+            Some(time) => draft.freq.time = time,
+            None => {
+                return Ok(json!({
+                    "error": format!("时间「{value}」无法识别，请使用 24 小时制 HH:MM（如 00:32、08:30）重试")
+                }));
+            }
+        }
+    }
+    let mut clear_freq_days = false;
+    if let Some(value) = arg_i64_vec(args, "freq_days") {
+        // 显式传空数组表示清空星期；normalize 会把 weekly 的空数组补成周一，需要还原
+        clear_freq_days = value.is_empty();
+        draft.freq_days = value;
+    }
+    if let Some(value) = arg_i64(args, "time_window_days") {
+        draft.time_window_days = value;
+    }
+    if let Some(value) = arg_i64(args, "max_per_source") {
+        draft.max_per_source = value;
+    }
+
+    // 新建任务必须有名称与至少一个检索词（normalize 会自动补“未命名任务”，必须在此之前校验）
+    if action == "create" && draft.name.trim().is_empty() && draft.keywords.is_empty() {
+        return Ok(json!({
+            "error": "新建任务缺少任务名称和检索词，请至少补齐 name 或 keywords 后重试"
+        }));
+    }
+
+    // 修改既有任务时保留原信源，避免只改时间却把 sources 冲掉
+    if action == "update" {
+        llm::normalize_keep_sources(&mut draft, &available);
+    } else {
+        llm::normalize(&mut draft, &available);
+    }
+    if clear_freq_days {
+        draft.freq_days.clear();
+    }
+
+    let reply = arg_str(args, "reply").unwrap_or_else(|| {
+        if action == "update" {
+            format!("已按你的要求修改任务「{}」", draft.name)
+        } else {
+            format!("已生成监控任务「{}」", draft.name)
+        }
+    });
+    let name = draft.name.clone();
+    let proposal_id = push_proposal(
+        proposals,
+        request_id,
+        "task_change",
+        serde_json::to_value(TaskChangePayload {
+            action: action.clone(),
+            task_id: if action == "create" { None } else { task_id },
+            draft,
+            reply: reply.clone(),
+        })
+        .unwrap_or_else(|_| json!({})),
+    );
+
+    Ok(json!({
+        "proposalId": proposal_id,
+        "action": action,
+        "taskId": if action == "create" { Value::Null } else { json!(task_id) },
+        "name": name,
+        "reply": reply,
+        "message": "已生成任务修改/新建确认卡，请提醒用户点击下方卡片的确认生效按钮",
+    }))
+}
+
+/// 工具七：生成偏好更新确认卡，绝不直接写 preferences 表
+fn tool_propose_preference_update(
+    db: &Arc<Mutex<Connection>>,
+    args: &Value,
+    proposals: &mut Vec<CopilotProposal>,
+    request_id: &str,
+) -> Result<Value, String> {
+    let scope = arg_str(args, "scope").unwrap_or_default();
+    if scope != "global" && scope != "task" {
+        return Ok(json!({ "error": "scope 只能是 global 或 task" }));
+    }
+    let direction = arg_str(args, "direction").unwrap_or_default();
+    if direction != "prefer" && direction != "avoid" {
+        return Ok(json!({ "error": "direction 只能是 prefer 或 avoid" }));
+    }
+    let Some(rule_text) = arg_str(args, "rule_text") else {
+        return Ok(json!({ "error": "rule_text 不能为空" }));
+    };
+    let reason = arg_str(args, "reason").unwrap_or_else(|| rule_text.clone());
+    let task_id = arg_i64(args, "task_id");
+
+    let task_name = if scope == "task" {
+        let Some(id) = task_id else {
+            return Ok(json!({ "error": "scope=task 时必须提供 task_id" }));
+        };
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let name: Option<String> = conn
+            .query_row("SELECT name FROM tasks WHERE id = ?1", rusqlite::params![id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match name {
+            Some(name) => Some(name),
+            None => return Ok(json!({ "error": format!("任务 #{id} 不存在，请核对任务清单") })),
+        }
+    } else {
+        None
+    };
+
+    let proposal_id = push_proposal(
+        proposals,
+        request_id,
+        "preference_update",
+        serde_json::to_value(PreferenceUpdatePayload {
+            scope: scope.clone(),
+            task_id: if scope == "task" { task_id } else { None },
+            task_name: task_name.clone(),
+            rule_text: rule_text.clone(),
+            direction: direction.clone(),
+            reason,
+        })
+        .unwrap_or_else(|_| json!({})),
+    );
+
+    Ok(json!({
+        "proposalId": proposal_id,
+        "scope": scope,
+        "taskId": if scope == "task" { json!(task_id) } else { Value::Null },
+        "taskName": task_name,
+        "ruleText": rule_text,
+        "direction": direction,
+        "message": "已生成偏好更新确认卡，请提醒用户点击确认后生效",
+    }))
+}
+
+/// 工具八：生成画像更新确认卡，绝不直接写 settings 表
+fn tool_propose_profile_update(
+    db: &Arc<Mutex<Connection>>,
+    args: &Value,
+    proposals: &mut Vec<CopilotProposal>,
+    request_id: &str,
+) -> Result<Value, String> {
+    let Some(updated_profile) = arg_str(args, "updated_profile") else {
+        return Ok(json!({ "error": "updated_profile 不能为空" }));
+    };
+    let patch_summary =
+        arg_str(args, "patch_summary").unwrap_or_else(|| "更新个人背景画像".to_string());
+
+    let current_profile = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        settings::profile_hint(&conn)
+    };
+
+    let proposal_id = push_proposal(
+        proposals,
+        request_id,
+        "profile_update",
+        serde_json::to_value(ProfileUpdatePayload {
+            patch_summary: patch_summary.clone(),
+            current_profile: current_profile.clone(),
+            updated_profile: updated_profile.clone(),
+        })
+        .unwrap_or_else(|_| json!({})),
+    );
+
+    Ok(json!({
+        "proposalId": proposal_id,
+        "patchSummary": patch_summary,
+        "currentProfile": current_profile,
+        "updatedProfile": updated_profile,
+        "message": "已生成画像更新确认卡，请提醒用户点击确认后生效",
+    }))
+}
+
+/// 工具九：生成清单分级确认卡，绝不直接写 watchlist_items 表
+fn tool_propose_watchlist_triage(
+    db: &Arc<Mutex<Connection>>,
+    args: &Value,
+    proposals: &mut Vec<CopilotProposal>,
+    request_id: &str,
+) -> Result<Value, String> {
+    let Some(items) = args.get("updates").and_then(|value| value.as_array()) else {
+        return Ok(json!({ "error": "updates 必须是数组" }));
+    };
+
+    let mut updates: Vec<TriageUpdateItem> = Vec::new();
+    let mut skipped = 0usize;
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        for item in items {
+            let item_id = item.get("item_id").and_then(|value| match value {
+                Value::Number(number) => number.as_i64(),
+                Value::String(text) => text.trim().parse().ok(),
+                _ => None,
+            });
+            let Some(item_id) = item_id else {
+                skipped += 1;
+                continue;
+            };
+            let priority = item
+                .get("priority")
+                .and_then(|value| value.as_str())
+                .map(|value| value.trim().to_uppercase())
+                .unwrap_or_default();
+            if !matches!(priority.as_str(), "P0" | "P1" | "P2") {
+                skipped += 1;
+                continue;
+            }
+            let reason = item
+                .get("reason")
+                .and_then(|value| value.as_str())
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default();
+
+            let row: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT i.name, i.priority, w.name
+                       FROM watchlist_items i JOIN watchlists w ON w.id = i.watchlist_id
+                      WHERE i.id = ?1",
+                    rusqlite::params![item_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some((item_name, old_priority, watchlist_name)) = row else {
+                skipped += 1;
+                continue;
+            };
+            if old_priority == priority {
+                skipped += 1;
+                continue;
+            }
+            // 只在真正产生变更时登记，避免前面“新旧相同”的冗余项让后续有效调整被误判为重复
+            if !seen.insert(item_id) {
+                skipped += 1;
+                continue;
+            }
+
+            updates.push(TriageUpdateItem {
+                item_id,
+                item_name,
+                watchlist_name,
+                old_priority,
+                new_priority: priority,
+                reason,
+            });
+        }
+    }
+
+    if updates.is_empty() {
+        return Ok(json!({
+            "error": "没有有效的分级调整项：priority 只接受 P0/P1/P2，item_id 必须存在，且新旧分级需不同",
+            "skipped": skipped,
+        }));
+    }
+
+    let summary = arg_str(args, "summary")
+        .unwrap_or_else(|| format!("已整理 {} 项竞赛分级调整建议", updates.len()));
+    let proposal_id = push_proposal(
+        proposals,
+        request_id,
+        "watchlist_triage",
+        serde_json::to_value(WatchlistTriagePayload {
+            summary: summary.clone(),
+            updates: updates.clone(),
+        })
+        .unwrap_or_else(|_| json!({})),
+    );
+
+    Ok(json!({
+        "proposalId": proposal_id,
+        "summary": summary,
+        "count": updates.len(),
+        "skipped": skipped,
+        "updates": updates,
+        "message": "已生成清单分级确认卡，请提醒用户点击确认后生效",
+    }))
+}
+
+/// 工具十：立即执行 / 暂停 / 恢复任务
+async fn tool_control_task(
+    app: &AppHandle,
+    db: &Arc<Mutex<Connection>>,
+    cfg: &LlmConfig,
+    args: &Value,
+) -> Result<Value, String> {
+    let Some(task_id) = arg_i64(args, "task_id") else {
+        return Ok(json!({ "error": "缺少 task_id 参数" }));
+    };
+    let action = arg_str(args, "action").unwrap_or_default();
+    if !matches!(action.as_str(), "run_now" | "pause" | "resume") {
+        return Ok(json!({ "error": "action 只能是 run_now、pause 或 resume" }));
+    }
+
+    let found = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT name, status, freq_type, freq_time, freq_days FROM tasks WHERE id = ?1",
+            rusqlite::params![task_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    };
+    let Some((name, status, freq_type, freq_time, freq_days_text)) = found else {
+        return Ok(json!({ "error": format!("任务 #{task_id} 不存在，请核对任务清单") }));
+    };
+
+    match action.as_str() {
+        "run_now" => {
+            if cfg.api_key.trim().is_empty() {
+                return Ok(json!({ "error": "尚未配置模型 Key，无法执行任务，请先在设置页填写" }));
+            }
+            let db_bg = db.clone();
+            let cfg_bg = cfg.clone();
+            let app_bg = app.clone();
+            // 后台异步执行，避免对话协程被几十秒的抓取阻塞
+            tauri::async_runtime::spawn(async move {
+                match runner::run_task(&db_bg, &cfg_bg, task_id, Some(&app_bg), "manual").await {
+                    Ok(summary) => {
+                        logging::info(&format!(
+                            "对话触发任务 #{task_id} 执行完成：抓取 {}，入选 {}，过滤 {}",
+                            summary.fetched, summary.included, summary.filtered
+                        ));
+                        // 记录执行时间，并通知前端刷新任务列表与最新简报
+                        if let Ok(conn) = db_bg.lock() {
+                            let _ = conn.execute(
+                                "UPDATE tasks SET last_run_at = datetime('now') WHERE id = ?1",
+                                rusqlite::params![task_id],
+                            );
+                        }
+                        let _ = app_bg.emit("tasks://changed", ());
+                        // 静默时段不打扰用户
+                        use chrono::Timelike;
+                        let quiet = db_bg
+                            .lock()
+                            .ok()
+                            .map(|conn| {
+                                let scheduler = settings::scheduler_settings(&conn);
+                                let hour = chrono::Local::now().hour();
+                                settings::is_quiet_hour(&scheduler, hour)
+                            })
+                            .unwrap_or(false);
+                        if quiet {
+                            logging::info(&format!(
+                                "静默时段，跳过任务 #{task_id} 完成通知（简报 #{}）",
+                                summary.brief.id
+                            ));
+                        } else {
+                            crate::scheduler::notify(&app_bg, 1, Some(summary.brief.id));
+                        }
+                    }
+                    Err(e) => logging::warn(&format!("对话触发任务 #{task_id} 执行失败: {e}")),
+                }
+            });
+            Ok(json!({
+                "taskId": task_id,
+                "action": "run_now",
+                "message": format!("已启动任务「{name}」的后台抓取与简报生成，稍后完成后会自动通知并更新简报"),
+            }))
+        }
+        _ => {
+            let target = if action == "pause" { "paused" } else { "active" };
+            if status == target {
+                return Ok(json!({
+                    "taskId": task_id,
+                    "action": action,
+                    "message": format!(
+                        "任务「{name}」当前已是{}状态，无需重复操作",
+                        if target == "paused" { "暂停" } else { "启用" }
+                    ),
+                }));
+            }
+            let freq_days: Vec<i64> = freq_days_text
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_default();
+            let next_run = if target == "active" && freq_type != "manual" {
+                tasks::compute_next(&freq_type, &freq_time, &freq_days)
+            } else {
+                None
+            };
+            {
+                let conn = db.lock().map_err(|e| e.to_string())?;
+                conn.execute(
+                    "UPDATE tasks SET status = ?2, next_run_at = ?3, updated_at = datetime('now')
+                      WHERE id = ?1",
+                    rusqlite::params![task_id, target, next_run],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            // 左侧栏立刻刷新
+            let _ = app.emit("tasks://changed", ());
+            Ok(json!({
+                "taskId": task_id,
+                "action": action,
+                "message": format!(
+                    "已将任务「{name}」{}",
+                    if target == "paused" { "暂停" } else { "恢复" }
+                ),
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,7 +1764,7 @@ mod tests {
     }
 
     #[test]
-    fn exposes_five_readonly_tools() {
+    fn exposes_readonly_and_proposal_tools() {
         let names: Vec<String> = tools_schema()
             .as_array()
             .unwrap()
@@ -909,7 +1778,12 @@ mod tests {
                 "fetch_webpage",
                 "deep_dive_with_zhihu",
                 "query_watchlist",
-                "get_brief_detail"
+                "get_brief_detail",
+                "propose_task_change",
+                "propose_preference_update",
+                "propose_profile_update",
+                "propose_watchlist_triage",
+                "control_task"
             ]
         );
     }
@@ -944,10 +1818,20 @@ mod tests {
 
     #[test]
     fn system_prompt_keeps_iron_rules() {
-        let prompt = build_system_prompt(Some("今日总览 · 3 条情报"), &[]);
+        let prompt = build_system_prompt(
+            Some("今日总览 · 3 条情报"),
+            &[],
+            "- id=1 | 存储芯片动向 | status=active",
+            "计算机专业，关注大模型",
+            "zhihu_global（知乎全网）",
+        );
         assert!(prompt.contains("严禁编造事实"));
         assert!(prompt.contains("标准 Markdown 表格"));
         assert!(prompt.contains("严禁在未调用修改工具时声称"));
+        assert!(prompt.contains("已为你生成确认卡"));
+        assert!(prompt.contains("id=1 | 存储芯片动向"));
+        assert!(prompt.contains("计算机专业，关注大模型"));
+        assert!(prompt.contains("zhihu_global（知乎全网）"));
         assert!(prompt.contains("今日总览 · 3 条情报"));
         assert!(prompt.contains("今天是"));
     }
@@ -1095,10 +1979,226 @@ mod tests {
         assert!(result["suggestion"].as_str().is_some());
     }
 
-    #[tokio::test]
-    async fn unknown_tool_returns_structured_error() {
+    #[test]
+    fn propose_task_change_update_merges_only_given_fields() {
         let db = mem_db();
-        let result = execute_tool(&db, "no_such_tool", &json!({})).await.unwrap();
-        assert!(result["error"].as_str().unwrap().contains("未知工具"));
+        let task_id = {
+            let mut conn = db.lock().unwrap();
+            let draft = llm::TaskDraft {
+                name: "存储芯片动向".to_string(),
+                topics: vec!["半导体".to_string()],
+                keywords: vec!["存储芯片".to_string(), "DRAM".to_string()],
+                blocks: vec!["政府通稿".to_string()],
+                sources: vec!["zhihu_global".to_string()],
+                freq: llm::DraftFrequency {
+                    freq_type: "daily".to_string(),
+                    time: "08:30".to_string(),
+                },
+                time_window_days: 7,
+                max_per_source: 20,
+                freq_days: Vec::new(),
+                missing: Vec::new(),
+                question: String::new(),
+            };
+            tasks::create(&mut conn, &draft).unwrap().id
+        };
+
+        let mut proposals = Vec::new();
+        let result = tool_propose_task_change(
+            &db,
+            &json!({
+                "action": "update",
+                "task_id": task_id,
+                "freq_time": "0：32",
+                "reply": "把推送时间改成 0:32"
+            }),
+            &mut proposals,
+            "req-1",
+        )
+        .unwrap();
+
+        assert!(result.get("error").is_none(), "不应报错：{result}");
+        assert_eq!(proposals.len(), 1);
+        assert!(proposals[0].id.starts_with("req-1-prop-"));
+        assert_eq!(proposals[0].kind, "task_change");
+        assert_eq!(proposals[0].status, "pending");
+        let payload = &proposals[0].payload;
+        assert_eq!(payload["action"], "update");
+        assert_eq!(payload["taskId"], task_id);
+        // 全角冒号 + 1 位小时自动规范化
+        assert_eq!(payload["draft"]["freq"]["time"], "00:32");
+        // 未传字段完整保留
+        assert_eq!(payload["draft"]["name"], "存储芯片动向");
+        assert_eq!(payload["draft"]["keywords"], json!(["存储芯片", "DRAM"]));
+        assert_eq!(payload["draft"]["topics"], json!(["半导体"]));
+        assert_eq!(payload["draft"]["blocks"], json!(["政府通稿"]));
+        assert_eq!(payload["draft"]["sources"], json!(["zhihu_global"]));
+        assert_eq!(payload["draft"]["timeWindowDays"], 7);
+    }
+
+    #[test]
+    fn propose_task_change_update_rejects_missing_task() {
+        let db = mem_db();
+        let mut proposals = Vec::new();
+        let result = tool_propose_task_change(
+            &db,
+            &json!({ "action": "update", "task_id": 999_999, "freq_time": "9:00" }),
+            &mut proposals,
+            "req-2",
+        )
+        .unwrap();
+        assert!(result["error"].as_str().unwrap().contains("不存在"));
+        assert!(proposals.is_empty());
+    }
+
+    #[test]
+    fn propose_watchlist_triage_filters_invalid_and_fills_old_priority() {
+        let db = mem_db();
+        let (blue, innovation) = {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO watchlists (name, status) VALUES ('竞赛清单', 'active')",
+                [],
+            )
+            .unwrap();
+            let watchlist_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO watchlist_items (watchlist_id, name, priority, state)
+                 VALUES (?1, '蓝桥杯', 'P1', 'CONFIRMED')",
+                rusqlite::params![watchlist_id],
+            )
+            .unwrap();
+            let blue = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO watchlist_items (watchlist_id, name, priority, state)
+                 VALUES (?1, '大创', 'P0', 'CONFIRMED')",
+                rusqlite::params![watchlist_id],
+            )
+            .unwrap();
+            let innovation = conn.last_insert_rowid();
+            (blue, innovation)
+        };
+
+        let mut proposals = Vec::new();
+        let result = tool_propose_watchlist_triage(
+            &db,
+            &json!({
+                "updates": [
+                    { "item_id": blue, "priority": "P9" },
+                    { "item_id": 999_999, "priority": "P0" },
+                    { "item_id": blue, "priority": "P1" },
+                    { "item_id": blue, "priority": "P0", "reason": "重点冲奖" },
+                    { "item_id": blue, "priority": "P2" },
+                    { "item_id": innovation, "priority": "p2", "reason": "顺延到下一年" }
+                ],
+                "summary": "调整重点赛事"
+            }),
+            &mut proposals,
+            "req-3",
+        )
+        .unwrap();
+
+        assert_eq!(result["count"], 2);
+        assert_eq!(proposals.len(), 1);
+        let updates = proposals[0].payload["updates"].as_array().unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0]["itemId"], blue);
+        assert_eq!(updates[0]["itemName"], "蓝桥杯");
+        assert_eq!(updates[0]["watchlistName"], "竞赛清单");
+        assert_eq!(updates[0]["oldPriority"], "P1");
+        assert_eq!(updates[0]["newPriority"], "P0");
+        assert_eq!(updates[0]["reason"], "重点冲奖");
+        assert_eq!(updates[1]["itemName"], "大创");
+        assert_eq!(updates[1]["oldPriority"], "P0");
+        assert_eq!(updates[1]["newPriority"], "P2");
+    }
+
+    #[test]
+    fn propose_watchlist_triage_without_valid_items_returns_error() {
+        let db = mem_db();
+        let mut proposals = Vec::new();
+        let result = tool_propose_watchlist_triage(
+            &db,
+            &json!({ "updates": [{ "item_id": 1, "priority": "高" }] }),
+            &mut proposals,
+            "req-4",
+        )
+        .unwrap();
+        assert!(result["error"].as_str().unwrap().contains("没有有效"));
+        assert!(proposals.is_empty());
+    }
+
+    fn seed_task(
+        db: &Arc<Mutex<Connection>>,
+        blocks: Vec<String>,
+        freq_days: Vec<i64>,
+    ) -> i64 {
+        let mut conn = db.lock().unwrap();
+        let draft = llm::TaskDraft {
+            name: "存储芯片动向".to_string(),
+            topics: vec!["半导体".to_string()],
+            keywords: vec!["存储芯片".to_string()],
+            blocks,
+            sources: vec!["zhihu_global".to_string()],
+            freq: llm::DraftFrequency {
+                freq_type: "weekly".to_string(),
+                time: "08:30".to_string(),
+            },
+            time_window_days: 7,
+            max_per_source: 20,
+            freq_days,
+            missing: Vec::new(),
+            question: String::new(),
+        };
+        tasks::create(&mut conn, &draft).unwrap().id
+    }
+
+    #[test]
+    fn propose_task_change_clears_blocks_and_freq_days_with_explicit_empty_arrays() {
+        let db = mem_db();
+        let task_id = seed_task(&db, vec!["政府通稿".to_string()], vec![1, 3]);
+        let mut proposals = Vec::new();
+        let result = tool_propose_task_change(
+            &db,
+            &json!({
+                "action": "update",
+                "task_id": task_id,
+                "blocks": [],
+                "freq_days": [],
+                "reply": "清空屏蔽词"
+            }),
+            &mut proposals,
+            "req-5",
+        )
+        .unwrap();
+
+        assert!(result.get("error").is_none(), "不应报错：{result}");
+        let draft = &proposals[0].payload["draft"];
+        assert_eq!(draft["blocks"], json!([]), "显式空数组必须清空屏蔽词");
+        assert_eq!(draft["freqDays"], json!([]), "显式空数组必须清空星期");
+        // 未传字段仍然保留
+        assert_eq!(draft["keywords"], json!(["存储芯片"]));
+        assert_eq!(draft["sources"], json!(["zhihu_global"]));
+    }
+
+    #[test]
+    fn propose_task_change_rejects_invalid_freq_time() {
+        let db = mem_db();
+        let task_id = seed_task(&db, Vec::new(), vec![1]);
+        let mut proposals = Vec::new();
+        for invalid in ["0点32", "25:00"] {
+            let result = tool_propose_task_change(
+                &db,
+                &json!({ "action": "update", "task_id": task_id, "freq_time": invalid }),
+                &mut proposals,
+                "req-6",
+            )
+            .unwrap();
+            assert!(
+                result["error"].as_str().unwrap().contains("HH:MM"),
+                "非法时间 {invalid} 必须返回 HH:MM 提示：{result}"
+            );
+        }
+        assert!(proposals.is_empty(), "非法时间不能生成确认卡");
     }
 }

@@ -26,6 +26,7 @@ pub struct ChatMessageRow {
     pub contexts_json: Option<String>,
     pub steps_json: Option<String>,
     pub draft_json: Option<String>,
+    pub proposals_json: Option<String>,
     pub created_at: String,
 }
 
@@ -75,7 +76,7 @@ pub fn list_sessions(conn: &Connection) -> rusqlite::Result<Vec<ChatSessionRow>>
 /// 读取某会话全部消息（按时间正序）
 pub fn get_messages(conn: &Connection, session_id: i64) -> rusqlite::Result<Vec<ChatMessageRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, session_id, role, content, contexts_json, steps_json, draft_json, created_at
+        "SELECT id, session_id, role, content, contexts_json, steps_json, draft_json, proposals_json, created_at
          FROM chat_messages WHERE session_id = ?1 ORDER BY id ASC",
     )?;
     let rows = stmt.query_map(params![session_id], map_message)?;
@@ -153,6 +154,19 @@ pub fn clear_message_draft(conn: &Connection, message_id: i64) -> rusqlite::Resu
     Ok(affected > 0)
 }
 
+/// 保存或清空某条消息上的确认提案，避免切换会话/重启后卡片复活
+pub fn update_message_proposals(
+    conn: &Connection,
+    message_id: i64,
+    proposals_json: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let affected = conn.execute(
+        "UPDATE chat_messages SET proposals_json = ?2 WHERE id = ?1",
+        params![message_id, proposals_json],
+    )?;
+    Ok(affected > 0)
+}
+
 /// 删除单条消息（放弃草稿时同步清理）
 pub fn delete_message(conn: &Connection, message_id: i64) -> rusqlite::Result<bool> {
     let affected = conn.execute("DELETE FROM chat_messages WHERE id = ?1", params![message_id])?;
@@ -209,7 +223,8 @@ fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessageRow> {
         contexts_json: row.get(4)?,
         steps_json: row.get(5)?,
         draft_json: row.get(6)?,
-        created_at: row.get(7)?,
+        proposals_json: row.get(7)?,
+        created_at: row.get(8)?,
     })
 }
 
@@ -328,6 +343,31 @@ mod tests {
         assert!(delete_message(&conn, message_id).unwrap());
         assert!(get_messages(&conn, id).unwrap().is_empty());
         assert!(!delete_message(&conn, message_id).unwrap());
+    }
+
+    #[test]
+    fn update_message_proposals_round_trips_and_clears() {
+        let conn = mem_db();
+        let id = create_session(&conn, None).unwrap();
+        let message_id = append_message(&conn, id, "assistant", "已生成确认卡", None, None, None).unwrap();
+        assert!(get_messages(&conn, id).unwrap()[0].proposals_json.is_none());
+
+        let json = r#"[{"id":"prop-1","kind":"profile_update","status":"pending","payload":{}}]"#;
+        assert!(update_message_proposals(&conn, message_id, Some(json)).unwrap());
+        let rows = get_messages(&conn, id).unwrap();
+        assert_eq!(rows[0].proposals_json.as_deref(), Some(json));
+
+        // 确认或放弃后写回新状态，切换会话/重启不会复活旧卡片
+        let confirmed = r#"[{"id":"prop-1","kind":"profile_update","status":"confirmed","payload":{}}]"#;
+        assert!(update_message_proposals(&conn, message_id, Some(confirmed)).unwrap());
+        assert_eq!(
+            get_messages(&conn, id).unwrap()[0].proposals_json.as_deref(),
+            Some(confirmed)
+        );
+
+        assert!(update_message_proposals(&conn, message_id, None).unwrap());
+        assert!(get_messages(&conn, id).unwrap()[0].proposals_json.is_none());
+        assert!(!update_message_proposals(&conn, 999_999, Some(json)).unwrap());
     }
 
     #[test]

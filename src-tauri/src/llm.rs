@@ -1171,8 +1171,10 @@ fn strip_fences(s: &str) -> &str {
 }
 
 /// 把 0:15 / 8:30 这类单小时格式补齐为 00:15 / 08:30；非法时间返回 None
-fn normalize_time(value: &str) -> Option<String> {
-    let value = value.trim();
+pub(crate) fn normalize_time(value: &str) -> Option<String> {
+    // 中文全角冒号先转半角，再按 HH:MM 校验（0:32 / 00:32 都能收敛）
+    let value = value.trim().replace('：', ":");
+    let value = value.as_str();
     let (hour, minute) = value.split_once(':')?;
     if hour.is_empty() || minute.is_empty() || hour.len() > 2 || minute.len() > 2 {
         return None;
@@ -1188,7 +1190,7 @@ fn normalize_time(value: &str) -> Option<String> {
     Some(format!("{h:02}:{m:02}"))
 }
 
-fn normalize(draft: &mut TaskDraft, providers: &[ProviderOption]) {
+fn normalize_with(draft: &mut TaskDraft, providers: &[ProviderOption], filter_sources: bool) {
     draft.name = draft.name.trim().to_string();
     draft.topics.retain(|t| !t.trim().is_empty());
     draft.keywords.retain(|k| !k.trim().is_empty());
@@ -1200,9 +1202,12 @@ fn normalize(draft: &mut TaskDraft, providers: &[ProviderOption]) {
         )
     });
 
-    // 只保留当前真正启用的、已配置密钥的情报源；被停用的源不允许静默留在草稿里
-    let allowed: Vec<&str> = providers.iter().map(|provider| provider.id.as_str()).collect();
-    draft.sources.retain(|source| allowed.contains(&source.as_str()));
+    // 只保留当前真正启用的、已配置密钥的情报源；被停用的源不允许静默留在草稿里。
+    // 局部修改既有任务时关闭该过滤，避免用户只改时间却把原信源冲掉。
+    if filter_sources {
+        let allowed: Vec<&str> = providers.iter().map(|provider| provider.id.as_str()).collect();
+        draft.sources.retain(|source| allowed.contains(&source.as_str()));
+    }
 
     if draft.name.is_empty() {
         draft.name = draft
@@ -1245,6 +1250,15 @@ fn normalize(draft: &mut TaskDraft, providers: &[ProviderOption]) {
     if draft.keywords.is_empty() {
         draft.missing.push("检索词".to_string());
     }
+}
+
+pub(crate) fn normalize(draft: &mut TaskDraft, providers: &[ProviderOption]) {
+    normalize_with(draft, providers, true);
+}
+
+/// 局部修改既有任务时使用：保留原任务信源，只做时间/频率等格式规范化
+pub(crate) fn normalize_keep_sources(draft: &mut TaskDraft, providers: &[ProviderOption]) {
+    normalize_with(draft, providers, false);
 }
 
 /// 兜底选择真正可用的信源：英文任务优先 arXiv，中文任务优先知乎全网。

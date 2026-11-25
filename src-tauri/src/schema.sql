@@ -209,6 +209,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   contexts_json TEXT,                                 -- 该条消息挂载的上下文标签 JSON
   steps_json    TEXT,                                 -- 该条回复的执行步骤摘要 JSON
   draft_json    TEXT,                                 -- 任务草稿 JSON（建/改任务时）
+  proposals_json TEXT,                                -- 2.2B 确认提案 JSON（状态变更卡片）
   created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

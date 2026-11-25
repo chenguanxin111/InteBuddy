@@ -215,6 +215,87 @@ export type PlanResult = {
   reply: string;
 };
 
+// ---------- 2.2B 统一确认提案 ----------
+
+export type CopilotProposalKind =
+  | "task_change"
+  | "preference_update"
+  | "profile_update"
+  | "watchlist_triage";
+
+export type CopilotProposalStatus = "pending" | "confirmed" | "discarded";
+
+export type TaskChangeProposalPayload = {
+  action: "create" | "update";
+  taskId: number | null;
+  draft: Draft;
+  reply: string;
+};
+
+export type PreferenceUpdateProposalPayload = {
+  scope: "global" | "task";
+  taskId: number | null;
+  taskName: string | null;
+  ruleText: string;
+  direction: "prefer" | "avoid";
+  reason: string;
+};
+
+export type ProfileUpdateProposalPayload = {
+  patchSummary: string;
+  currentProfile: string;
+  updatedProfile: string;
+};
+
+export type WatchlistTriagePriority = "P0" | "P1" | "P2";
+
+export type WatchlistTriageProposalUpdate = {
+  itemId: number;
+  itemName: string;
+  watchlistName: string;
+  oldPriority: WatchlistTriagePriority;
+  newPriority: WatchlistTriagePriority;
+  reason: string;
+};
+
+export type WatchlistTriageProposalPayload = {
+  summary: string;
+  updates: WatchlistTriageProposalUpdate[];
+};
+
+export type CopilotProposal =
+  | {
+      id: string;
+      kind: "task_change";
+      status: CopilotProposalStatus;
+      payload: TaskChangeProposalPayload;
+    }
+  | {
+      id: string;
+      kind: "preference_update";
+      status: CopilotProposalStatus;
+      payload: PreferenceUpdateProposalPayload;
+    }
+  | {
+      id: string;
+      kind: "profile_update";
+      status: CopilotProposalStatus;
+      payload: ProfileUpdateProposalPayload;
+    }
+  | {
+      id: string;
+      kind: "watchlist_triage";
+      status: CopilotProposalStatus;
+      payload: WatchlistTriageProposalPayload;
+    };
+
+/** 确认清单分级提案时提交给后端的单条更新 */
+export type WatchlistTriageApplyUpdate = {
+  itemId: number;
+  priority: WatchlistTriagePriority;
+  reason?: string;
+};
+
 /** 划词/条目所属的完整情报背景 */
 export type ChatParentItem = {
   itemId: number;
@@ -261,6 +342,7 @@ export type StoredChatMessage = {
   contextsJson: string | null;
   stepsJson: string | null;
   draftJson: string | null;
+  proposalsJson: string | null;
   createdAt: string;
 };
 
@@ -317,6 +399,8 @@ export type ChatDoneEvent = {
   fullText: string;
   stopped: boolean;
   plan?: PlanResult | null;
+  /** 2.2B 本轮生成的状态变更确认卡 */
+  proposals?: CopilotProposal[];
 };
 
 /** 对话错误事件 */

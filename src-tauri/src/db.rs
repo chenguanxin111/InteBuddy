@@ -26,6 +26,8 @@ pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
     // M8：每周执行星期、简报关联执行记录
     let _ = conn.execute("ALTER TABLE tasks ADD COLUMN freq_days TEXT", []);
     let _ = conn.execute("ALTER TABLE briefs ADD COLUMN run_id INTEGER", []);
+    // 2.2B：对话消息上的确认提案（老库平滑升级，已存在时忽略错误）
+    let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN proposals_json TEXT", []);
 
     crate::logging::info(&format!("数据库就绪: {}", path.display()));
     Ok(conn)
