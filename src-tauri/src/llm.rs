@@ -112,6 +112,12 @@ pub struct TaskDraft {
     pub keywords: Vec<String>,
     #[serde(default, deserialize_with = "de_vec_string")]
     pub blocks: Vec<String>,
+    /// 自然语言监控目标：核心关注信号与排除边界，直接指导检索规划与语义审校
+    #[serde(default, deserialize_with = "de_string")]
+    pub goal: String,
+    /// 2-4 个互补的关注维度/子方向
+    #[serde(default, deserialize_with = "de_vec_string")]
+    pub angles: Vec<String>,
     #[serde(default, deserialize_with = "de_vec_string")]
     pub sources: Vec<String>,
     #[serde(default = "default_freq", deserialize_with = "de_freq")]
@@ -142,6 +148,8 @@ const SYSTEM_PROMPT: &str = r#"你是 InteBuddy 的任务配置解析器。把�
 - topics：主题数组，1-3 个，用于简报分组
 - keywords：检索词数组，5-8 个，必须包含同义词与常见英文写法
 - blocks：屏蔽词数组，用户没提就返回空数组
+- goal：自然语言监控目标，一句话说清核心关注信号与排除边界（不超过 300 字），用户没提就返回空字符串
+- angles：关注维度数组，2-4 个互补的子方向，用户没提就返回空数组
 - sources：数组，取值只能是 zhihu_site、zhihu_global、arxiv、rss、tavily、exa；论文科研类用 arxiv，行业动向解读类用 zhihu_global 或 tavily，赛事认证类用 zhihu_site 和 zhihu_global，订阅源用 rss，英文深度内容用 exa
 - freq：{ "type": "manual"|"daily"|"weekly", "time": "HH:MM" }
 - freqDays：仅 weekly 使用，1-7 的整数数组（1=周一），为空视为周一
@@ -160,7 +168,7 @@ const REFINE_PROMPT: &str = r#"你是 InteBuddy 的任务配置修改器。用�
 
 规则：
 1. 只修改用户明确提到的字段，其余字段保持原值。
-2. 不要删除已有的检索词或屏蔽词，除非用户明确要求删除。
+2. 不要删除已有的检索词、屏蔽词、goal 或 angles，除非用户明确要求删除。
 3. 检索词保持在 5-8 个，可补充同义词。
 4. 只输出 JSON，不要解释或代码块标记。"#;
 
@@ -178,8 +186,8 @@ B. 用户在询问、分析、总结上下文内容，或普通提问 → mode=a
 1. answer 模式必须基于提供的上下文回答，不得编造上下文里没有的事实；涉及具体条目时在正文中写明来源标题。
    若上下文为空数组，说明本轮没有额外挂载条目：直接基于用户消息作答或追问必要信息，不要回答"没有收到上下文/上下文为空"。
 2. 回答控制在 300 字以内，先结论后依据。需要横向对比或罗列多条数据时，使用标准 Markdown 表格（表头 + |---| 分隔行）。
-3. plan 模式的 draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、sources（zhihu_site/zhihu_global/arxiv/rss/tavily/exa）、freq{type,time}、freqDays（weekly 的星期数组，1-7）、timeWindowDays（默认 7）、maxPerSource（默认 20）、missing、question。
-4. update 时 draft 必须是修改后的完整配置，只改用户明确提到的字段；taskId 必须来自任务列表。
+3. plan 模式的 draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、goal（自然语言监控目标，说清核心关注信号与排除边界，可留空）、angles（2-4 个互补关注维度，可留空）、sources（zhihu_site/zhihu_global/arxiv/rss/tavily/exa）、freq{type,time}、freqDays（weekly 的星期数组，1-7）、timeWindowDays（默认 7）、maxPerSource（默认 20）、missing、question。
+4. update 时 draft 必须是修改后的完整配置，只改用户明确提到的字段；taskId 必须来自任务列表。未改动的 goal 与 angles 必须原样保留。
 5. 已生效的任务同样可以修改：用户要求改时间/频率/关键词/屏蔽词/信源时必须输出 action=update 的 plan，不要回答“无法修改/没有权限”。
 6. 结合“最近对话记录”和“当前阅读视角”理解省略表达：用户只说“把时间改成 0:15”“这次改成 0:30”时，根据上一轮提到的任务名、正在查看的任务 ID 和已生效任务列表定位 taskId，action 用 update。
 7. 只有在完全无法确定要改哪个任务（任务列表为空或存在多个同样可能的任务）时，才用 answer 追问任务名称；不要因为用户没重复任务名就放弃修改。
@@ -1217,6 +1225,21 @@ fn normalize_with(draft: &mut TaskDraft, providers: &[ProviderOption], filter_so
     draft.topics.retain(|t| !t.trim().is_empty());
     draft.keywords.retain(|k| !k.trim().is_empty());
     draft.blocks.retain(|b| !b.trim().is_empty());
+    // 监控目标：去首尾空白并限制长度，避免模型输出过长拖累后续规划与审校提示词
+    draft.goal = truncate(draft.goal.trim(), 300);
+    // 关注维度：逐项去空白、按顺序去重、最多保留 5 项
+    let mut angles: Vec<String> = Vec::new();
+    for angle in draft.angles.drain(..) {
+        let angle = angle.trim().to_string();
+        if angle.is_empty() || angles.iter().any(|existing| existing == &angle) {
+            continue;
+        }
+        angles.push(angle);
+        if angles.len() >= 5 {
+            break;
+        }
+    }
+    draft.angles = angles;
     draft.sources.retain(|s| {
         matches!(
             s.as_str(),
@@ -1514,6 +1537,8 @@ mod tests {
             topics: vec![],
             keywords: vec![],
             blocks: vec![],
+            goal: String::new(),
+            angles: vec![],
             sources: vec![],
             freq: DraftFrequency {
                 freq_type: "daily".to_string(),
@@ -1527,5 +1552,55 @@ mod tests {
         };
         normalize(&mut draft, &[]);
         assert_eq!(draft.freq.time, "00:15");
+    }
+
+    #[test]
+    fn legacy_task_draft_json_defaults_goal_and_angles() {
+        // 旧版本持久化的草稿 JSON 没有 goal / angles，必须能安全反序列化
+        let raw = r#"{"name":"老任务","topics":["AI"],"keywords":["大模型"],"blocks":[],"sources":["zhihu_global"],"freq":{"type":"daily","time":"08:30"},"timeWindowDays":7,"maxPerSource":20,"freqDays":[],"missing":[],"question":""}"#;
+        let draft: TaskDraft = serde_json::from_str(raw).unwrap();
+        assert_eq!(draft.goal, "");
+        assert!(draft.angles.is_empty());
+    }
+
+    #[test]
+    fn normalize_cleans_blank_and_duplicate_angles() {
+        let mut draft = TaskDraft {
+            name: "测试".to_string(),
+            topics: vec!["AI".to_string()],
+            keywords: vec!["大模型".to_string()],
+            blocks: vec![],
+            goal: "  盯住模型发布与基准测试信号，排除营销通稿  ".to_string(),
+            angles: vec![
+                " 产能 ".to_string(),
+                "".to_string(),
+                "产能".to_string(),
+                "   ".to_string(),
+                "价格".to_string(),
+                "技术".to_string(),
+                "供应链".to_string(),
+                "生态".to_string(),
+                "第六项".to_string(),
+            ],
+            sources: vec![],
+            freq: DraftFrequency {
+                freq_type: "daily".to_string(),
+                time: "08:30".to_string(),
+            },
+            time_window_days: 7,
+            max_per_source: 20,
+            freq_days: vec![],
+            missing: vec![],
+            question: String::new(),
+        };
+
+        normalize(&mut draft, &[]);
+
+        assert_eq!(draft.goal, "盯住模型发布与基准测试信号，排除营销通稿");
+        assert_eq!(
+            draft.angles,
+            vec!["产能", "价格", "技术", "供应链", "生态"],
+            "空白项应剔除、重复项应去重、最多保留 5 项"
+        );
     }
 }

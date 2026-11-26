@@ -126,6 +126,31 @@ fn days_json(days: &[i64]) -> String {
     serde_json::to_string(days).unwrap_or_else(|_| "[]".to_string())
 }
 
+/// 解析字符串 JSON 数组：列为 NULL 或历史脏数据时安全回退为空数组
+fn parse_string_list(text: &Option<String>) -> Vec<String> {
+    text.as_ref()
+        .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
+        .unwrap_or_default()
+}
+
+/// 落库前统一清洗监控规格：goal 去首尾空白并最多保留 300 字，
+/// angles 逐项去空白、保序去重并最多保留 5 项，确保前端编辑与大模型路径规范一致。
+fn clean_goal_angles(draft: &TaskDraft) -> (String, Vec<String>) {
+    let goal: String = draft.goal.trim().chars().take(300).collect();
+    let mut angles: Vec<String> = Vec::new();
+    for angle in &draft.angles {
+        let angle = angle.trim();
+        if angle.is_empty() || angles.iter().any(|existing| existing == angle) {
+            continue;
+        }
+        angles.push(angle.to_string());
+        if angles.len() >= 5 {
+            break;
+        }
+    }
+    (goal, angles)
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRow {
@@ -136,6 +161,8 @@ pub struct TaskRow {
     pub freq_time: String,
     pub freq_days: Vec<i64>,
     pub sources: Vec<String>,
+    pub goal: String,
+    pub angles: Vec<String>,
     pub next_run_at: Option<String>,
     pub created_at: String,
     pub time_window_days: i64,
@@ -145,16 +172,19 @@ pub struct TaskRow {
 /// 确认后的任务写库，返回完整记录。
 pub fn create(conn: &mut Connection, draft: &TaskDraft) -> rusqlite::Result<TaskRow> {
     let tx = conn.transaction()?;
+    let (goal, angles) = clean_goal_angles(draft);
 
     tx.execute(
-        "INSERT INTO tasks (name, status, freq_type, freq_time, freq_days, sources, time_window_days, max_per_source)
-         VALUES (?1, 'active', ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO tasks (name, status, freq_type, freq_time, freq_days, sources, goal, angles, time_window_days, max_per_source)
+         VALUES (?1, 'active', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             draft.name,
             draft.freq.freq_type,
             draft.freq.time,
             days_json(&draft.freq_days),
             serde_json::to_string(&draft.sources).unwrap_or_else(|_| "[]".to_string()),
+            goal,
+            serde_json::to_string(&angles).unwrap_or_else(|_| "[]".to_string()),
             draft.time_window_days,
             draft.max_per_source
         ],
@@ -200,7 +230,7 @@ pub fn create(conn: &mut Connection, draft: &TaskDraft) -> rusqlite::Result<Task
     }
 
     let row = conn.query_row(
-        "SELECT id, name, status, freq_type, freq_time, freq_days, sources, next_run_at,
+        "SELECT id, name, status, freq_type, freq_time, freq_days, sources, goal, angles, next_run_at,
                 created_at, time_window_days, max_per_source
            FROM tasks WHERE id = ?1",
         params![task_id],
@@ -212,7 +242,7 @@ pub fn create(conn: &mut Connection, draft: &TaskDraft) -> rusqlite::Result<Task
 
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<TaskRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, status, freq_type, freq_time, freq_days, sources, next_run_at,
+        "SELECT id, name, status, freq_type, freq_time, freq_days, sources, goal, angles, next_run_at,
                 created_at, time_window_days, max_per_source
            FROM tasks ORDER BY id DESC",
     )?;
@@ -229,7 +259,7 @@ pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
 pub fn load_draft(conn: &Connection, id: i64) -> rusqlite::Result<Option<TaskDraft>> {
     let base = conn
         .query_row(
-            "SELECT name, freq_type, freq_time, freq_days, sources, time_window_days, max_per_source
+            "SELECT name, freq_type, freq_time, freq_days, sources, goal, angles, time_window_days, max_per_source
                FROM tasks WHERE id = ?1",
             params![id],
             |row| {
@@ -239,15 +269,26 @@ pub fn load_draft(conn: &Connection, id: i64) -> rusqlite::Result<Option<TaskDra
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             },
         )
         .optional()?;
 
-    let Some((name, freq_type, freq_time, freq_days_text, sources_text, window_days, max_per_source)) =
-        base
+    let Some((
+        name,
+        freq_type,
+        freq_time,
+        freq_days_text,
+        sources_text,
+        goal,
+        angles_text,
+        window_days,
+        max_per_source,
+    )) = base
     else {
         return Ok(None);
     };
@@ -281,6 +322,8 @@ pub fn load_draft(conn: &Connection, id: i64) -> rusqlite::Result<Option<TaskDra
         topics,
         keywords,
         blocks,
+        goal,
+        angles: parse_string_list(&angles_text),
         sources,
         freq: DraftFrequency { freq_type, time: freq_time },
         time_window_days: window_days,
@@ -294,11 +337,13 @@ pub fn load_draft(conn: &Connection, id: i64) -> rusqlite::Result<Option<TaskDra
 /// 在原任务上更新配置，任务 id 保持不变。
 pub fn update(conn: &mut Connection, id: i64, draft: &TaskDraft) -> rusqlite::Result<TaskRow> {
     let tx = conn.transaction()?;
+    let (goal, angles) = clean_goal_angles(draft);
 
     let affected = tx.execute(
         "UPDATE tasks
             SET name = ?2, freq_type = ?3, freq_time = ?4, freq_days = ?5, sources = ?6,
-                time_window_days = ?7, max_per_source = ?8, updated_at = datetime('now')
+                goal = ?7, angles = ?8, time_window_days = ?9, max_per_source = ?10,
+                updated_at = datetime('now')
           WHERE id = ?1",
         params![
             id,
@@ -307,6 +352,8 @@ pub fn update(conn: &mut Connection, id: i64, draft: &TaskDraft) -> rusqlite::Re
             draft.freq.time,
             days_json(&draft.freq_days),
             serde_json::to_string(&draft.sources).unwrap_or_else(|_| "[]".to_string()),
+            goal,
+            serde_json::to_string(&angles).unwrap_or_else(|_| "[]".to_string()),
             draft.time_window_days,
             draft.max_per_source
         ],
@@ -343,7 +390,7 @@ pub fn update(conn: &mut Connection, id: i64, draft: &TaskDraft) -> rusqlite::Re
     )?;
 
     conn.query_row(
-        "SELECT id, name, status, freq_type, freq_time, freq_days, sources, next_run_at,
+        "SELECT id, name, status, freq_type, freq_time, freq_days, sources, goal, angles, next_run_at,
                 created_at, time_window_days, max_per_source
            FROM tasks WHERE id = ?1",
         params![id],
@@ -386,7 +433,7 @@ pub fn toggle_status(conn: &Connection, id: i64) -> rusqlite::Result<Option<Task
     )?;
 
     conn.query_row(
-        "SELECT id, name, status, freq_type, freq_time, freq_days, sources, next_run_at,
+        "SELECT id, name, status, freq_type, freq_time, freq_days, sources, goal, angles, next_run_at,
                 created_at, time_window_days, max_per_source
            FROM tasks WHERE id = ?1",
         params![id],
@@ -436,6 +483,8 @@ pub struct TaskConfig {
     pub topics: Vec<String>,
     pub keywords: Vec<String>,
     pub blocks: Vec<String>,
+    pub goal: String,
+    pub angles: Vec<String>,
     pub sources: Vec<String>,
     pub window_days: i64,
     pub max_per_source: u32,
@@ -469,6 +518,8 @@ pub fn load_config(conn: &Connection, id: i64) -> rusqlite::Result<Option<TaskCo
         topics: draft.topics,
         keywords: draft.keywords,
         blocks: draft.blocks,
+        goal: draft.goal,
+        angles: draft.angles,
         sources: draft.sources,
         window_days,
         max_per_source: max_per_source.max(1) as u32,
@@ -527,6 +578,8 @@ fn insert_children(tx: &rusqlite::Transaction<'_>, task_id: i64, draft: &TaskDra
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
     let freq_days_text: Option<String> = row.get(5)?;
     let sources_text: Option<String> = row.get(6)?;
+    let goal: String = row.get(7)?;
+    let angles_text: Option<String> = row.get(8)?;
     let sources: Vec<String> = sources_text
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
@@ -539,10 +592,12 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         freq_time: row.get(4)?,
         freq_days: parse_days(&freq_days_text),
         sources,
-        next_run_at: row.get(7)?,
-        created_at: row.get(8)?,
-        time_window_days: row.get(9)?,
-        max_per_source: row.get(10)?,
+        goal,
+        angles: parse_string_list(&angles_text),
+        next_run_at: row.get(9)?,
+        created_at: row.get(10)?,
+        time_window_days: row.get(11)?,
+        max_per_source: row.get(12)?,
     })
 }
 
@@ -672,6 +727,8 @@ mod tests {
             topics: vec!["测试".to_string()],
             keywords: vec!["AI".to_string()],
             blocks: Vec::new(),
+            goal: String::new(),
+            angles: Vec::new(),
             sources: vec!["zhihu_global".to_string()],
             freq: DraftFrequency {
                 freq_type: freq_type.to_string(),
@@ -709,5 +766,64 @@ mod tests {
         .unwrap();
         let resumed = update(&mut conn, created.id, &draft("daily", "09:00")).unwrap();
         assert!(resumed.next_run_at.is_some(), "恢复后应重新计算下次执行时间");
+    }
+
+    #[test]
+    fn goal_and_angles_survive_create_load_update() {
+        let mut conn = memory_db();
+        let mut source = draft("daily", "09:00");
+        source.goal = "  盯住 HBM 与 DDR5 的价格和扩产信号，排除纯营销通稿  ".to_string();
+        source.angles = vec![
+            "产能与扩产".to_string(),
+            "价格趋势".to_string(),
+            "技术路线".to_string(),
+        ];
+
+        let created = create(&mut conn, &source).unwrap();
+        assert_eq!(created.goal, "盯住 HBM 与 DDR5 的价格和扩产信号，排除纯营销通稿");
+        assert_eq!(
+            created.angles,
+            vec!["产能与扩产", "价格趋势", "技术路线"]
+        );
+
+        let loaded = load_draft(&conn, created.id).unwrap().unwrap();
+        assert_eq!(loaded.goal, created.goal);
+        assert_eq!(loaded.angles, created.angles);
+
+        let config = load_config(&conn, created.id).unwrap().unwrap();
+        assert_eq!(config.goal, created.goal);
+        assert_eq!(config.angles, created.angles);
+
+        let mut changed = loaded;
+        changed.goal = "转向关注先进封装与 CoWoS 供应链".to_string();
+        changed.angles = vec!["先进封装".to_string(), "供应链".to_string()];
+        let updated = update(&mut conn, created.id, &changed).unwrap();
+        assert_eq!(updated.goal, "转向关注先进封装与 CoWoS 供应链");
+        assert_eq!(updated.angles, vec!["先进封装", "供应链"]);
+
+        let reloaded = load_draft(&conn, created.id).unwrap().unwrap();
+        assert_eq!(reloaded.goal, updated.goal);
+        assert_eq!(reloaded.angles, updated.angles);
+    }
+
+    #[test]
+    fn legacy_null_angles_reads_as_empty() {
+        let conn = memory_db();
+        conn.execute(
+            "INSERT INTO tasks (name, freq_type, freq_time, angles) VALUES ('老任务', 'daily', '09:00', NULL)",
+            [],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+
+        let loaded = load_draft(&conn, id).unwrap().unwrap();
+        assert_eq!(loaded.goal, "", "老任务 goal 应兼容为空字符串");
+        assert!(loaded.angles.is_empty(), "angles 为 NULL 时应安全回退为空数组");
+
+        let config = load_config(&conn, id).unwrap().unwrap();
+        assert!(config.angles.is_empty());
+
+        let rows = list(&conn).unwrap();
+        assert!(rows[0].angles.is_empty());
     }
 }

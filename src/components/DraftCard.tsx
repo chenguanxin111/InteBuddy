@@ -50,6 +50,19 @@ export default function DraftCard({
         {` · 时间窗 ${draft.timeWindowDays} 天 · 每源 ${draft.maxPerSource} 条`}
       </div>
 
+      {draft.goal?.trim() ? (
+        <p className="taskcard-goal">{draft.goal.trim()}</p>
+      ) : null}
+      {draft.angles && draft.angles.length ? (
+        <div className="taskcard-angles">
+          {draft.angles.map((angle) => (
+            <span className="badge soft" key={angle}>
+              {angle}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
       {!locked ? (
         <button className="link" onClick={onToggle}>
           {expanded ? "收起字段" : "查看 / 编辑字段"}

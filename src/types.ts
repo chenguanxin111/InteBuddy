@@ -149,6 +149,10 @@ export type TaskRow = {
   freqTime: string;
   freqDays: number[];
   sources: string[];
+  /** 自然语言监控目标：核心关注信号与排除边界 */
+  goal?: string;
+  /** 2-4 个互补的关注维度 */
+  angles?: string[];
   nextRunAt: string | null;
   createdAt: string;
   timeWindowDays: number;
@@ -160,6 +164,10 @@ export type Draft = {
   topics: string[];
   keywords: string[];
   blocks: string[];
+  /** 自然语言监控目标：核心关注信号与排除边界 */
+  goal?: string;
+  /** 2-4 个互补的关注维度 */
+  angles?: string[];
   sources: string[];
   freq: { type: string; time: string };
   freqDays: number[];

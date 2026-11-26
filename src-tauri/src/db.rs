@@ -34,6 +34,12 @@ pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
     let _ = conn.execute("ALTER TABLE preferences ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE preferences ADD COLUMN paused INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE feedbacks ADD COLUMN task_id INTEGER", []);
+    // 3.2A：结构化监控规格（自然语言目标 + 关注维度），老库平滑升级，已存在时忽略错误
+    let _ = conn.execute(
+        "ALTER TABLE tasks ADD COLUMN goal TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute("ALTER TABLE tasks ADD COLUMN angles TEXT", []);
 
     crate::logging::info(&format!("数据库就绪: {}", path.display()));
     Ok(conn)

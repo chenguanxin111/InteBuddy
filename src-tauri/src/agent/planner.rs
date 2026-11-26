@@ -409,6 +409,8 @@ mod tests {
                 "open source model".to_string(),
             ],
             blocks: Vec::new(),
+            goal: String::new(),
+            angles: Vec::new(),
             sources: vec!["tavily".to_string(), "arxiv".to_string()],
             window_days: 7,
             max_per_source: 20,

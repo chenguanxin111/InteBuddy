@@ -440,6 +440,13 @@ fn build_system_prompt(
          4. 严禁编造事实；工具和上下文都没有的信息，必须明确说明未提供。\n\
          5. 涉及横向对比、多条数据罗列时，使用标准 Markdown 表格（表头 + |---| 分隔行）。\n\
          6. 严禁在未调用修改工具时声称“已修改数据库 / 已修改任务 / 已保存 / 已暂停”。\n\n\
+         【新建任务的自适应澄清（仅限新建任务）】\n\
+         1. 用户要新建监控任务，但描述较宽泛、尚未明确核心关注视角、信息深度或排除范围时（例如只说“想关注存储芯片”“新建一个 AI 大模型任务”），严禁在首轮直接调用 propose_task_change；应先做 1-2 轮简洁的结构化追问。\n\
+         2. 每轮追问最多 2-3 个高信息量问题，每个问题给出 2-3 个具体可选项以降低用户输入成本，并在末尾说明「也可以直接回复按默认创建」来跳过追问。\n\
+         3. 追问重点围绕三方面：核心关注的子维度（用于形成 angles）；希望捕捉的高价值信号与想过滤的噪音类型（用于形成 goal 与 blocks）；期望的推送频率或信源倾向。\n\
+         4. 出现以下任一情况时不再追问，立即调用 propose_task_change 生成完整任务确认卡：用户在首轮已清晰给出关注维度与筛选偏好；用户已经回答了澄清问题；用户明确要求按默认直接创建；本次是修改已有任务。\n\
+         5. 修改类请求（改时间、频率、增删关键词或屏蔽词）一律直接生成 update 确认卡，严禁插入任何澄清追问。\n\
+         6. 澄清阶段只做正常提问，严禁声称已生成确认卡；只有真实调用 propose_task_change 之后，才能提示用户点击确认卡生效。\n\n\
          当前个人画像（更新画像时必须在此基础上增补，严禁整体清空原内容）：\n{profile}\n\n\
          当前系统已启用可用的情报源（propose_task_change 的 sources 只能从这些里选）：\n{sources}\n\n\
          现有监控任务清单（用户提到任务时按这里的精确 id 取 task_id，不要猜）：\n{task_catalog}\n\n\
@@ -474,7 +481,15 @@ fn load_task_catalog(db: &Arc<Mutex<Connection>>) -> String {
                 .as_ref()
                 .map(|draft| draft.sources.clone())
                 .unwrap_or_default();
-            format!(
+            let goal = draft
+                .as_ref()
+                .map(|draft| draft.goal.trim().to_string())
+                .unwrap_or_default();
+            let angles = draft
+                .as_ref()
+                .map(|draft| draft.angles.clone())
+                .unwrap_or_default();
+            let mut line = format!(
                 "- id={} | {} | status={} | {} {} | 关键词: {} | 屏蔽: {} | 信源: {}",
                 row.id,
                 row.name,
@@ -496,7 +511,14 @@ fn load_task_catalog(db: &Arc<Mutex<Connection>>) -> String {
                 } else {
                     sources.join("、")
                 },
-            )
+            );
+            if !goal.is_empty() {
+                line.push_str(&format!("\n  目标: {}", clip(&goal, 80)));
+            }
+            if !angles.is_empty() {
+                line.push_str(&format!("\n  维度: {}", angles.join("、")));
+            }
+            line
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -754,7 +776,7 @@ pub fn tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "propose_task_change",
-                "description": "生成新建或修改监控任务的确认卡片。严禁直接写库。修改时只传需要改的字段，未传字段保留原任务配置；用户只说改时间时只传 freq_time。",
+                "description": "生成新建或修改监控任务的确认卡片。严禁直接写库。修改时只传需要改的字段，未传字段（含 goal、angles）保留原任务配置；用户只说改时间时只传 freq_time。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -764,6 +786,8 @@ pub fn tools_schema() -> Value {
                         "topics": { "type": "array", "items": { "type": "string" }, "description": "主题数组，1-3 个" },
                         "keywords": { "type": "array", "items": { "type": "string" }, "description": "检索词数组，5-8 个，含同义词与英文写法" },
                         "blocks": { "type": "array", "items": { "type": "string" }, "description": "屏蔽词数组" },
+                        "goal": { "type": "string", "description": "可选：自然语言监控目标，说清核心关注信号与排除边界，不超过 300 字" },
+                        "angles": { "type": "array", "items": { "type": "string" }, "description": "可选：2-4 个互补的关注维度/子方向" },
                         "sources": {
                             "type": "array",
                             "items": { "type": "string", "enum": ["zhihu_site", "zhihu_global", "arxiv", "rss", "tavily", "exa"] }
@@ -1337,6 +1361,8 @@ fn tool_propose_task_change(
                 topics: Vec::new(),
                 keywords: Vec::new(),
                 blocks: Vec::new(),
+                goal: String::new(),
+                angles: Vec::new(),
                 sources: Vec::new(),
                 freq: llm::DraftFrequency {
                     freq_type: "daily".to_string(),
@@ -1365,6 +1391,17 @@ fn tool_propose_task_change(
     }
     if let Some(value) = arg_str_vec(args, "blocks") {
         draft.blocks = value;
+    }
+    // goal / angles：只有本次显式传入才更新，未传保留原任务值
+    if let Some(value) = arg_str(args, "goal") {
+        draft.goal = value;
+    }
+    if let Some(value) = arg_str_vec(args, "angles") {
+        // update 时与 topics/keywords 一致：空数组视为未传，避免模型误传空数组清空原任务维度；
+        // 如需清空请到编辑弹窗手动操作。
+        if action != "update" || !value.is_empty() {
+            draft.angles = value;
+        }
     }
     if action == "update" {
         // 修改任务时若显式换了信源：只保留当前可用源；全部不可用时保留原信源并提示
@@ -1891,6 +1928,12 @@ mod tests {
         assert!(prompt.contains("zhihu_global（知乎全网）"));
         assert!(prompt.contains("今日总览 · 3 条情报"));
         assert!(prompt.contains("今天是"));
+        // 新建任务自适应澄清：宽泛描述先追问，修改类请求不得追问
+        assert!(prompt.contains("新建任务的自适应澄清"));
+        assert!(prompt.contains("1-2 轮"));
+        assert!(prompt.contains("按默认创建"));
+        assert!(prompt.contains("修改类请求"));
+        assert!(prompt.contains("严禁插入任何澄清追问"));
     }
 
     #[test]
@@ -2046,6 +2089,8 @@ mod tests {
                 topics: vec!["半导体".to_string()],
                 keywords: vec!["存储芯片".to_string(), "DRAM".to_string()],
                 blocks: vec!["政府通稿".to_string()],
+                goal: String::new(),
+                angles: Vec::new(),
                 sources: vec!["zhihu_global".to_string()],
                 freq: llm::DraftFrequency {
                     freq_type: "daily".to_string(),
@@ -2091,6 +2136,139 @@ mod tests {
         assert_eq!(payload["draft"]["blocks"], json!(["政府通稿"]));
         assert_eq!(payload["draft"]["sources"], json!(["zhihu_global"]));
         assert_eq!(payload["draft"]["timeWindowDays"], 7);
+    }
+
+    #[test]
+    fn propose_task_change_create_writes_goal_and_angles() {
+        let db = mem_db();
+        let mut proposals = Vec::new();
+        let result = tool_propose_task_change(
+            &db,
+            &json!({
+                "action": "create",
+                "name": "存储芯片动向",
+                "topics": ["半导体"],
+                "keywords": ["存储芯片", "DRAM", "HBM"],
+                "goal": "盯住 HBM 与 DDR5 价格与扩产信号，排除营销通稿",
+                "angles": ["产能与扩产", "价格趋势", "技术路线"],
+                "reply": "新建存储芯片监控任务"
+            }),
+            &mut proposals,
+            "req-goal",
+        )
+        .unwrap();
+
+        assert!(result.get("error").is_none(), "不应报错：{result}");
+        assert_eq!(proposals.len(), 1);
+        let draft = &proposals[0].payload["draft"];
+        assert_eq!(draft["goal"], "盯住 HBM 与 DDR5 价格与扩产信号，排除营销通稿");
+        assert_eq!(
+            draft["angles"],
+            json!(["产能与扩产", "价格趋势", "技术路线"])
+        );
+    }
+
+    #[test]
+    fn propose_task_change_update_only_freq_keeps_goal_and_angles() {
+        let db = mem_db();
+        let task_id = {
+            let mut conn = db.lock().unwrap();
+            let draft = llm::TaskDraft {
+                name: "存储芯片动向".to_string(),
+                topics: vec!["半导体".to_string()],
+                keywords: vec!["存储芯片".to_string()],
+                blocks: Vec::new(),
+                goal: "盯住 HBM 扩产信号与价格趋势".to_string(),
+                angles: vec!["产能".to_string(), "价格".to_string()],
+                sources: vec!["zhihu_global".to_string()],
+                freq: llm::DraftFrequency {
+                    freq_type: "daily".to_string(),
+                    time: "08:30".to_string(),
+                },
+                time_window_days: 7,
+                max_per_source: 20,
+                freq_days: Vec::new(),
+                missing: Vec::new(),
+                question: String::new(),
+            };
+            tasks::create(&mut conn, &draft).unwrap().id
+        };
+
+        let mut proposals = Vec::new();
+        let result = tool_propose_task_change(
+            &db,
+            &json!({
+                "action": "update",
+                "task_id": task_id,
+                "freq_time": "21:05",
+                "reply": "把推送时间改成 21:05"
+            }),
+            &mut proposals,
+            "req-keep-goal",
+        )
+        .unwrap();
+
+        assert!(result.get("error").is_none(), "不应报错：{result}");
+        let draft = &proposals[0].payload["draft"];
+        assert_eq!(draft["freq"]["time"], "21:05");
+        assert_eq!(
+            draft["goal"], "盯住 HBM 扩产信号与价格趋势",
+            "只改时间时必须保留原 goal"
+        );
+        assert_eq!(
+            draft["angles"],
+            json!(["产能", "价格"]),
+            "只改时间时必须保留原 angles"
+        );
+    }
+
+    #[test]
+    fn propose_task_change_update_ignores_empty_angles() {
+        let db = mem_db();
+        let task_id = {
+            let mut conn = db.lock().unwrap();
+            let draft = llm::TaskDraft {
+                name: "存储芯片动向".to_string(),
+                topics: vec!["半导体".to_string()],
+                keywords: vec!["存储芯片".to_string()],
+                blocks: Vec::new(),
+                goal: "盯住 HBM 扩产信号与价格趋势".to_string(),
+                angles: vec!["产能".to_string(), "价格".to_string()],
+                sources: vec!["zhihu_global".to_string()],
+                freq: llm::DraftFrequency {
+                    freq_type: "daily".to_string(),
+                    time: "08:30".to_string(),
+                },
+                time_window_days: 7,
+                max_per_source: 20,
+                freq_days: Vec::new(),
+                missing: Vec::new(),
+                question: String::new(),
+            };
+            tasks::create(&mut conn, &draft).unwrap().id
+        };
+
+        let mut proposals = Vec::new();
+        let result = tool_propose_task_change(
+            &db,
+            &json!({
+                "action": "update",
+                "task_id": task_id,
+                "angles": [],
+                "reply": "小幅调整任务"
+            }),
+            &mut proposals,
+            "req-empty-angles",
+        )
+        .unwrap();
+
+        assert!(result.get("error").is_none(), "不应报错：{result}");
+        let draft = &proposals[0].payload["draft"];
+        assert_eq!(
+            draft["angles"],
+            json!(["产能", "价格"]),
+            "update 误传空数组时不得清空原任务关注维度"
+        );
     }
 
     #[test]
@@ -2196,6 +2374,8 @@ mod tests {
             topics: vec!["半导体".to_string()],
             keywords: vec!["存储芯片".to_string()],
             blocks,
+            goal: String::new(),
+            angles: Vec::new(),
             sources: vec!["zhihu_global".to_string()],
             freq: llm::DraftFrequency {
                 freq_type: "weekly".to_string(),

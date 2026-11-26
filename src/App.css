@@ -1436,6 +1436,38 @@ body.chat-resizing {
   color: #6f6a61;
 }
 
+.taskcard-goal {
+  margin: 7px 0 0;
+  font-size: 12px;
+  line-height: 1.65;
+  color: #4c4841;
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.taskcard-angles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.badge.soft {
+  background: #f6f5f2;
+  color: #5f5b55;
+  border: 1px solid #e6e3dd;
+}
+
+.field-hint {
+  display: block;
+  margin-top: 5px;
+  font-size: 11.5px;
+  color: #8a8479;
+}
+
 .link {
   padding: 6px 0;
   border: none;
@@ -1620,7 +1652,8 @@ body.chat-resizing {
 .modal select,
 .modal textarea,
 .taskcard-body input,
-.taskcard-body select {
+.taskcard-body select,
+.taskcard-body textarea {
   width: 100%;
   padding: 8px 12px;
   border: 1px solid #e4dfd4;
@@ -1631,11 +1664,18 @@ body.chat-resizing {
   color: #1b1a17;
 }
 
+.modal textarea,
+.taskcard-body textarea {
+  line-height: 1.65;
+  resize: vertical;
+}
+
 .search input:focus,
 .modal input:focus,
 .modal textarea:focus,
 .taskcard-body input:focus,
-.taskcard-body select:focus {
+.taskcard-body select:focus,
+.taskcard-body textarea:focus {
   outline: 2px solid #cdded6;
   border-color: #2d5c4d;
 }

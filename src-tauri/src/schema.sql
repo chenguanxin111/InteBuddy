@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   time_window_days  INTEGER NOT NULL DEFAULT 7,
   max_per_source    INTEGER NOT NULL DEFAULT 20,
   sources           TEXT,
+  goal              TEXT NOT NULL DEFAULT '',          -- 自然语言监控目标：核心关注信号与排除边界
+  angles            TEXT,                              -- JSON 数组：2-4 个互补关注维度/子方向
   last_run_at       TEXT,
   next_run_at       TEXT,
   created_at        TEXT NOT NULL DEFAULT (datetime('now')),

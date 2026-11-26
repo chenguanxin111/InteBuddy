@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { Draft, ProviderMeta } from "../types";
 import { splitTerms } from "../types";
 
@@ -11,6 +12,26 @@ const WEEKDAYS = [
   { value: 7, label: "周日" },
 ];
 
+/**
+ * 关注维度专用切分：只按中英文逗号、顿号和中英文分号切分，
+ * 保留词组内部空格（如 “HBM4 良率”“AI Agent 框架”），再逐项去空白并保序去重。
+ */
+function parseAngles(value: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of value.split(/[,，、;；]/)) {
+    const angle = part.trim();
+    if (!angle || seen.has(angle)) continue;
+    seen.add(angle);
+    result.push(angle);
+  }
+  return result;
+}
+
+function sameAngles(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
 type Props = {
   draft: Draft;
   onChange: (patch: Partial<Draft>) => void;
@@ -18,6 +39,18 @@ type Props = {
 };
 
 export default function DraftEditor({ draft, onChange, providers }: Props) {
+  // 关注维度用本地文本态承接输入：避免末尾分隔符被立即吞掉，也避免空格被误当分隔符拆词
+  const [anglesText, setAnglesText] = useState((draft.angles ?? []).join("、"));
+
+  // 外部 angles 与当前解析结果不一致时才回填本地文本，
+  // 既能在任务编辑弹窗切换任务时同步，也不会打断用户正在输入的末尾分隔符。
+  useEffect(() => {
+    const incoming = draft.angles ?? [];
+    if (!sameAngles(parseAngles(anglesText), incoming)) {
+      setAnglesText(incoming.join("、"));
+    }
+  }, [draft.angles, anglesText]);
+
   const enabledProviders = providers.filter((provider) => provider.enabled);
   // 已勾选但后来被停用的信源也要显示出来，允许用户取消勾选
   const disabledSelected =
@@ -47,6 +80,32 @@ export default function DraftEditor({ draft, onChange, providers }: Props) {
       <label>
         任务名称
         <input value={draft.name} onChange={(e) => onChange({ name: e.currentTarget.value })} />
+      </label>
+
+      <label>
+        监控目标（自然语言，可编辑）
+        <textarea
+          rows={2}
+          value={draft.goal ?? ""}
+          placeholder="例如：盯住 HBM / DDR5 的价格与扩产信号，排除纯营销通稿"
+          onChange={(e) => onChange({ goal: e.currentTarget.value })}
+        />
+        <span className="hint field-hint">
+          会直接指导后续检索规划与语义审校，可留空。
+        </span>
+      </label>
+
+      <label>
+        关注维度（逗号或顿号分隔，可留空）
+        <input
+          value={anglesText}
+          placeholder="例如：产能与扩产、价格趋势、技术路线"
+          onChange={(e) => {
+            const text = e.currentTarget.value;
+            setAnglesText(text);
+            onChange({ angles: parseAngles(text) });
+          }}
+        />
       </label>
 
       <div className="field">
