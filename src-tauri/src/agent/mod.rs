@@ -70,13 +70,13 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    /// 传给简报生成接口的摘要：原文摘要 + 补抓正文片段（最多 400 字）
+    /// 传给简报生成接口的摘要：原文摘要 + 补抓正文片段（最多 1200 字）
     pub fn brief_snippet(&self) -> String {
         match &self.enriched_text {
             Some(text) if !text.trim().is_empty() => {
                 let chars: Vec<char> = text.chars().collect();
-                let fragment: String = if chars.len() > 400 {
-                    chars[..400].iter().collect()
+                let fragment: String = if chars.len() > 1200 {
+                    chars[..1200].iter().collect()
                 } else {
                     text.clone()
                 };
@@ -84,5 +84,39 @@ impl Candidate {
             }
             _ => self.item.snippet.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate_with_enriched(text: String) -> Candidate {
+        Candidate {
+            item: NewItem {
+                source: "tavily".to_string(),
+                external_id: String::new(),
+                title: "标题".to_string(),
+                url: "https://example.com/1".to_string(),
+                url_norm: "https://example.com/1".to_string(),
+                title_fp: "fp".to_string(),
+                author: String::new(),
+                published_at: "2026-11-22T08:00:00Z".to_string(),
+                snippet: "摘要".to_string(),
+            },
+            id: 1,
+            score: 0.5,
+            detail: serde_json::json!({}),
+            enriched_text: Some(text),
+        }
+    }
+
+    #[test]
+    fn brief_snippet_keeps_up_to_1200_chars_of_enriched_text() {
+        let body = "关键数据与结论。".repeat(300);
+        let candidate = candidate_with_enriched(body);
+        let snippet = candidate.brief_snippet();
+        let enriched = snippet.split("补抓正文：").nth(1).unwrap_or("");
+        assert_eq!(enriched.chars().count(), 1200, "补抓正文最多保留 1200 字");
     }
 }

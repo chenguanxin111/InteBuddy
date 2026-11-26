@@ -57,6 +57,25 @@ where
     })
 }
 
+fn de_vec_string<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|x| match x {
+                serde_json::Value::String(s) => Some(s),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
+        serde_json::Value::String(s) if !s.trim().is_empty() => vec![s],
+        _ => Vec::new(),
+    })
+}
+
 fn de_bool<'de, D>(d: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
@@ -131,10 +150,19 @@ pub struct RerankDecision {
     pub rejected: Vec<RejectedItem>,
     #[serde(default, deserialize_with = "de_selected")]
     pub selected: Vec<SelectedItem>,
+    /// 任务 angles 中当前候选中 0 命中或缺乏一手实质信息的维度
+    #[serde(default, deserialize_with = "de_vec_string")]
+    pub missing_angles: Vec<String>,
+    /// 定向补搜查询（换维度补搜 / 重大事件追一手）
+    #[serde(default, deserialize_with = "de_reflection_queries")]
+    pub follow_up_queries: Vec<ReflectionQuery>,
+    /// 点名需要抓原文精读的主条目 id
+    #[serde(default, deserialize_with = "de_vec_i64")]
+    pub deep_read_ids: Vec<i64>,
 }
 
 /// 重排最终结果：selected 带合并后的 score_detail，filtered 为需写入 run_items 的 (id, 原因)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RerankOutcome {
     pub selected: Vec<Candidate>,
     pub filtered: Vec<(i64, String)>,
@@ -142,6 +170,12 @@ pub struct RerankOutcome {
     pub degraded: bool,
     /// 降级具体原因（服务调用失败/JSON 解析失败/校验未通过），用于日志与前端进度展示
     pub degrade_reason: Option<String>,
+    /// 缺口诊断：当前候选中缺失的任务关注维度
+    pub missing_angles: Vec<String>,
+    /// 模型给出的定向补搜查询
+    pub follow_up_queries: Vec<ReflectionQuery>,
+    /// 需要抓原文精读的 selected 主条目 id
+    pub deep_read_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -180,7 +214,7 @@ where
 
 const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入是一个情报任务、生效偏好和一批候选条目（JSON，含 id/title/snippet/source/publishedAt，部分条目带 webFetched=true 表示已抓取原文核验）。
 只输出 JSON：
-{"rejected":[{"id":123,"reason":"一句简洁中文淘汰原因"}],"selected":[{"id":456,"eventGroup":"事件归组名","mergedIds":[789],"recommendReason":"一句给用户看的中文推荐理由","isExploration":false}]}
+{"rejected":[{"id":123,"reason":"一句简洁中文淘汰原因"}],"selected":[{"id":456,"eventGroup":"事件归组名","mergedIds":[789],"recommendReason":"一句给用户看的中文推荐理由","isExploration":false}],"missingAngles":["缺失的关注维度"],"followUpQueries":[{"providerId":"tavily","query":"定向补搜词","reason":"为什么补搜"}],"deepReadIds":[456]}
 
 规则：
 1. selected 按价值与相关性从高到低排序，最多 8 条；id 必须来自输入候选，禁止编造。
@@ -193,17 +227,23 @@ const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入�
 8. 偏好、readingStyle 与 redlines 只用于提升信息密度、过滤低质噪音，绝不能借此收窄话题范围。
 9. 【反茧房豁免】若某条是该领域真正重大的行业突破、关键发布或高价值反共识观点，即使触及 preferences 中的弱负偏好（权重绝对值小于 0.15），也应豁免保留，不得仅以“命中少推”为由淘汰。
 10. 【破茧探索位】当输入允许探索位时，8 条入选里尽量保留 1 条高质量、跨子领域或不同立场的破茧延伸阅读，把 isExploration 设为 true，并在 recommendReason 中说明它的拓展视角价值（如“补充了对立观点”“提供了跨领域迁移视角”）。
-11. 严禁编造日期、数字、链接；只输出 JSON，不要解释或代码块标记。"#;
+11. missingAngles：对照输入 angles，指出哪些关注维度在候选中 0 命中或只有二手泛泛信息、缺乏一手实质内容；没有缺失就给空数组。
+12. followUpQueries：最多 3 条定向补搜查询，只用于两类场景——针对 missingAngles 换维度或换源补搜；或首轮发现的重大事件目前只有二手快讯，需精准追搜官方发布或一手数据。providerId 必须来自输入 providers，query 不得为空；没有必要时给空数组。
+13. deepReadIds：从本次 selected 主条目里点名最多 5 条"标题重要或涉及核心数据，但当前摘要偏短 / 截断 / 缺关键细节"的条目 id，供后续撰稿前抓原文精读；不要点名 arxiv 条目。
+14. 严禁编造日期、数字、链接；只输出 JSON，不要解释或代码块标记。"#;
 
-const REFLECT_PROMPT: &str = r#"你是 InteBuddy 的检索策略反思器。某情报任务首轮检索后有效条目偏少或大多重复。请换角度或放宽维度，给出 1 到 2 条新的检索词建议。
+const REFLECT_PROMPT: &str = r#"你是 InteBuddy 的检索策略反思器。某情报任务首轮检索后有效条目偏少、缺少某些关注维度，或重大事件只有二手快讯。请给出最多 3 条定向补充查询。
 只输出 JSON：
 {"queries":[{"providerId":"tavily","query":"新检索词","reason":"一句中文说明为何换这个角度"}]}
 
 规则：
-1. 最多 2 条，providerId 必须来自输入可用源 id。
+1. 最多 3 条，providerId 必须来自输入可用源 id，query 不得为空。
 2. 新 query 要与首轮已用查询明显不同（换说法、换子主题、放宽限定），不要原样重复。
-3. 中文源用中文词，arXiv 用英文词。
-4. 只输出 JSON，不要解释或代码块标记。"#;
+3. 优先对准 missingAngles（缺失的关注维度）换维度或换源补搜；若重大事件只有二手快讯，则定向追搜官方发布或一手数据。
+4. 中文源用中文词，arXiv 用英文词。
+5. 严禁为 blocks（屏蔽词）与 preferences 中【少推/避开】的主题生成任何检索词；也不要因为 userProfile 把跨领域任务掰偏。
+6. 参考 today 的当前日期设计时效表达，避免过时年份。
+7. 只输出 JSON，不要解释或代码块标记。"#;
 
 // ---------- JSON 容错解析 ----------
 
@@ -263,6 +303,7 @@ pub fn validate_decision(
     decision: RerankDecision,
     candidates: &[Candidate],
     exploration_enabled: bool,
+    available: &[PlannerProvider],
 ) -> RerankOutcome {
     let valid_ids: HashSet<i64> = candidates.iter().map(|c| c.id).collect();
     let by_id: std::collections::HashMap<i64, &Candidate> =
@@ -322,10 +363,18 @@ pub fn validate_decision(
             .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
             .unwrap_or_default();
         let mut clean_merged: Vec<i64> = Vec::new();
-        for mid in existing_merged
-            .into_iter()
-            .chain(item.merged_ids.iter().copied())
-        {
+        // 本地聚类已产出的 mergedIds 可信：次要条目可能已不在 candidates 中，
+        // 因此不做 valid_ids 校验，也不重复写入 filtered（已在 runner 聚类阶段记录）。
+        for mid in existing_merged {
+            if mid == item.id || selected_main_ids.contains(&mid) || !used_secondary.insert(mid) {
+                continue;
+            }
+            if !clean_merged.contains(&mid) {
+                clean_merged.push(mid);
+            }
+        }
+        // 模型本次新返回的 mergedIds 保持严格校验，并记为已合并的过滤项
+        for mid in item.merged_ids.iter().copied() {
             if mid == item.id
                 || !valid_ids.contains(&mid)
                 || selected_main_ids.contains(&mid)
@@ -383,11 +432,50 @@ pub fn validate_decision(
         crate::logging::warn(&format!("语义重排校验未通过：{}", degrade_reason.as_deref().unwrap_or("未知")));
     }
 
+    // 7) 缺口诊断与精读点名：followUpQueries 复用信源/arXiv 校验（上限 3 条），
+    //    deepReadIds 只保留本次有效 selected 主条目中的非 arXiv 网页条目。
+    let missing_angles: Vec<String> = decision
+        .missing_angles
+        .into_iter()
+        .map(|angle| angle.trim().to_string())
+        .filter(|angle| !angle.is_empty())
+        .collect();
+    let follow_up_queries = validate_supplementary_queries(
+        ReflectionPlan {
+            queries: decision.follow_up_queries,
+        },
+        available,
+        3,
+    );
+    let mut deep_read_ids: Vec<i64> = Vec::new();
+    for id in decision.deep_read_ids {
+        if deep_read_ids.len() >= 5 {
+            break;
+        }
+        if deep_read_ids.contains(&id) {
+            continue;
+        }
+        let Some(candidate) = selected.iter().find(|c| c.id == id) else {
+            continue;
+        };
+        if candidate.item.source == "arxiv" {
+            continue;
+        }
+        let url = candidate.item.url.trim().to_ascii_lowercase();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        deep_read_ids.push(id);
+    }
+
     RerankOutcome {
         selected,
         filtered,
         degraded,
         degrade_reason,
+        missing_angles,
+        follow_up_queries,
+        deep_read_ids,
     }
 }
 
@@ -429,10 +517,10 @@ pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool)
 
 // ---------- LLM 调用 ----------
 
-/// 语义重排只判断主题相关性，不需要全文：摘要最多 250 字 + 补抓正文最多 240 字，
-/// 单条候选总文本控制在 500 字以内，显著降低 token 与响应耗时。
-fn rerank_snippet(candidate: &Candidate) -> String {
-    let summary = truncate(candidate.item.snippet.trim(), 250);
+/// 语义重排只判断主题相关性，不需要全文：摘要默认最多 250 字 + 补抓正文最多 240 字，
+/// 单条候选总文本控制在 500 字以内；重试时摘要可压缩到 180 字。
+fn rerank_snippet(candidate: &Candidate, summary_limit: usize) -> String {
+    let summary = truncate(candidate.item.snippet.trim(), summary_limit);
     match candidate
         .enriched_text
         .as_deref()
@@ -444,7 +532,60 @@ fn rerank_snippet(candidate: &Candidate) -> String {
     }
 }
 
-/// 一次调用 DeepSeek 做批量审校重排；返回 (Outcome, 是否降级)
+#[allow(clippy::too_many_arguments)]
+async fn request_decision(
+    cfg: &LlmConfig,
+    system: &str,
+    task: &TaskConfig,
+    prefs_summary: &str,
+    reading_style: &str,
+    redlines: &str,
+    interests: &str,
+    available: &[PlannerProvider],
+    candidates: &[Candidate],
+    today: &str,
+    summary_limit: usize,
+) -> Result<RerankDecision, String> {
+    let payload = serde_json::json!(
+        candidates
+            .iter()
+            .map(|c| serde_json::json!({
+                "id": c.id,
+                "title": c.item.title,
+                "snippet": rerank_snippet(c, summary_limit),
+                "source": c.item.source,
+                "publishedAt": c.item.published_at,
+                "webFetched": c.detail.get("webFetched").cloned().unwrap_or(json!(false)),
+            }))
+            .collect::<Vec<_>>()
+    );
+    let providers_json: Vec<serde_json::Value> = available
+        .iter()
+        .map(|p| json!({ "id": p.id, "name": p.name, "languages": p.languages }))
+        .collect();
+    let user = serde_json::json!({
+        "taskName": task.name,
+        "goal": task.goal,
+        "angles": task.angles,
+        "topics": task.topics,
+        "blocks": task.blocks,
+        "today": today,
+        "preferences": prefs_summary,
+        "readingStyle": reading_style,
+        "redlines": redlines,
+        "interests": interests,
+        "providers": providers_json,
+        "candidates": payload,
+    })
+    .to_string();
+
+    let content = llm::json_completion(cfg, system, &user).await?;
+    parse_decision(&content)
+}
+
+/// 一次调用 DeepSeek 做批量审校重排；返回 (Outcome, 是否降级)。
+/// 首次网络/解析失败且候选超过 12 条时，自动缩减为前 12 条 + 摘要 180 字重试 1 次。
+#[allow(clippy::too_many_arguments)]
 pub async fn rerank_candidates(
     cfg: &LlmConfig,
     task: &TaskConfig,
@@ -454,41 +595,15 @@ pub async fn rerank_candidates(
     interests: &str,
     candidates: &[Candidate],
     exploration_enabled: bool,
+    today: &str,
+    available: &[PlannerProvider],
 ) -> (RerankOutcome, bool) {
-    let payload = serde_json::json!(
-        candidates
-            .iter()
-            .map(|c| serde_json::json!({
-                "id": c.id,
-                "title": c.item.title,
-                "snippet": rerank_snippet(c),
-                "source": c.item.source,
-                "publishedAt": c.item.published_at,
-                "webFetched": c.detail.get("webFetched").cloned().unwrap_or(json!(false)),
-            }))
-            .collect::<Vec<_>>()
-    );
     let exploration_hint = if exploration_enabled {
         ""
     } else {
         "\n额外要求：本次禁止设置探索位，所有 selected 的 isExploration 必须为 false。"
     };
-    let system = format!(
-        "{}{}",
-        RERANK_PROMPT,
-        exploration_hint
-    );
-    let user = serde_json::json!({
-        "taskName": task.name,
-        "topics": task.topics,
-        "blocks": task.blocks,
-        "preferences": prefs_summary,
-        "readingStyle": reading_style,
-        "redlines": redlines,
-        "interests": interests,
-        "candidates": payload,
-    })
-    .to_string();
+    let system = format!("{}{}", RERANK_PROMPT, exploration_hint);
 
     // 降级时统一走这里：记全原因（服务调用失败 / JSON 解析失败 / 校验未通过），
     // 并把原因回传给调用方展示在进度条上，绝不静默吞掉。
@@ -500,42 +615,91 @@ pub async fn rerank_candidates(
                 filtered: Vec::new(),
                 degraded: true,
                 degrade_reason: Some(reason),
+                ..Default::default()
             },
             true,
         )
     };
 
-    match llm::json_completion(cfg, &system, &user).await {
-        Ok(content) => match parse_decision(&content) {
+    // 首次失败后统一用更短的摘要重试一次：超过 12 条时缩减为前 12 条，否则保留全部候选
+    let retry_batch: Vec<Candidate> = if candidates.len() > 12 {
+        candidates[..12].to_vec()
+    } else {
+        candidates.to_vec()
+    };
+
+    let mut decision_result = request_decision(
+        cfg,
+        &system,
+        task,
+        prefs_summary,
+        reading_style,
+        redlines,
+        interests,
+        available,
+        candidates,
+        today,
+        250,
+    )
+    .await;
+    let mut used: &[Candidate] = candidates;
+
+    if let Err(first_err) = &decision_result {
+        crate::logging::warn(&format!(
+            "语义重排首次失败，压缩摘要至 180 字后在 1 次重试内重试：{first_err}"
+        ));
+        match request_decision(
+            cfg,
+            &system,
+            task,
+            prefs_summary,
+            reading_style,
+            redlines,
+            interests,
+            available,
+            &retry_batch,
+            today,
+            180,
+        )
+        .await
+        {
             Ok(decision) => {
-                let mut outcome = validate_decision(decision, candidates, exploration_enabled);
-                if outcome.degraded {
-                    let reason = outcome.degrade_reason.clone().unwrap_or_else(|| "校验未通过".to_string());
-                    fallback(reason)
-                } else {
-                    // 记录模型返回的规模，便于核对是否按预期产出
-                    crate::logging::info(&format!(
-                        "语义重排成功：输入 {} 条候选，入选 {} 条，淘汰/合并 {} 条",
-                        candidates.len(), outcome.selected.len(), outcome.filtered.len()
-                    ));
-                    outcome.degrade_reason = None;
-                    (outcome, false)
-                }
+                decision_result = Ok(decision);
+                used = &retry_batch;
             }
-            Err(e) => {
-                // 打印模型原始输出的前 500 字，用于判断是 JSON 格式问题还是内容问题
-                crate::logging::warn(&format!(
-                    "语义重排失败：模型输出无法解析为 JSON - {e}；原始输出片段：{}",
-                    truncate(&content, 500)
-                ));
-                fallback(format!("模型输出 JSON 解析失败：{e}"))
+            Err(retry_err) => {
+                decision_result = Err(format!("首次失败：{first_err}；重试失败：{retry_err}"));
             }
-        },
-        Err(e) => {
-            // 这里区分服务不可用（网络/超时/HTTP 错误/API Key）与模型内容问题
-            crate::logging::warn(&format!("语义重排失败：模型服务调用异常 - {e}"));
-            fallback(format!("模型服务调用失败：{e}"))
         }
+    }
+
+    let decision = match decision_result {
+        Ok(decision) => decision,
+        Err(e) => {
+            crate::logging::warn(&format!("语义重排失败：模型调用或 JSON 解析异常 - {e}"));
+            return fallback(format!("模型调用或 JSON 解析失败：{e}"));
+        }
+    };
+
+    let mut outcome = validate_decision(decision, used, exploration_enabled, available);
+    if outcome.degraded {
+        let reason = outcome
+            .degrade_reason
+            .clone()
+            .unwrap_or_else(|| "校验未通过".to_string());
+        fallback(reason)
+    } else {
+        crate::logging::info(&format!(
+            "语义重排成功：输入 {} 条候选，入选 {} 条，淘汰/合并 {} 条，缺失维度 {}，追搜 {} 路，精读 {} 篇",
+            used.len(),
+            outcome.selected.len(),
+            outcome.filtered.len(),
+            outcome.missing_angles.len(),
+            outcome.follow_up_queries.len(),
+            outcome.deep_read_ids.len()
+        ));
+        outcome.degrade_reason = None;
+        (outcome, false)
     }
 }
 
@@ -549,13 +713,18 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-/// 反思补搜：调用模型给出 1-2 条新查询。失败返回 None（调用方跳过补搜）
+/// 反思补搜：结合缺口诊断生成最多 3 条定向补充查询。失败返回 None（调用方跳过补搜）
+#[allow(clippy::too_many_arguments)]
 pub async fn reflect_queries(
     cfg: &LlmConfig,
     task: &TaskConfig,
     first_queries: &[String],
     situation: &str,
     available: &[PlannerProvider],
+    prefs_summary: &str,
+    missing_angles: &[String],
+    rejected_summary: &str,
+    today: &str,
 ) -> Option<Vec<ReflectionQuery>> {
     if available.is_empty() {
         return None;
@@ -566,10 +735,17 @@ pub async fn reflect_queries(
         .collect();
     let user = serde_json::json!({
         "taskName": task.name,
+        "goal": task.goal,
+        "angles": task.angles,
         "topics": task.topics,
         "keywords": task.keywords,
+        "blocks": task.blocks,
+        "preferences": prefs_summary,
         "firstRoundQueries": first_queries,
         "situation": situation,
+        "missingAngles": missing_angles,
+        "rejectedSummary": rejected_summary,
+        "today": today,
         "providers": providers_json,
     })
     .to_string();
@@ -588,7 +764,7 @@ pub async fn reflect_queries(
             return None;
         }
     };
-    let queries = validate_reflection_queries(plan, available);
+    let queries = validate_supplementary_queries(plan, available, 3);
     if queries.is_empty() {
         crate::logging::warn("反思补搜：模型返回合法 JSON 但校验后没有任何有效查询（非法信源或 arXiv 清洗后为空）");
         None
@@ -603,10 +779,19 @@ pub fn validate_reflection_queries(
     plan: ReflectionPlan,
     available: &[PlannerProvider],
 ) -> Vec<ReflectionQuery> {
+    validate_supplementary_queries(plan, available, 2)
+}
+
+/// 补充查询通用校验：非法信源丢弃、空 query 丢弃、arXiv 只保留英文短语，最多 max 条。
+fn validate_supplementary_queries(
+    plan: ReflectionPlan,
+    available: &[PlannerProvider],
+    max: usize,
+) -> Vec<ReflectionQuery> {
     let allowed: HashSet<&str> = available.iter().map(|p| p.id.as_str()).collect();
     let mut queries: Vec<ReflectionQuery> = Vec::new();
     for mut q in plan.queries {
-        if queries.len() >= 2 {
+        if queries.len() >= max {
             break;
         }
         if !allowed.contains(q.provider_id.as_str()) || q.query.trim().is_empty() {
@@ -687,7 +872,7 @@ mod tests {
         let candidates = vec![sample_candidate(1), sample_candidate(2), sample_candidate(3)];
         let raw = r#"{"rejected":[{"id":2,"reason":"噪音"},{"id":999,"reason":"假id"}],"selected":[{"id":1,"recommendReason":"好"}]}"#;
         let d = parse_decision(raw).unwrap();
-        let out = validate_decision(d, &candidates, true);
+        let out = validate_decision(d, &candidates, true, &[]);
         assert_eq!(out.selected.len(), 1);
         assert_eq!(out.selected[0].id, 1);
         // id=2 既在 rejected 又不在 selected，应作为 filtered 保留；假 id 999 丢弃
@@ -701,7 +886,7 @@ mod tests {
         let candidates = vec![sample_candidate(1), sample_candidate(2)];
         let raw = r#"{"rejected":[{"id":999,"reason":"假"}],"selected":[{"id":888,"recommendReason":"假"}]}"#;
         let d = parse_decision(raw).unwrap();
-        let out = validate_decision(d, &candidates, true);
+        let out = validate_decision(d, &candidates, true, &[]);
         assert!(out.degraded);
         assert!(out.selected.is_empty());
     }
@@ -711,7 +896,7 @@ mod tests {
         let candidates = vec![sample_candidate(1), sample_candidate(2)];
         let raw = r#"{"rejected":[{"id":1,"reason":"跑题"},{"id":2,"reason":"低质"}],"selected":[]}"#;
         let d = parse_decision(raw).unwrap();
-        let out = validate_decision(d, &candidates, true);
+        let out = validate_decision(d, &candidates, true, &[]);
         assert!(!out.degraded, "全部 rejected 属正常过滤，不应降级");
         assert!(out.selected.is_empty());
         assert_eq!(out.filtered.len(), 2);
@@ -731,7 +916,7 @@ mod tests {
             {"id":4,"eventGroup":"E2","mergedIds":[2,3],"recommendReason":"r2"}
         ]}"#;
         let d = parse_decision(raw).unwrap();
-        let out = validate_decision(d, &candidates, true);
+        let out = validate_decision(d, &candidates, true, &[]);
         assert_eq!(out.selected.len(), 2);
         let e1 = out.selected.iter().find(|c| c.id == 1).unwrap();
         let merged = e1.detail["mergedIds"].as_array().unwrap();
@@ -760,7 +945,7 @@ mod tests {
             {"id":1,"eventGroup":"E","mergedIds":[3,2],"recommendReason":"r"}
         ]}"#;
         let d = parse_decision(raw).unwrap();
-        let out = validate_decision(d, &candidates, true);
+        let out = validate_decision(d, &candidates, true, &[]);
         assert_eq!(out.selected.len(), 1);
         let merged: Vec<i64> = out.selected[0].detail["mergedIds"]
             .as_array()
@@ -773,9 +958,91 @@ mod tests {
             vec![2, 3],
             "聚类 mergedIds 不得被清零，且需与模型结果按序去重合并"
         );
-        // 2、3 均应记录为已合并的过滤项
-        assert_eq!(out.filtered.len(), 2);
-        assert!(out.filtered.iter().all(|(_, reason)| reason == MERGED_REASON));
+        // 聚类已记录过 2，不再重复写入 filtered；只有模型新返回的 3 记为已合并
+        assert_eq!(out.filtered.len(), 1);
+        assert_eq!(out.filtered[0].0, 3);
+        assert_eq!(out.filtered[0].1, MERGED_REASON);
+    }
+
+    #[test]
+    fn validate_keeps_clustered_merged_id_missing_from_candidates() {
+        // 真实链路中聚类次要条目已被移出候选池，901 不在 candidates 里
+        let mut main = sample_candidate(1);
+        main.detail["mergedIds"] = json!([901]);
+        let candidates = vec![main, sample_candidate(2)];
+        let raw = r#"{"rejected":[],"selected":[{"id":1,"recommendReason":"r"}]}"#;
+        let d = parse_decision(raw).unwrap();
+        let out = validate_decision(d, &candidates, true, &[]);
+        assert_eq!(out.selected.len(), 1);
+        let merged: Vec<i64> = out.selected[0].detail["mergedIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect();
+        assert_eq!(merged, vec![901], "不在候选列表中的历史聚类 id 也必须保留");
+        assert!(
+            out.filtered.is_empty(),
+            "已有聚类 id 不应触发错误的 filtered 写入: {:?}",
+            out.filtered
+        );
+    }
+
+    #[test]
+    fn parse_decision_reads_new_fields_and_tolerates_legacy_json() {
+        let raw = r#"{"rejected":[],"selected":[{"id":1,"recommendReason":"r"}],
+            "missingAngles":["产能","价格"],"followUpQueries":[
+                {"providerId":"tavily","query":"追官方发布","reason":"一手数据"}
+            ],"deepReadIds":[1,"2"]}"#;
+        let d = parse_decision(raw).unwrap();
+        assert_eq!(d.missing_angles, vec!["产能", "价格"]);
+        assert_eq!(d.follow_up_queries.len(), 1);
+        assert_eq!(d.deep_read_ids, vec![1, 2]);
+
+        // 缺省新字段的旧格式 JSON 仍应零报错解析
+        let legacy = parse_decision(r#"{"rejected":[],"selected":[{"id":1}]}"#).unwrap();
+        assert!(legacy.missing_angles.is_empty());
+        assert!(legacy.follow_up_queries.is_empty());
+        assert!(legacy.deep_read_ids.is_empty());
+    }
+
+    #[test]
+    fn validate_filters_follow_up_queries_and_deep_read_ids() {
+        let mut candidates: Vec<Candidate> = (1..=8).map(sample_candidate).collect();
+        candidates[1].item.source = "arxiv".to_string(); // id=2 论文，不应精读
+        candidates[2].item.url = "not-a-url".to_string(); // id=3 非网页链接
+        let raw = r#"{"rejected":[],"selected":[
+            {"id":1,"recommendReason":"r"},{"id":2,"recommendReason":"r"},
+            {"id":3,"recommendReason":"r"},{"id":4,"recommendReason":"r"},
+            {"id":5,"recommendReason":"r"},{"id":6,"recommendReason":"r"},
+            {"id":7,"recommendReason":"r"},{"id":8,"recommendReason":"r"}
+        ],
+        "missingAngles":[" 产能 ","  ","价格"],
+        "followUpQueries":[
+            {"providerId":"tavily","query":"官方发布"},
+            {"providerId":"unknown","query":"非法源"},
+            {"providerId":"arxiv","query":"固态电池 量产"},
+            {"providerId":"arxiv","query":"large language model"},
+            {"providerId":"tavily","query":"第三条"},
+            {"providerId":"tavily","query":"第四条"}
+        ],
+        "deepReadIds":[2,3,4,4,99,1,5,6,7,8]}"#;
+        let d = parse_decision(raw).unwrap();
+        let out = validate_decision(d, &candidates, true, &sample_available());
+
+        assert_eq!(out.missing_angles, vec!["产能", "价格"]);
+        assert_eq!(out.follow_up_queries.len(), 3, "追搜查询最多 3 条");
+        assert_eq!(out.follow_up_queries[0].query, "官方发布");
+        assert!(
+            out.follow_up_queries[1].query.contains("large language model")
+                && !out.follow_up_queries[1].query.contains("固态电池"),
+            "arXiv 查询应只保留英文短语"
+        );
+        assert_eq!(
+            out.deep_read_ids,
+            vec![4, 1, 5, 6, 7],
+            "精读 id 需排除 arxiv/非网页/假 id/重复项并最多 5 条"
+        );
     }
 
     #[test]
@@ -783,7 +1050,7 @@ mod tests {
         let candidates = vec![sample_candidate(1)];
         let raw = r#"{"rejected":[],"selected":[{"id":1,"recommendReason":"r","isExploration":true}]}"#;
         let d = parse_decision(raw).unwrap();
-        let out = validate_decision(d, &candidates, false);
+        let out = validate_decision(d, &candidates, false, &[]);
         assert_eq!(out.selected[0].detail["isExploration"], json!(false));
         assert_eq!(out.selected[0].detail["exploration"], json!(false));
     }
@@ -793,7 +1060,7 @@ mod tests {
         let candidates = vec![sample_candidate(1)];
         let raw = r#"{"rejected":[],"selected":[{"id":1,"eventGroup":"E","recommendReason":"r"}]}"#;
         let d = parse_decision(raw).unwrap();
-        let out = validate_decision(d, &candidates, true);
+        let out = validate_decision(d, &candidates, true, &[]);
         let c = &out.selected[0];
         assert_eq!(c.detail["authority"], json!(0.75));
         assert_eq!(c.detail["titleHits"], json!(1));
@@ -827,14 +1094,14 @@ mod tests {
         // 模型返回空对象（字段名写错）→ selected/filtered 全空 → 降级
         let raw = r#"{"foo":"bar"}"#;
         let d = parse_decision(raw).unwrap();
-        let out = validate_decision(d, &candidates, true);
+        let out = validate_decision(d, &candidates, true, &[]);
         assert!(out.degraded, "候选非空但结果全空应判定降级");
         assert!(out.selected.is_empty());
 
         // 候选为空时不算故障
         let raw2 = r#"{"rejected":[],"selected":[]}"#;
         let d2 = parse_decision(raw2).unwrap();
-        let out2 = validate_decision(d2, &[], true);
+        let out2 = validate_decision(d2, &[], true, &[]);
         assert!(!out2.degraded, "候选为空时不算故障");
     }
 
@@ -847,7 +1114,7 @@ mod tests {
             .collect();
         let raw = format!(r#"{{"rejected":[],"selected":[{}]}}"#, sel.join(","));
         let d = parse_decision(&raw).unwrap();
-        let out = validate_decision(d, &candidates, true);
+        let out = validate_decision(d, &candidates, true, &[]);
         assert_eq!(out.selected.len(), 8, "selected 最多 8 条");
         let exploration_count = out
             .selected

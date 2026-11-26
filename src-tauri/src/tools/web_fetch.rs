@@ -69,7 +69,7 @@ pub async fn fetch_webpage(url: &str, max_chars: usize) -> Result<FetchedPage, S
 
     let html = String::from_utf8_lossy(&body).to_string();
     let title = extract_title(&html);
-    let text = truncate(&strip_html(&html), max_chars.max(200));
+    let text = extract_main_text(&html, max_chars.max(200));
 
     Ok(FetchedPage {
         title,
@@ -136,11 +136,34 @@ pub fn extract_title(html: &str) -> String {
     strip_html(&html[content_start..content_start + close_rel])
 }
 
-/// 清洗 HTML：去掉 script/style/nav/footer 与所有标签，压缩空白
+/// 清洗 HTML：去掉 script/style/nav/footer/head/svg/noscript 与
+/// header/aside/form 等非正文容器，再移除所有标签并压缩空白。
 pub fn strip_html(html: &str) -> String {
+    strip_html_inner(html, false)
+}
+
+/// 清洗主内容区块：保留 header 内的标题与时间信息，避免误删文章正文块自带的 h1。
+fn strip_main_block(html: &str) -> String {
+    strip_html_inner(html, true)
+}
+
+fn strip_html_inner(html: &str, keep_header: bool) -> String {
     let mut cleaned = html.to_string();
-    for tag in ["script", "style", "nav", "footer", "head", "svg", "noscript"] {
+    for tag in [
+        "script",
+        "style",
+        "nav",
+        "footer",
+        "head",
+        "svg",
+        "noscript",
+        "aside",
+        "form",
+    ] {
         cleaned = remove_block(&cleaned, tag);
+    }
+    if !keep_header {
+        cleaned = remove_block(&cleaned, "header");
     }
 
     let mut out = String::with_capacity(cleaned.len());
@@ -178,6 +201,57 @@ pub fn strip_html(html: &str) -> String {
 
     let decoded = decode_entities(&out);
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 主内容区优先提取：扫描页面内所有 <article>（其次所有 <main>）块，
+/// 选清洗后字数最长且不少于 200 字的一块，避免顶部广告/短摘要 article 遮蔽真正正文；
+/// 都不满足时回退整页清洗结果。
+pub fn extract_main_text(html: &str, max_chars: usize) -> String {
+    for tag in ["article", "main"] {
+        let best = extract_block_texts(html, tag)
+            .into_iter()
+            .map(|block| strip_main_block(&block))
+            .filter(|text| text.chars().count() >= 200)
+            .max_by_key(|text| text.chars().count());
+        if let Some(text) = best {
+            return truncate(&text, max_chars);
+        }
+    }
+    truncate(&strip_html(html), max_chars)
+}
+
+/// 提取指定标签的所有同级内部 HTML 块（不做清洗）
+fn extract_block_texts(html: &str, tag: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = lower[cursor..].find(&open) {
+        let begin = cursor + rel;
+        let after_open = &lower[begin + open.len()..];
+        // 守住标签边界，避免 <articleX> 这类误匹配
+        let boundary_ok = after_open
+            .chars()
+            .next()
+            .map(|ch| ch.is_whitespace() || ch == '>')
+            .unwrap_or(false);
+        if !boundary_ok {
+            cursor = begin + open.len();
+            continue;
+        }
+        let Some(open_rel) = after_open.find('>') else {
+            break;
+        };
+        let content_start = begin + open.len() + open_rel + 1;
+        let Some(close_rel) = lower[content_start..].find(&close) else {
+            break;
+        };
+        blocks.push(html[content_start..content_start + close_rel].to_string());
+        cursor = content_start + close_rel + close.len();
+    }
+    blocks
 }
 
 fn remove_block(html: &str, tag: &str) -> String {
@@ -392,5 +466,70 @@ mod tests {
     fn truncates_by_character_count() {
         let text = truncate("一二三四五", 3);
         assert_eq!(text, "一二三…");
+    }
+
+    #[test]
+    fn extract_main_text_prefers_article_and_drops_navigation_noise() {
+        let article_body = "这是一段用于测试的正文内容，详细说明了关键数据与结论。".repeat(8);
+        let html = format!(
+            r#"<html><body>
+<header>顶部导航与登录引导</header>
+<nav>网站导航链接</nav>
+<aside>侧栏热榜</aside>
+<article><h1>正文标题</h1><p>{article_body}</p></article>
+<footer>版权信息</footer>
+</body></html>"#
+        );
+        let text = extract_main_text(&html, 3000);
+        assert!(text.contains("正文标题"), "应提取 article 内正文: {text}");
+        assert!(text.contains("关键数据与结论"));
+        assert!(!text.contains("顶部导航"), "不应包含 header 噪音");
+        assert!(!text.contains("网站导航"), "不应包含 nav 噪音");
+        assert!(!text.contains("侧栏热榜"), "不应包含 aside 噪音");
+        assert!(!text.contains("版权信息"), "不应包含 footer 噪音");
+    }
+
+    #[test]
+    fn extract_main_text_falls_back_when_article_too_short() {
+        let page_body = "整页正文里包含更完整的行业分析、数据与结论，用于验证回退策略。".repeat(8);
+        let html = format!(
+            r#"<html><body>
+<article><p>短文</p></article>
+<section><p>{page_body}</p></section>
+</body></html>"#
+        );
+        let text = extract_main_text(&html, 3000);
+        assert!(
+            text.contains("回退策略"),
+            "article 过短时应回退到整页清洗文本: {text}"
+        );
+    }
+
+    #[test]
+    fn extract_main_text_picks_longest_article_block() {
+        let long_body = "真正正文包含大量关键数据和完整分析。".repeat(12);
+        let html = format!(
+            r#"<html><body>
+<article><p>顶部广告卡片短文</p></article>
+<article><p>{long_body}</p></article>
+</body></html>"#
+        );
+        let text = extract_main_text(&html, 3000);
+        assert!(text.contains("关键数据和完整分析"), "应选中最长的 article: {text}");
+        assert!(!text.contains("顶部广告"), "不应选中短广告 article: {text}");
+    }
+
+    #[test]
+    fn extract_main_text_keeps_header_inside_article() {
+        let body = "正文细节包含关键指标与结论。".repeat(20);
+        let html = format!(
+            r#"<html><body><article>
+<header><h1>文章大标题</h1><time>2026-11-25</time></header>
+<p>{body}</p>
+</article></body></html>"#
+        );
+        let text = extract_main_text(&html, 3000);
+        assert!(text.contains("文章大标题"), "article 内 header 标题应保留: {text}");
+        assert!(text.contains("2026-11-25"), "article 内时间信息应保留: {text}");
     }
 }

@@ -298,24 +298,49 @@ fn ingest_and_score(
     Ok((scored, filtered_count))
 }
 
-/// 对候选做自主网页补抓，成功则挂 enriched_text 并标记 webFetched
-async fn enrich_candidates(
-    scored: &mut [crate::agent::Candidate],
+/// 撰稿前精准精读：优先并发抓取 deep_read_ids 指定条目正文（每篇 2500 字上限），
+/// 不足 5 篇时再用「摘要偏短/截断」规则从其余非 arXiv 的 selected 条目补足。
+async fn deep_read_selected(
+    selected: &mut [crate::agent::Candidate],
+    deep_read_ids: &[i64],
     app: Option<&AppHandle>,
     task_id: i64,
 ) {
     use crate::agent::{emit_progress, step, status};
-    let indices = crate::agent::planner::pick_enrichment_candidates(scored, 3);
+
+    let mut indices: Vec<usize> = Vec::new();
+    for id in deep_read_ids {
+        if indices.len() >= 5 {
+            break;
+        }
+        if let Some(index) = selected.iter().position(|candidate| candidate.id == *id) {
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+        }
+    }
+    if indices.len() < 5 {
+        // 传入 5 而非剩余名额：与 deep_read_ids 重叠时也能继续收集到满 5 篇
+        for index in crate::agent::planner::pick_enrichment_candidates(selected, 5) {
+            if indices.len() >= 5 {
+                break;
+            }
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+        }
+    }
     if indices.is_empty() {
         return;
     }
+
     let target = indices.len();
-    emit_progress(app, task_id, step::FETCH, status::RUNNING, &format!("正在自主抓取 {target} 篇原文补充细节"));
+    emit_progress(app, task_id, step::FETCH, status::RUNNING, &format!("正在精读 {target} 篇原文补充关键细节"));
     let mut fetch_set = tokio::task::JoinSet::new();
     for index in indices {
-        let url = scored[index].item.url.clone();
+        let url = selected[index].item.url.clone();
         fetch_set.spawn(async move {
-            let result = crate::tools::web_fetch::fetch_webpage(&url, 1500).await;
+            let result = crate::tools::web_fetch::fetch_webpage(&url, 2500).await;
             (index, result)
         });
     }
@@ -324,30 +349,30 @@ async fn enrich_candidates(
     while let Some(joined) = fetch_set.join_next().await {
         match joined {
             Ok((index, Ok(page))) if !page.text.trim().is_empty() => {
-                scored[index].detail["webFetched"] = serde_json::json!(true);
-                scored[index].enriched_text = Some(page.text);
+                selected[index].detail["webFetched"] = serde_json::json!(true);
+                selected[index].enriched_text = Some(page.text);
                 enriched += 1;
             }
             Ok((_index, Ok(_page))) => {
-                crate::logging::warn("自主抓取返回空正文，保留原摘要");
+                crate::logging::warn("精读抓取返回空正文，保留原摘要");
                 failed += 1;
             }
             Ok((_index, Err(e))) => {
-                crate::logging::warn(&format!("自主抓取原文失败: {e}，保留原摘要"));
+                crate::logging::warn(&format!("精读抓取失败: {e}，保留原摘要"));
                 failed += 1;
             }
             Err(e) => {
-                crate::logging::warn(&format!("自主抓取任务异常: {e}"));
+                crate::logging::warn(&format!("精读抓取任务异常: {e}"));
                 failed += 1;
             }
         }
     }
     if enriched == 0 {
-        emit_progress(app, task_id, step::FETCH, status::WARN, &format!("自主抓取 {target} 篇原文全部失败，已回退原摘要"));
+        emit_progress(app, task_id, step::FETCH, status::WARN, &format!("精读 {target} 篇原文全部失败，已回退原摘要"));
     } else if failed > 0 {
-        emit_progress(app, task_id, step::FETCH, status::DONE, &format!("已抓取 {enriched} 篇原文，{failed} 篇失败已回退原摘要"));
+        emit_progress(app, task_id, step::FETCH, status::DONE, &format!("精读成功 {enriched} 篇，{failed} 篇失败已回退原摘要"));
     } else {
-        emit_progress(app, task_id, step::FETCH, status::DONE, &format!("已自主抓取 {enriched} 篇原文补充细节"));
+        emit_progress(app, task_id, step::FETCH, status::DONE, &format!("已精读 {enriched} 篇原文补充关键细节"));
     }
 }
 
@@ -435,6 +460,25 @@ fn format_prefs_summary(prefs: &[crate::preferences::ActivePreference]) -> Strin
                 p.target.trim().to_string()
             }
         })
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+/// 首轮淘汰原因简要统计，供反思模型避开同类噪音。
+fn summarize_rejections(filtered: &[(i64, String)]) -> String {
+    if filtered.is_empty() {
+        return "（无）".to_string();
+    }
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for (_, reason) in filtered {
+        *counts.entry(reason.as_str()).or_insert(0) += 1;
+    }
+    let mut items: Vec<(&str, usize)> = counts.into_iter().collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1));
+    items
+        .iter()
+        .take(5)
+        .map(|(reason, count)| format!("{reason}（{count} 条）"))
         .collect::<Vec<_>>()
         .join("；")
 }
@@ -618,7 +662,7 @@ pub async fn run_task(
     // Step 2 · 多源并发抓取：每路子查询独立容错，单源全部失败才记入 missing
     emit_progress(app, task_id, step::SEARCH, status::RUNNING, &format!("并发抓取 {} 路子查询", plan.queries.len()));
     let first_queries: Vec<String> = plan.queries.iter().map(|q| q.query.clone()).collect();
-    let (mut fetched, source_results) = fetch_queries(
+    let (fetched, source_results) = fetch_queries(
         &plan.queries, &provider_configs, &rss_feeds, since, task.max_per_source,
     )
     .await;
@@ -649,7 +693,7 @@ pub async fn run_task(
     };
 
     // 初打分后的标题近重复聚类：合并同事件转载，避免挤占后续语义审校名额
-    let (mut clustered, merged_away) = cluster_near_duplicates(scored);
+    let (clustered, merged_away) = cluster_near_duplicates(scored);
     if !merged_away.is_empty() {
         let conn = db.lock().map_err(|e| e.to_string())?;
         filtered_count += mark_merged_duplicates(&conn, run_id, &merged_away);
@@ -657,11 +701,8 @@ pub async fn run_task(
     emit_progress(app, task_id, step::DEDUPE, status::DONE,
         &format!("去重与基础过滤后剩 {} 条候选，同事件聚类后 {} 条", clustered.len() + merged_away.len(), clustered.len()));
 
-    // Step 4 · Agent 自主网页正文补抓（并发，失败只跳过不中断）
-    enrich_candidates(&mut clustered, app, task_id).await;
-
-    // Step 5 · LLM 批量语义审校 + 跨源合并重排
-    emit_progress(app, task_id, step::RERANK, status::RUNNING, "正在语义审校与跨源合并重排");
+    // Step 3 · Round 1 语义审校 + 缺口诊断（selected / filtered / missingAngles / followUpQueries / deepReadIds）
+    emit_progress(app, task_id, step::RERANK, status::RUNNING, "正在语义审校与缺口诊断");
     let redlines_text = profile.redlines.join("、");
     // focused 模式把兴趣方向交给重排参考；balanced 传空，与 Step 1 的行为语义保持一致
     let interests_text = if profile.is_focused() {
@@ -671,16 +712,8 @@ pub async fn run_task(
     };
     // 多源均衡配额：先按信源轮询保底，再按全局分数补齐到 20 条
     let batch = select_balanced_batch(clustered.clone(), 20);
-    let (mut outcome, rerank_degraded) = if batch.is_empty() {
-        (
-            crate::agent::rerank::RerankOutcome {
-                selected: Vec::new(),
-                filtered: Vec::new(),
-                degraded: false,
-                degrade_reason: None,
-            },
-            false,
-        )
+    let (outcome, rerank_degraded) = if batch.is_empty() {
+        (crate::agent::rerank::RerankOutcome::default(), false)
     } else {
         crate::agent::rerank::rerank_candidates(
             cfg,
@@ -691,6 +724,8 @@ pub async fn run_task(
             &interests_text,
             &batch,
             exploration_enabled,
+            &today,
+            &available,
         )
         .await
     };
@@ -699,34 +734,84 @@ pub async fn run_task(
         emit_progress(app, task_id, step::RERANK, status::WARN,
             &format!("语义重排不可用，已降级为规则排序：{reason}"));
     } else {
+        let missing = if outcome.missing_angles.is_empty() {
+            "无".to_string()
+        } else {
+            outcome.missing_angles.join("、")
+        };
         emit_progress(app, task_id, step::RERANK, status::DONE,
-            &format!("语义审校完成：入选 {} 条，淘汰 {} 条", outcome.selected.len(), outcome.filtered.len()));
+            &format!(
+                "语义审校完成：入选 {} 条，淘汰 {} 条，缺失维度 {}，追搜 {} 路",
+                outcome.selected.len(),
+                outcome.filtered.len(),
+                missing,
+                outcome.follow_up_queries.len()
+            ));
     }
     {
         let conn = db.lock().map_err(|e| e.to_string())?;
         filtered_count += write_rerank_run_items(&conn, run_id, &clustered, &outcome);
     }
     let mut selected: Vec<crate::agent::Candidate> = outcome.selected.clone();
+    let mut final_deep_read_ids: Vec<i64> = outcome.deep_read_ids.clone();
 
-    // Step 6 · 自我反思补搜：入选过少且非全源故障时才触发，最多 1 轮
+    // Step 4 · 缺口驱动的 Round 2 迭代补搜（最多 1 轮，硬上限共 2 轮搜索）
     let all_sources_failed = !available.is_empty()
         && available.iter().all(|p| missing.contains(&p.id));
-    if selected.len() < 2 && !all_sources_failed && !available.is_empty() {
-        emit_progress(app, task_id, step::REFLECT, status::RUNNING,
-            "首轮有效情报偏少，Agent 正在反思放宽策略补搜（最多 1 轮）");
-        let situation = format!(
-            "首轮并行检索 {} 路、抓回 {} 条，去重过滤与语义审校后仅 {} 条入选，内容偏少或大多重复",
-            first_queries.len(), fetched_count, selected.len()
-        );
-        let reflect = crate::agent::rerank::reflect_queries(
-            cfg, &task, &first_queries, &situation, &available,
-        )
-        .await;
-        if let Some(reflect_queries) = reflect {
-            // 时间窗放宽到 2 倍，最长 30 天
+    let need_round2 = !all_sources_failed
+        && !available.is_empty()
+        && (selected.len() < 4
+            || !outcome.missing_angles.is_empty()
+            || !outcome.follow_up_queries.is_empty());
+    if need_round2 {
+        let supplementary: Vec<crate::agent::rerank::ReflectionQuery> =
+            if !outcome.follow_up_queries.is_empty() {
+                // 首轮审校已给出定向追搜查询，直接复用，省一次 LLM 反思调用
+                emit_progress(app, task_id, step::REFLECT, status::RUNNING,
+                    &format!("采用首轮审校给出的 {} 路定向追搜查询，正在补搜", outcome.follow_up_queries.len()));
+                outcome.follow_up_queries.clone()
+            } else {
+                let missing_label = if outcome.missing_angles.is_empty() {
+                    "入选不足 4 条".to_string()
+                } else {
+                    outcome.missing_angles.join("、")
+                };
+                emit_progress(app, task_id, step::REFLECT, status::RUNNING,
+                    &format!("首轮存在缺口（{missing_label}），正在反思补搜"));
+                let situation = format!(
+                    "首轮并行检索 {} 路、抓回 {} 条，去重过滤与语义审校后仅 {} 条入选，缺失维度：{}",
+                    first_queries.len(),
+                    fetched_count,
+                    selected.len(),
+                    if outcome.missing_angles.is_empty() {
+                        "无".to_string()
+                    } else {
+                        outcome.missing_angles.join("、")
+                    }
+                );
+                let rejected_summary = summarize_rejections(&outcome.filtered);
+                crate::agent::rerank::reflect_queries(
+                    cfg,
+                    &task,
+                    &first_queries,
+                    &situation,
+                    &available,
+                    &prefs_summary,
+                    &outcome.missing_angles,
+                    &rejected_summary,
+                    &today,
+                )
+                .await
+                .unwrap_or_default()
+            };
+
+        if supplementary.is_empty() {
+            emit_progress(app, task_id, step::REFLECT, status::DONE, "未产出有效的补搜查询，沿用首轮结果");
+        } else {
+            // 时间窗按需放宽到 2 倍，最长 30 天
             let reflect_days = (task.window_days.max(1) * 2).min(30);
             let reflect_since = chrono::Utc::now().timestamp() - reflect_days * 86400;
-            let reflect_subqueries: Vec<SubQuery> = reflect_queries
+            let reflect_subqueries: Vec<SubQuery> = supplementary
                 .iter()
                 .map(|q| SubQuery {
                     provider_id: q.provider_id.clone(),
@@ -759,8 +844,6 @@ pub async fn run_task(
                 ingest_and_score(&conn, run_id, &task, &prefs, &fetched2, &reflect_terms, &mut seen_ids)?
             };
             filtered_count += filtered2;
-            let mut scored2 = scored2;
-            enrich_candidates(&mut scored2, app, task_id).await;
 
             // 第二轮新候选同样先做近重复聚类，避免重复转载挤占补搜重排名额
             let (scored2, merged_away2) = cluster_near_duplicates(scored2);
@@ -769,20 +852,28 @@ pub async fn run_task(
                 filtered_count += mark_merged_duplicates(&conn, run_id, &merged_away2);
             }
 
-            // 合并候选：第一轮已入选的 0/1 条 + 第二轮新候选（seen_ids 已排除第一轮出现过的 id）
-            let first_kept: Vec<crate::agent::Candidate> = selected.clone();
-            let first_kept_ids: HashSet<i64> = first_kept.iter().map(|c| c.id).collect();
-            let mut combined: Vec<crate::agent::Candidate> = first_kept;
-            for c in scored2 {
-                if !first_kept_ids.contains(&c.id) {
-                    combined.push(c);
+            if scored2.is_empty() {
+                // 补搜没有带回任何新候选：不再对同一批首轮结果重复调用模型
+                emit_progress(app, task_id, step::REFLECT, status::DONE,
+                    "Round 2 补搜未发现新候选，沿用首轮筛选结果");
+            } else {
+                // 合并候选：第一轮已入选条目 + 第二轮新候选（seen_ids 已排除第一轮出现过的 id）
+                let first_kept: Vec<crate::agent::Candidate> = selected.clone();
+                let first_kept_ids: HashSet<i64> = first_kept.iter().map(|c| c.id).collect();
+                let mut combined: Vec<crate::agent::Candidate> = first_kept.clone();
+                for c in &scored2 {
+                    if !first_kept_ids.contains(&c.id) {
+                        combined.push(c.clone());
+                    }
                 }
-            }
-            combined.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+                combined.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
-            if !combined.is_empty() {
-                // 多源均衡采样，避免补搜结果再次被单一信源挤占
-                let batch2 = select_balanced_batch(combined.clone(), 20);
+                // 定稿审校：首轮已入选条目全部保底进入 batch2，剩余名额从新候选中均衡补齐
+                let remaining = 20usize.saturating_sub(first_kept.len());
+                let mut batch2: Vec<crate::agent::Candidate> = first_kept.clone();
+                batch2.extend(select_balanced_batch(scored2, remaining));
+                batch2.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+
                 let (outcome2, rerank2_degraded) = crate::agent::rerank::rerank_candidates(
                     cfg,
                     &task,
@@ -792,6 +883,8 @@ pub async fn run_task(
                     &interests_text,
                     &batch2,
                     exploration_enabled,
+                    &today,
+                    &available,
                 )
                 .await;
                 {
@@ -799,20 +892,46 @@ pub async fn run_task(
                     filtered_count += write_rerank_run_items(&conn, run_id, &combined, &outcome2);
                 }
                 selected = outcome2.selected;
+                final_deep_read_ids = outcome2.deep_read_ids.clone();
                 // 只有发生了第二轮重排才更新 rerank 进度，按第二轮降级标志决定 warn/done，
                 // 不重复覆盖第一轮的 rerank 状态。
                 if rerank2_degraded {
                     let reason = outcome2.degrade_reason.clone().unwrap_or_else(|| "未知原因".to_string());
                     emit_progress(app, task_id, step::RERANK, status::WARN,
-                        &format!("补搜后语义重排不可用，已降级为规则排序：{reason}"));
+                        &format!("补搜后定稿审校不可用，已保留合并后的规则精选：{reason}"));
                 } else {
-                    emit_progress(app, task_id, step::RERANK, status::DONE, &format!("补搜后重排完成：入选 {} 条", selected.len()));
+                    emit_progress(app, task_id, step::RERANK, status::DONE,
+                        &format!(
+                            "补搜后定稿审校完成：入选 {} 条，精读 {} 篇",
+                            selected.len(),
+                            outcome2.deep_read_ids.len()
+                        ));
                 }
             }
             emit_progress(app, task_id, step::REFLECT, status::DONE,
-                &format!("反思补搜完成：最终入选 {} 条", selected.len()));
-        } else {
-            emit_progress(app, task_id, step::REFLECT, status::DONE, "反思未产出有效新查询，沿用首轮结果");
+                &format!("Round 2 补搜完成：最终入选 {} 条", selected.len()));
+        }
+    }
+
+    // Step 5 · 撰稿前精准原文精读（最多 5 篇，失败静默回退原摘要）
+    deep_read_selected(&mut selected, &final_deep_read_ids, app, task_id).await;
+
+    // 精读结果回写 run_items.score_detail，保证重新打开简报时原文核验标记不丢失
+    {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        for candidate in &selected {
+            if candidate
+                .detail
+                .get("webFetched")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+            {
+                conn.execute(
+                    "UPDATE run_items SET score_detail = ?3 WHERE run_id = ?1 AND item_id = ?2",
+                    params![run_id, candidate.id, candidate.detail.to_string()],
+                )
+                .ok();
+            }
         }
     }
 
