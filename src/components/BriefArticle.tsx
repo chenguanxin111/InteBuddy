@@ -43,11 +43,14 @@ function resolveSourceTier(item: BriefItem): SourceTier {
   }
 }
 
-/** google_news / rss 携带真实媒体/频道名时直接展示，让用户一眼辨别来源 */
+/** brightdata / google_news / rss 携带真实媒体/频道名时直接展示，让用户一眼辨别来源 */
 function resolveSourceDisplay(item: BriefItem): { text: string; title: string } {
   const baseLabel = SOURCE_LABEL[item.source] ?? item.source;
   const author = (item.author ?? "").trim();
-  if ((item.source === "google_news" || item.source === "rss") && author) {
+  if (
+    (item.source === "brightdata" || item.source === "google_news" || item.source === "rss") &&
+    author
+  ) {
     return {
       text: author,
       title: `${baseLabel} · ${author}`,

@@ -2,8 +2,10 @@
 // 设计：runner.rs 只负责编排，所有“怎么检索”的差异收敛在 providers/*。
 
 pub mod arxiv;
+pub mod brightdata;
 pub mod exa;
 pub mod google_news;
+pub mod quota;
 pub mod rss;
 pub mod tavily;
 pub mod zhihu;
@@ -23,6 +25,7 @@ use crate::settings;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
     Arxiv,
+    BrightData,
     GoogleNews,
     Rss,
     ZhihuSite,
@@ -39,6 +42,7 @@ impl ProviderKind {
     pub fn as_str(self) -> &'static str {
         match self {
             ProviderKind::Arxiv
+            | ProviderKind::BrightData
             | ProviderKind::GoogleNews
             | ProviderKind::ZhihuSite
             | ProviderKind::ZhihuGlobal => "search",
@@ -75,6 +79,13 @@ pub struct ProviderMeta {
     pub domains: String,
     pub search_db: String,
     pub search_depth: String,
+    pub zone: String,
+    pub search_mode: String,
+    pub monthly_quota: u32,
+    pub daily_quota_limit: u32,
+    pub per_task_limit: u32,
+    pub daily_search_used: u32,
+    pub monthly_search_used: u32,
     pub daily_used: Option<u32>,
 }
 
@@ -105,6 +116,8 @@ pub struct ProviderConfig {
     pub domains: Vec<String>,
     pub search_db: String,
     pub search_depth: String,
+    pub zone: String,
+    pub search_mode: String,
 }
 
 struct Definition {
@@ -188,6 +201,19 @@ const DEFINITIONS: &[Definition] = &[
         description: "知乎全网搜索（每天 5000 次额度）；支持域名白名单与实时/全库检索",
     },
     Definition {
+        id: "brightdata",
+        name: "Bright Data SERP",
+        kind: ProviderKind::BrightData,
+        builtin: false,
+        requires_key: true,
+        default_enabled: false,
+        supports_time_filter: true,
+        supports_domain_filter: true,
+        languages: &["zh", "en"],
+        daily_quota: None,
+        description: "通过 SERP API 获取 Google 新闻与网页一手资讯，需配置 API Key 与 Zone",
+    },
+    Definition {
         id: "tavily",
         name: "Tavily",
         kind: ProviderKind::Tavily,
@@ -232,10 +258,19 @@ fn api_key_key(id: &str) -> String {
 /// 数据库未填密钥时回退到环境变量 / .env.local
 fn env_secret(id: &str) -> Option<String> {
     match id {
+        "brightdata" => crate::config::secret("BRIGHTDATA_API_KEY"),
         "tavily" => crate::config::secret("TAVILY_API_KEY"),
         "exa" => crate::config::secret("EXA_API_KEY"),
         _ => None,
     }
+}
+
+fn zone_key(id: &str) -> String {
+    format!("provider.{id}.zone")
+}
+
+fn search_mode_key(id: &str) -> String {
+    format!("provider.{id}.searchMode")
 }
 
 fn domains_key(id: &str) -> String {
@@ -272,6 +307,24 @@ pub fn load_configs(conn: &Connection) -> HashMap<String, ProviderConfig> {
                 .unwrap_or_default(),
         };
 
+        let zone = if definition.id == "brightdata" {
+            settings::get(conn, &zone_key(definition.id))
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .or_else(|| crate::config::secret("BRIGHTDATA_ZONE"))
+                .unwrap_or_else(|| brightdata::DEFAULT_ZONE.to_string())
+        } else {
+            String::new()
+        };
+        let search_mode = if definition.id == "brightdata" {
+            settings::get(conn, &search_mode_key(definition.id))
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| matches!(value.as_str(), "news" | "web"))
+                .unwrap_or_else(|| brightdata::DEFAULT_SEARCH_MODE.to_string())
+        } else {
+            String::new()
+        };
+
         map.insert(
             definition.id.to_string(),
             ProviderConfig {
@@ -283,6 +336,8 @@ pub fn load_configs(conn: &Connection) -> HashMap<String, ProviderConfig> {
                 search_db: settings::get(conn, &search_db_key(definition.id)).unwrap_or_default(),
                 search_depth: settings::get(conn, &search_depth_key(definition.id))
                     .unwrap_or_default(),
+                zone,
+                search_mode,
             },
         );
     }
@@ -336,6 +391,7 @@ pub fn available(conn: &Connection) -> Vec<ProviderOption> {
 pub fn metas(conn: &Connection) -> Vec<ProviderMeta> {
     let configs = load_configs(conn);
     let daily_used = zhihu_dive_used(conn);
+    let today = quota::local_today();
 
     DEFINITIONS
         .iter()
@@ -347,6 +403,8 @@ pub fn metas(conn: &Connection) -> Vec<ProviderMeta> {
                     enabled: definition.default_enabled,
                     ..ProviderConfig::default()
                 });
+            let policy = quota::load_policy(conn, definition.id);
+            let usage = quota::usage_on_day(conn, definition.id, &today);
 
             ProviderMeta {
                 id: definition.id.to_string(),
@@ -371,6 +429,13 @@ pub fn metas(conn: &Connection) -> Vec<ProviderMeta> {
                 domains: cfg.domains.join(", "),
                 search_db: cfg.search_db,
                 search_depth: cfg.search_depth,
+                zone: cfg.zone,
+                search_mode: cfg.search_mode,
+                monthly_quota: policy.monthly_quota,
+                daily_quota_limit: policy.daily_quota,
+                per_task_limit: policy.per_task_limit,
+                daily_search_used: usage.daily_used,
+                monthly_search_used: usage.monthly_used,
                 daily_used: definition.daily_quota.map(|_| daily_used),
             }
         })
@@ -381,7 +446,8 @@ pub fn meta(conn: &Connection, id: &str) -> Option<ProviderMeta> {
     metas(conn).into_iter().find(|meta| meta.id == id)
 }
 
-/// 保存供应商配置。`api_key` 为空表示不修改；`domains` 等传 None 表示保持原值。
+/// 保存供应商配置。`api_key` 为空表示不修改；其余字段传 None 表示保持原值。
+#[allow(clippy::too_many_arguments)]
 pub fn save_config(
     conn: &Connection,
     id: &str,
@@ -390,6 +456,11 @@ pub fn save_config(
     domains: Option<&str>,
     search_db: Option<&str>,
     search_depth: Option<&str>,
+    zone: Option<&str>,
+    search_mode: Option<&str>,
+    monthly_quota: Option<u32>,
+    daily_quota_limit: Option<u32>,
+    per_task_limit: Option<u32>,
 ) -> rusqlite::Result<()> {
     settings::set(conn, &enabled_key(id), if enabled { "true" } else { "false" })?;
 
@@ -398,7 +469,7 @@ pub fn save_config(
         if !key.is_empty() {
             match id {
                 "zhihu_site" | "zhihu_global" => settings::set(conn, ZHIHU_SECRET_KEY, key)?,
-                "tavily" | "exa" => settings::set(conn, &api_key_key(id), key)?,
+                "brightdata" | "tavily" | "exa" => settings::set(conn, &api_key_key(id), key)?,
                 _ => {}
             }
         }
@@ -427,6 +498,31 @@ pub fn save_config(
         }
     }
 
+    if let Some(value) = zone {
+        if id == "brightdata" {
+            let trimmed = value.trim();
+            let zone_val = if trimmed.is_empty() {
+                brightdata::DEFAULT_ZONE
+            } else {
+                trimmed
+            };
+            settings::set(conn, &zone_key(id), zone_val)?;
+        }
+    }
+
+    if let Some(value) = search_mode {
+        if id == "brightdata" {
+            let mode_val = if value.trim().eq_ignore_ascii_case("web") {
+                "web"
+            } else {
+                "news"
+            };
+            settings::set(conn, &search_mode_key(id), mode_val)?;
+        }
+    }
+
+    quota::save_policy(conn, id, monthly_quota, daily_quota_limit, per_task_limit)?;
+
     Ok(())
 }
 
@@ -448,6 +544,18 @@ pub async fn search(
 ) -> Result<Vec<NewItem>, String> {
     match source {
         "arxiv" => arxiv::search(&req.query, req.limit, req.since_secs).await,
+        "brightdata" => {
+            brightdata::search(
+                &req.query,
+                req.limit,
+                req.since_secs,
+                &req.domains,
+                &cfg.api_key,
+                &cfg.zone,
+                &cfg.search_mode,
+            )
+            .await
+        }
         "google_news" => google_news::search(&req.query, req.limit, req.since_secs).await,
         "rss" => rss::search(feeds, req).await,
         "zhihu_site" => {
@@ -636,28 +744,78 @@ mod tests {
     fn provider_metas_report_defaults_and_config() {
         let conn = memory_db();
         let list = metas(&conn);
-        assert_eq!(list.len(), 6);
+        assert_eq!(list.len(), 8);
 
         let arxiv = list.iter().find(|meta| meta.id == "arxiv").unwrap();
         assert!(arxiv.builtin && arxiv.enabled && arxiv.configured);
 
         let tavily = list.iter().find(|meta| meta.id == "tavily").unwrap();
         assert!(!tavily.enabled && !tavily.configured);
+        assert_eq!(tavily.monthly_quota, 1000);
+        assert_eq!(tavily.daily_quota_limit, 35);
+        assert_eq!(tavily.per_task_limit, 3);
 
-        save_config(&conn, "tavily", true, Some("tvly-test-key"), Some("a.com, b.com"), None, Some("advanced"))
-            .unwrap();
+        let bd = list.iter().find(|meta| meta.id == "brightdata").unwrap();
+        assert!(!bd.builtin && bd.requires_key);
+        assert_eq!(bd.zone, "serp_api1");
+        assert_eq!(bd.search_mode, "news");
+        assert_eq!(bd.monthly_quota, 5000);
+        assert_eq!(bd.daily_quota_limit, 160);
+        assert_eq!(bd.per_task_limit, 3);
+
+        save_config(
+            &conn,
+            "tavily",
+            true,
+            Some("tvly-test-key"),
+            Some("a.com, b.com"),
+            None,
+            Some("advanced"),
+            None,
+            None,
+            Some(1200),
+            Some(40),
+            Some(4),
+        )
+        .unwrap();
         let tavily = meta(&conn, "tavily").unwrap();
         assert!(tavily.enabled && tavily.configured);
         assert_eq!(tavily.domains, "a.com, b.com");
         assert_eq!(tavily.key_hint, "****-key");
+        assert_eq!(tavily.monthly_quota, 1200);
+        assert_eq!(tavily.daily_quota_limit, 40);
+        assert_eq!(tavily.per_task_limit, 4);
+
+        save_config(
+            &conn,
+            "brightdata",
+            true,
+            Some("bd-secret-9999"),
+            Some("reuters.com"),
+            None,
+            None,
+            Some("my_serp_zone"),
+            Some("web"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let bd = meta(&conn, "brightdata").unwrap();
+        assert!(bd.enabled && bd.configured);
+        assert_eq!(bd.zone, "my_serp_zone");
+        assert_eq!(bd.search_mode, "web");
+        assert_eq!(bd.key_hint, "****9999");
     }
 
     #[test]
     fn available_providers_require_key_and_enabled_state() {
         let conn = memory_db();
-        // 测试环境可能通过 .env.local 提供知乎密钥，先显式停用知乎，避免环境差异
+        // 测试环境可能通过 .env.local 提供密钥，显式停用非内置源与 google_news，避免环境差异
         settings::set(&conn, &enabled_key("zhihu_site"), "false").unwrap();
         settings::set(&conn, &enabled_key("zhihu_global"), "false").unwrap();
+        settings::set(&conn, &enabled_key("google_news"), "false").unwrap();
+        settings::set(&conn, &enabled_key("brightdata"), "false").unwrap();
 
         let ids = |conn: &Connection| {
             available(conn)
@@ -678,7 +836,21 @@ mod tests {
         .unwrap();
         assert!(ids(&conn).contains(&"rss".to_string()), "启用订阅源后 RSS 应可用");
 
-        save_config(&conn, "tavily", true, Some("tvly-key"), None, None, None).unwrap();
+        save_config(
+            &conn,
+            "tavily",
+            true,
+            Some("tvly-key"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(ids(&conn).contains(&"tavily".to_string()));
 
         settings::set(&conn, &enabled_key("arxiv"), "false").unwrap();

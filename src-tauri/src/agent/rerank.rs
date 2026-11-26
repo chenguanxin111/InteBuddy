@@ -235,12 +235,12 @@ const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入�
 
 规则：
 1. selected 按价值与相关性从高到低排序，最多 8 条；id 必须来自输入候选，禁止编造。
-2. 【一手优先、二手降权】优先保留一手发布、官方公告、论文原文与一线权威媒体首发；无新增事实的二手整合、盘点搬运或情绪讨论帖默认淘汰或降权（仅当社区帖提供了一手未披露的独特技术拆解或实测洞察时才保留）。
+2. 【一手优先、二手降权】优先保留一手发布、官方公告、论文原文与一线权威媒体首发；无新增事实的二手整合、盘点搬运或情绪讨论帖默认淘汰或降权（仅当社区帖提供了一手未披露的独特技术拆解或实测洞察时才保留）。当候选里具备足够的一手/论文/新闻条目（primary / paper / news）时，8 条 selected 中 community（社区观点）最多占 2 席，避免单一社区源刷屏。
 3. 【同事件跨源合并强制一手为主】若多条候选报道同一件事，当同时命中一手新闻/官方 RSS/论文与知乎等社区转述时，必须选择一手源或一线新闻作为主条目 id，社区转述条目归入 mergedIds 或直接淘汰，严禁以二手社区帖为主条目去合并一手报道。mergedIds 不能是主条目自己，也不能是其他 selected 主条目。
 4. sourceTier：为每条 selected 标注信源层级，只能取以下四个值之一：
    - primary：一手发布（官方博客、官方公告、开源仓库发布、一手 RSS）
    - paper：论文原文（arXiv 等学术论文）
-   - news：一线报道（财联社、路透、TechCrunch、Google 新闻等权威媒体首发报道）
+   - news：一线报道（财联社、路透、TechCrunch、Bright Data / Google 新闻等权威媒体首发报道）
    - community：社区观点（知乎问答、论坛讨论、个人二次解读）
 5. rejected 仅用于明显噪音、跑题、软文广告、无增量二手搬运或命中红线的条目，每条给一句不超过 12 字的精简淘汰原因；常规未入选的次要信息不必逐条写入 rejected 凑数；同一 id 不能既在 selected 又在 rejected。
 6. recommendReason 用一句中文说清"为什么推荐给你"，不超过 30 字。
@@ -261,8 +261,8 @@ const REFLECT_PROMPT: &str = r#"你是 InteBuddy 的检索策略反思器。某�
 规则：
 1. 最多 3 条，providerId 必须来自输入可用源 id，query 不得为空。
 2. 新 query 要与首轮已用查询明显不同（换说法、换子主题、放宽限定），不要原样重复。
-3. 优先对准 missingAngles（缺失的关注维度）换维度或换源补搜；若首轮重要事件只命中知乎社区讨论或二手快讯、缺乏一手报道，必须优先向可用的 google_news、tavily、exa 或 arxiv 定向追查该事件的官方发布、论文原文或一线媒体首发。
-4. 中文源用中文词，arXiv 用英文词；给 google_news 的检索词保持 2-4 个核心短语，不要用长串 AND。
+3. 优先对准 missingAngles（缺失的关注维度）换维度或换源补搜；若首轮重要事件只命中知乎社区讨论或二手快讯、缺乏一手报道，必须优先向可用的 brightdata、google_news、tavily、exa 或 arxiv 定向追查该事件的官方发布、论文原文或一线媒体首发。
+4. 中文源用中文词，arXiv 用英文词；给 brightdata 与 google_news 的检索词保持 2-4 个核心短语，不要用长串逗号或 AND。
 5. 严禁为 blocks（屏蔽词）与 preferences 中【少推/避开】的主题生成任何检索词；也不要因为 userProfile 把跨领域任务掰偏。
 6. 参考 today 的当前日期设计时效表达，避免过时年份。
 7. 只输出 JSON，不要解释或代码块标记。"#;
@@ -321,7 +321,7 @@ pub fn default_source_tier(source: &str) -> &'static str {
     match source {
         "arxiv" => "paper",
         "rss" => "primary",
-        "google_news" | "tavily" | "exa" => "news",
+        "brightdata" | "google_news" | "tavily" | "exa" => "news",
         "zhihu_site" | "zhihu_global" => "community",
         _ => "news",
     }
@@ -524,7 +524,8 @@ pub fn validate_decision(
 }
 
 /// 规则降级排序：保留原有 score 排序 + 探索位逻辑，供模型故障时使用。
-/// 探索位关闭时不过度预留。
+/// 当非社区候选充足（>= 4 条）时，限制社区源（zhihu_site / zhihu_global）最多占 2 席，
+/// 避免降级时社区二手讨论占据简报主体。
 pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool) -> Vec<Candidate> {
     let total_keep = 8.min(candidates.len());
     let keep_count = if exploration_enabled && candidates.len() > 3 {
@@ -533,10 +534,52 @@ pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool)
         total_keep
     };
 
-    let mut picked: Vec<Candidate> = candidates.iter().take(keep_count).cloned().collect();
-    if exploration_enabled && candidates.len() > keep_count {
+    let non_community_total = candidates
+        .iter()
+        .filter(|c| default_source_tier(&c.item.source) != "community")
+        .count();
+    let cap_community = non_community_total >= 4;
+
+    let mut picked: Vec<Candidate> = Vec::with_capacity(total_keep);
+    let mut picked_ids: HashSet<i64> = HashSet::new();
+    let mut community_count = 0usize;
+
+    for c in candidates {
+        if picked.len() >= keep_count {
+            break;
+        }
+        let is_comm = default_source_tier(&c.item.source) == "community";
+        if cap_community && is_comm && community_count >= 2 {
+            continue;
+        }
+        if is_comm {
+            community_count += 1;
+        }
+        picked_ids.insert(c.id);
+        picked.push(c.clone());
+    }
+    // 兜底：若受社区限制后仍未填满 keep_count，再补回剩余高分项
+    if picked.len() < keep_count {
+        for c in candidates {
+            if picked.len() >= keep_count {
+                break;
+            }
+            if picked_ids.insert(c.id) {
+                picked.push(c.clone());
+            }
+        }
+    }
+
+    if exploration_enabled && candidates.len() > picked.len() && picked.len() < total_keep {
         let mut explore: Option<Candidate> = None;
-        for c in candidates.iter().skip(keep_count) {
+        for c in candidates {
+            if picked_ids.contains(&c.id) {
+                continue;
+            }
+            let is_comm = default_source_tier(&c.item.source) == "community";
+            if cap_community && is_comm && community_count >= 2 {
+                continue;
+            }
             let title_hits = c.detail.get("titleHits").and_then(|v| v.as_i64()).unwrap_or(0);
             if title_hits == 0 {
                 let mut e = c.clone();
@@ -547,10 +590,28 @@ pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool)
             }
         }
         if explore.is_none() {
-            let mut e = candidates[keep_count].clone();
-            e.detail["exploration"] = json!(true);
-            e.detail["isExploration"] = json!(true);
-            explore = Some(e);
+            for c in candidates {
+                if picked_ids.contains(&c.id) {
+                    continue;
+                }
+                let is_comm = default_source_tier(&c.item.source) == "community";
+                if cap_community && is_comm && community_count >= 2 {
+                    continue;
+                }
+                let mut e = c.clone();
+                e.detail["exploration"] = json!(true);
+                e.detail["isExploration"] = json!(true);
+                explore = Some(e);
+                break;
+            }
+        }
+        if explore.is_none() {
+            if let Some(c) = candidates.iter().find(|c| !picked_ids.contains(&c.id)) {
+                let mut e = c.clone();
+                e.detail["exploration"] = json!(true);
+                e.detail["isExploration"] = json!(true);
+                explore = Some(e);
+            }
         }
         if let Some(e) = explore {
             picked.push(e);
@@ -1100,7 +1161,7 @@ fn validate_supplementary_queries(
         if !allowed.contains(q.provider_id.as_str()) || q.query.trim().is_empty() {
             continue;
         }
-        if q.provider_id == "google_news" {
+        if matches!(q.provider_id.as_str(), "google_news" | "brightdata") {
             let compact = super::planner::sanitize_google_news_query(&q.query);
             if compact.is_empty() {
                 continue;
@@ -1516,5 +1577,36 @@ mod tests {
         assert_eq!(b[0].id, 2);
         assert_eq!(a[1].id, 3);
         assert_eq!(b[1].id, 4);
+    }
+
+    #[test]
+    fn default_source_tier_maps_brightdata_to_news_and_rule_selection_caps_community() {
+        assert_eq!(default_source_tier("brightdata"), "news");
+
+        // 构造 5 条高分知乎社区 + 5 条一手/新闻候选，验证降级规则排序将社区控制在 <= 2 席
+        let mut candidates = Vec::new();
+        for i in 1..=5 {
+            let mut c = sample_candidate(i);
+            c.item.source = "zhihu_global".to_string();
+            c.score = 0.95 - (i as f64) * 0.01;
+            candidates.push(c);
+        }
+        for i in 6..=10 {
+            let mut c = sample_candidate(i);
+            c.item.source = if i % 2 == 0 { "brightdata" } else { "rss" }.to_string();
+            c.score = 0.80 - ((i - 5) as f64) * 0.01;
+            candidates.push(c);
+        }
+
+        let picked = rule_based_selection(&candidates, true);
+        let comm_count = picked
+            .iter()
+            .filter(|c| default_source_tier(&c.item.source) == "community")
+            .count();
+        assert!(
+            comm_count <= 2,
+            "非社区候选 >= 4 时，降级规则排序社区占比不得超过 2 席，实际为 {comm_count}"
+        );
+        assert_eq!(picked.len(), 7.min(candidates.len()).max(7));
     }
 }

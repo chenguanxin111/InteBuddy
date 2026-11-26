@@ -123,8 +123,28 @@ pub struct RunSummary {
     pub filtered: usize,
 }
 
-/// 并发执行一组子查询；返回抓回条目与每个源的 (成功, 失败) 计数
+/// 汇总本轮子查询在各信源上的分配路数，例如 "brightdata(2) / tavily(2) / rss(1)"
+fn format_query_source_counts(queries: &[SubQuery]) -> String {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for q in queries {
+        if !counts.contains_key(&q.provider_id) {
+            order.push(q.provider_id.clone());
+        }
+        *counts.entry(q.provider_id.clone()).or_insert(0) += 1;
+    }
+    order
+        .into_iter()
+        .map(|id| format!("{}({})", id, counts[&id]))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// 并发执行一组子查询（带三级配额二次核对与用量落库）；返回抓回条目与每个源的 (成功, 失败) 计数
 async fn fetch_queries(
+    db: &Mutex<Connection>,
+    today: &str,
+    task_used: &mut HashMap<String, u32>,
     queries: &[SubQuery],
     provider_configs: &HashMap<String, ProviderConfig>,
     rss_feeds: &[rss::RssFeed],
@@ -136,7 +156,32 @@ async fn fetch_queries(
     let mut join_set = tokio::task::JoinSet::new();
     // JoinSet 要求 'static，克隆出 owned 的订阅源列表供各任务共享
     let feeds_owned: Vec<rss::RssFeed> = rss_feeds.to_vec();
-    for sub in queries {
+
+    // 发射前集中核对剩余配额（日/月/单任务三者最小值），并做并发占座，防止两轮或同批并发超额
+    let mut allowed_queries: Vec<SubQuery> = Vec::new();
+    {
+        let conn = db.lock().ok();
+        for sub in queries {
+            let source = &sub.provider_id;
+            if !provider_configs.contains_key(source) {
+                continue;
+            }
+            if let Some(ref conn) = conn {
+                let used = task_used.get(source).copied().unwrap_or(0);
+                if providers::quota::remaining_for_task(conn, source, today, used) == Some(0) {
+                    crate::logging::info(&format!(
+                        "信源 {source} 已达到单任务或日/月配额上限，跳过子查询「{}」",
+                        sub.query
+                    ));
+                    continue;
+                }
+            }
+            *task_used.entry(source.clone()).or_insert(0) += 1;
+            allowed_queries.push(sub.clone());
+        }
+    }
+
+    for sub in &allowed_queries {
         let source = sub.provider_id.clone();
         let Some(pcfg) = provider_configs.get(&source).cloned() else {
             continue;
@@ -166,10 +211,20 @@ async fn fetch_queries(
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok((source, Ok(mut list))) => {
+                // brightdata 仅 HTTP 2xx 成功返回记 1 次用量；tavily/exa 同样在有效响应时记 1 次
+                if providers::quota::is_metered(&source) {
+                    if let Ok(conn) = db.lock() {
+                        let _ = providers::quota::record_usage(&conn, &source, today, 1);
+                    }
+                }
                 source_results.entry(source).or_insert((0, 0)).0 += 1;
                 fetched.append(&mut list);
             }
             Ok((source, Err(e))) => {
+                // 失败请求不扣减配额，回收本次占座计数
+                if let Some(used) = task_used.get_mut(&source) {
+                    *used = used.saturating_sub(1);
+                }
                 crate::logging::warn(&format!("信源 {source} 失败: {e}"));
                 source_results.entry(source).or_insert((0, 0)).1 += 1;
             }
@@ -623,36 +678,55 @@ pub async fn run_task(
     };
 
     let since = chrono::Utc::now().timestamp() - task.window_days.max(1) * 86400;
+    let today = providers::quota::local_today();
 
-    // 构造当前任务真实可用的情报源清单，并记下被跳过的源
+    // 构造当前任务真实可用的情报源清单：区分配置缺失（missing）与配额已满（quota_exhausted，温和切换不报错）
     let mut available: Vec<PlannerProvider> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
-    for source in &task.sources {
-        let Some(pcfg) = provider_configs.get(source) else {
-            crate::logging::warn(&format!("任务引用了未知情报源 {source}"));
-            missing.push(source.clone());
-            continue;
-        };
-        if !pcfg.enabled {
-            crate::logging::warn(&format!("情报源 {source} 未启用，跳过"));
-            missing.push(source.clone());
-            continue;
-        }
-        // arXiv 不在这里提前跳过：即使任务关键词是纯中文，也要交给规划器生成英文检索词；
-        // 只有规划与降级后仍无有效 arXiv 查询时，才在下方记入 missing。
-        if matches!(source.as_str(), "zhihu_site" | "zhihu_global" | "tavily" | "exa")
-            && pcfg.api_key.trim().is_empty()
-        {
-            crate::logging::warn(&format!("未配置 {source} 密钥，跳过检索"));
-            missing.push(source.clone());
-            continue;
-        }
-        if source == "rss" && rss_feeds.is_empty() {
-            crate::logging::warn("还没有启用的 RSS 订阅源，跳过");
-            missing.push(source.clone());
-            continue;
-        }
-        if let Some(meta) = metas.iter().find(|m| &m.id == source) {
+    let mut quota_exhausted: Vec<String> = Vec::new();
+    let mut remaining_map: HashMap<String, Option<u32>> = HashMap::new();
+    {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        for source in &task.sources {
+            let Some(pcfg) = provider_configs.get(source) else {
+                crate::logging::warn(&format!("任务引用了未知情报源 {source}"));
+                missing.push(source.clone());
+                continue;
+            };
+            if !pcfg.enabled {
+                crate::logging::warn(&format!("情报源 {source} 未启用，跳过"));
+                missing.push(source.clone());
+                continue;
+            }
+            // arXiv 不在这里提前跳过：即使任务关键词是纯中文，也要交给规划器生成英文检索词；
+            // 只有规划与降级后仍无有效 arXiv 查询时，才在下方记入 missing。
+            if matches!(
+                source.as_str(),
+                "zhihu_site" | "zhihu_global" | "tavily" | "exa" | "brightdata"
+            ) && pcfg.api_key.trim().is_empty()
+            {
+                crate::logging::warn(&format!("未配置 {source} 密钥，跳过检索"));
+                missing.push(source.clone());
+                continue;
+            }
+            if source == "rss" && rss_feeds.is_empty() {
+                crate::logging::warn("还没有启用的 RSS 订阅源，跳过");
+                missing.push(source.clone());
+                continue;
+            }
+            let Some(meta) = metas.iter().find(|m| &m.id == source) else {
+                continue;
+            };
+            let rem = providers::quota::remaining_for_task(&conn, source, &today, 0);
+            if rem == Some(0) {
+                crate::logging::info(&format!(
+                    "信源 {} 今日或本月配额已满，本轮自动切换至其余可用源",
+                    meta.name
+                ));
+                quota_exhausted.push(meta.name.clone());
+                continue;
+            }
+            remaining_map.insert(source.clone(), rem);
             available.push(PlannerProvider {
                 id: meta.id.clone(),
                 name: meta.name.clone(),
@@ -662,12 +736,38 @@ pub async fn run_task(
         }
     }
 
+    let quota_notice = if quota_exhausted.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{} 今日/本月配额已满，本轮已自动切换至其余可用源",
+            quota_exhausted.join("、")
+        )
+    };
+
     // Step 1 · 查询策略规划
-    emit_progress(app, task_id, step::PLAN, status::RUNNING, "正在规划多路检索策略");
-    if available.is_empty() {
-        emit_progress(app, task_id, step::PLAN, status::WARN, "任务没有可用的情报源，请检查信源开关与密钥配置");
+    if quota_notice.is_empty() {
+        emit_progress(app, task_id, step::PLAN, status::RUNNING, "正在规划多路检索策略");
+    } else {
+        emit_progress(
+            app,
+            task_id,
+            step::PLAN,
+            status::RUNNING,
+            &format!("{quota_notice}；正在规划多路检索策略"),
+        );
     }
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    if available.is_empty() {
+        let empty_msg = if !quota_exhausted.is_empty() {
+            format!(
+                "任务所选情报源（{}）今日或本月配额均已用满，请明日再试或在设置页调整配额上限",
+                quota_exhausted.join("、")
+            )
+        } else {
+            "任务没有可用的情报源，请检查信源开关与密钥配置".to_string()
+        };
+        emit_progress(app, task_id, step::PLAN, status::WARN, &empty_msg);
+    }
     let recent_titles = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         recent_brief_titles_for_task(&conn, task_id).unwrap_or_default()
@@ -677,6 +777,7 @@ pub async fn run_task(
         cfg,
         &task,
         &available,
+        &remaining_map,
         &planner_profile,
         &prefs_summary,
         &today,
@@ -700,29 +801,49 @@ pub async fn run_task(
     }
 
     if degraded {
-        emit_progress(app, task_id, step::PLAN, status::WARN, "模型规划不可用，已降级为规则拆词检索");
-    } else if !available.is_empty() {
-        let sources: Vec<String> = {
-            let mut seen: Vec<String> = Vec::new();
-            for q in &plan.queries {
-                if !seen.contains(&q.provider_id) {
-                    seen.push(q.provider_id.clone());
-                }
-            }
-            seen
+        let msg = if quota_notice.is_empty() {
+            "模型规划不可用，已降级为规则拆词检索".to_string()
+        } else {
+            format!("{quota_notice}；模型规划不可用，已降级为规则拆词检索")
         };
-        emit_progress(app, task_id, step::PLAN, status::DONE,
-            &format!("规划 {} 路检索，覆盖信源：{}；规划思路：{}", plan.queries.len(), sources.join("、"), plan.rationale));
+        emit_progress(app, task_id, step::PLAN, status::WARN, &msg);
+    } else if !available.is_empty() {
+        let source_summary = format_query_source_counts(&plan.queries);
+        let prefix = if quota_notice.is_empty() {
+            String::new()
+        } else {
+            format!("{quota_notice}；")
+        };
+        emit_progress(
+            app,
+            task_id,
+            step::PLAN,
+            status::DONE,
+            &format!(
+                "{prefix}规划 {} 路检索，覆盖信源：{}；规划思路：{}",
+                plan.queries.len(),
+                source_summary,
+                plan.rationale
+            ),
+        );
     }
 
     // 若规划产出了针对已记入 missing 的源的查询，移除该查询避免无效抓取
     plan.queries.retain(|q| !missing.contains(&q.provider_id));
 
-    // Step 2 · 多源并发抓取：每路子查询独立容错，单源全部失败才记入 missing
+    // Step 2 · 多源并发抓取：每路子查询独立容错与配额守门，单源全部失败才记入 missing
+    let mut task_used: HashMap<String, u32> = HashMap::new();
     emit_progress(app, task_id, step::SEARCH, status::RUNNING, &format!("并发抓取 {} 路子查询", plan.queries.len()));
     let first_queries: Vec<String> = plan.queries.iter().map(|q| q.query.clone()).collect();
     let (fetched, source_results) = fetch_queries(
-        &plan.queries, &provider_configs, &rss_feeds, since, task.max_per_source,
+        db,
+        &today,
+        &mut task_used,
+        &plan.queries,
+        &provider_configs,
+        &rss_feeds,
+        since,
+        task.max_per_source,
     )
     .await;
     for (source, (ok, fail)) in &source_results {
@@ -836,13 +957,21 @@ pub async fn run_task(
     let mut final_deep_read_ids: Vec<i64> = outcome.deep_read_ids.clone();
 
     // Step 4 · 缺口驱动的 Round 2 迭代补搜（最多 1 轮，硬上限共 2 轮搜索）
-    // 首轮审校已降级时不再追搜；首轮已选满 8 条时也不因模型附带的追搜词硬跑第二轮。
-    // Round 1 已全部失败/断连的信源（位于 missing）从 Round 2 可用列表排除，避免重复卡在已断连源上。
-    let reflect_available: Vec<PlannerProvider> = available
-        .iter()
-        .filter(|p| !missing.contains(&p.id))
-        .cloned()
-        .collect();
+    // 首轮审校已降级时不再追搜；Round 1 已全部失败/断连的信源或配额已满的信源从 Round 2 排除。
+    let reflect_available: Vec<PlannerProvider> = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        available
+            .iter()
+            .filter(|p| {
+                if missing.contains(&p.id) {
+                    return false;
+                }
+                let used = task_used.get(&p.id).copied().unwrap_or(0);
+                providers::quota::remaining_for_task(&conn, &p.id, &today, used) != Some(0)
+            })
+            .cloned()
+            .collect()
+    };
     let all_sources_failed = reflect_available.is_empty();
     let community_only_titles: Vec<String> = selected
         .iter()
@@ -850,22 +979,35 @@ pub async fn run_task(
         .map(|c| c.item.title.clone())
         .take(4)
         .collect();
-    let non_community_count = selected
+    let community_count = selected
         .iter()
-        .filter(|c| !matches!(c.item.source.as_str(), "zhihu_site" | "zhihu_global"))
+        .filter(|c| matches!(c.item.source.as_str(), "zhihu_site" | "zhihu_global"))
         .count();
-    let has_primary_provider = reflect_available
+    let primary_or_news_count = selected
         .iter()
-        .any(|p| matches!(p.id.as_str(), "google_news" | "tavily" | "exa" | "arxiv"));
-    let needs_primary_trace =
-        !community_only_titles.is_empty() && has_primary_provider && non_community_count < 3;
+        .filter(|c| {
+            let tier = c
+                .detail
+                .get("sourceTier")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| crate::agent::rerank::default_source_tier(&c.item.source));
+            matches!(tier, "primary" | "news")
+        })
+        .count();
+    let has_primary_news_provider = reflect_available
+        .iter()
+        .any(|p| matches!(p.id.as_str(), "brightdata" | "google_news" | "tavily" | "exa"));
+    // 首轮入选社区源占比 > 50% 或一手/新闻条数为 0，且有一手新闻源仍有剩余配额时，触发向上溯源
+    let needs_primary_trace = !selected.is_empty()
+        && has_primary_news_provider
+        && (community_count * 2 > selected.len() || primary_or_news_count == 0);
 
     let need_round2 = !rerank_degraded
         && !all_sources_failed
         && !available.is_empty()
         && (selected.len() < 5
             || (!outcome.missing_angles.is_empty() && selected.len() < 8)
-            || (needs_primary_trace && selected.len() < 8));
+            || needs_primary_trace);
     if need_round2 {
         // 主审校已减负，不再生成追搜词；补搜统一由轻量的独立反思调用生成
         let missing_label = if !outcome.missing_angles.is_empty() {
@@ -889,10 +1031,14 @@ pub async fn run_task(
             }
         );
         if needs_primary_trace {
-            situation.push_str(&format!(
-                "；以下热点首轮仅命中社区讨论，请优先向一手新闻/官方/论文源溯源首发：{}",
-                community_only_titles.join("；")
-            ));
+            if !community_only_titles.is_empty() {
+                situation.push_str(&format!(
+                    "；以下热点首轮仅命中社区讨论，请优先向一手新闻/官方/论文源溯源首发：{}",
+                    community_only_titles.join("；")
+                ));
+            } else {
+                situation.push_str("；首轮入选缺少一手发布与一线新闻报道，请优先向一手新闻源补充最新事实");
+            }
         }
         let rejected_summary = summarize_rejections(&outcome.filtered);
         let supplementary: Vec<crate::agent::rerank::ReflectionQuery> =
@@ -931,7 +1077,14 @@ pub async fn run_task(
             let mut reflect_terms = plan_terms.clone();
             reflect_terms.extend(plan_search_terms(&reflect_subqueries));
             let (fetched2, results2) = fetch_queries(
-                &reflect_subqueries, &provider_configs, &rss_feeds, reflect_since, task.max_per_source,
+                db,
+                &today,
+                &mut task_used,
+                &reflect_subqueries,
+                &provider_configs,
+                &rss_feeds,
+                reflect_since,
+                task.max_per_source,
             )
             .await;
             // 抓回条数累加，避免汇报里出现"抓回 < 入选"的穿帮
@@ -1824,6 +1977,7 @@ fn score_item(
     let authority = match item.source.as_str() {
         "arxiv" => 1.0,
         "rss" => 0.92,
+        "brightdata" => 0.91,
         "google_news" => 0.90,
         "tavily" | "exa" => 0.88,
         "zhihu_site" => 0.72,

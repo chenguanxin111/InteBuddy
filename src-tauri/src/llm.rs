@@ -150,7 +150,7 @@ const SYSTEM_PROMPT: &str = r#"你是 InteBuddy 的任务配置解析器。把�
 - blocks：屏蔽词数组，用户没提就返回空数组
 - goal：自然语言监控目标，一句话说清核心关注信号与排除边界（不超过 300 字），用户没提就返回空字符串
 - angles：关注维度数组，2-4 个互补的子方向，用户没提就返回空数组
-- sources：数组，取值只能是 zhihu_site、zhihu_global、arxiv、google_news、rss、tavily、exa；实时新闻与行业首发优先用 google_news 或 tavily，论文科研类用 arxiv，社区观点解读可用 zhihu_global / zhihu_site，订阅源用 rss，英文深度内容用 exa
+- sources：数组，取值只能是 zhihu_site、zhihu_global、arxiv、google_news、brightdata、rss、tavily、exa；实时新闻与行业首发优先用 brightdata、google_news 或 tavily，论文科研类用 arxiv，社区观点解读可用 zhihu_global / zhihu_site，订阅源用 rss，英文深度内容用 exa
 - freq：{ "type": "manual"|"daily"|"weekly", "time": "HH:MM" }
 - freqDays：仅 weekly 使用，1-7 的整数数组（1=周一），为空视为周一
 - timeWindowDays：检索时间窗天数；每日（daily）任务默认建议 3，每周或手动任务默认 7
@@ -186,7 +186,7 @@ B. 用户在询问、分析、总结上下文内容，或普通提问 → mode=a
 1. answer 模式必须基于提供的上下文回答，不得编造上下文里没有的事实；涉及具体条目时在正文中写明来源标题。
    若上下文为空数组，说明本轮没有额外挂载条目：直接基于用户消息作答或追问必要信息，不要回答"没有收到上下文/上下文为空"。
 2. 回答控制在 300 字以内，先结论后依据。需要横向对比或罗列多条数据时，使用标准 Markdown 表格（表头 + |---| 分隔行）。
-3. plan 模式的 draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、goal（自然语言监控目标，说清核心关注信号与排除边界，可留空）、angles（2-4 个互补关注维度，可留空）、sources（zhihu_site/zhihu_global/arxiv/rss/tavily/exa）、freq{type,time}、freqDays（weekly 的星期数组，1-7）、timeWindowDays（默认 7）、maxPerSource（默认 20）、missing、question。
+3. plan 模式的 draft 字段：name、topics、keywords（5-8 个，含同义词与英文写法）、blocks、goal（自然语言监控目标，说清核心关注信号与排除边界，可留空）、angles（2-4 个互补关注维度，可留空）、sources（zhihu_site/zhihu_global/arxiv/google_news/brightdata/rss/tavily/exa）、freq{type,time}、freqDays（weekly 的星期数组，1-7）、timeWindowDays（默认 7）、maxPerSource（默认 20）、missing、question。
 4. update 时 draft 必须是修改后的完整配置，只改用户明确提到的字段；taskId 必须来自任务列表。未改动的 goal 与 angles 必须原样保留。
 5. 已生效的任务同样可以修改：用户要求改时间/频率/关键词/屏蔽词/信源时必须输出 action=update 的 plan，不要回答“无法修改/没有权限”。
 6. 结合“最近对话记录”和“当前阅读视角”理解省略表达：用户只说“把时间改成 0:15”“这次改成 0:30”时，根据上一轮提到的任务名、正在查看的任务 ID 和已生效任务列表定位 taskId，action 用 update。
@@ -1879,7 +1879,14 @@ fn normalize_with(draft: &mut TaskDraft, providers: &[ProviderOption], filter_so
     draft.sources.retain(|s| {
         matches!(
             s.as_str(),
-            "zhihu_site" | "zhihu_global" | "arxiv" | "google_news" | "rss" | "tavily" | "exa"
+            "zhihu_site"
+                | "zhihu_global"
+                | "arxiv"
+                | "google_news"
+                | "brightdata"
+                | "rss"
+                | "tavily"
+                | "exa"
         )
     });
 
@@ -1984,9 +1991,9 @@ fn fallback_source(providers: &[ProviderOption], keywords: &[String]) -> Option<
         .iter()
         .any(|keyword| keyword.chars().any(|c| c.is_ascii_alphabetic()));
     let order: &[&str] = if has_ascii {
-        &["arxiv", "google_news", "tavily", "exa", "zhihu_global", "zhihu_site", "rss"]
+        &["arxiv", "brightdata", "google_news", "tavily", "exa", "zhihu_global", "zhihu_site", "rss"]
     } else {
-        &["google_news", "tavily", "zhihu_global", "exa", "zhihu_site", "rss", "arxiv"]
+        &["brightdata", "google_news", "tavily", "zhihu_global", "exa", "zhihu_site", "rss", "arxiv"]
     };
 
     order

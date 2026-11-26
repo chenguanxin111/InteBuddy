@@ -26,6 +26,8 @@ export type ExportBrief = {
 
 const SOURCE_LABEL: Record<string, string> = {
   arxiv: "arXiv",
+  google_news: "Google 新闻",
+  brightdata: "Bright Data",
   rss: "RSS",
   zhihu_site: "知乎站内",
   zhihu_global: "知乎全网",

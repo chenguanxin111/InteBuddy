@@ -757,7 +757,7 @@ pub fn tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "search_intel",
-                "description": "联网检索最新情报。不传 provider 时自动选择可用的 Tavily/Exa/知乎/arXiv 源，返回最多 6 条结果。",
+                "description": "联网检索最新情报。不传 provider 时自动选择可用且有配额的 Bright Data/Tavily/Exa/Google 新闻/知乎/arXiv 源，返回最多 6 条结果。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -765,7 +765,7 @@ pub fn tools_schema() -> Value {
                         "provider": {
                             "type": "string",
                             "description": "可选：指定情报源",
-                            "enum": ["tavily", "exa", "google_news", "zhihu_global", "zhihu_site", "arxiv"]
+                            "enum": ["brightdata", "tavily", "exa", "google_news", "zhihu_global", "zhihu_site", "arxiv"]
                         },
                         "time_window_days": { "type": "integer", "description": "只保留最近多少天内发布的结果，可选" }
                     },
@@ -877,7 +877,7 @@ pub fn tools_schema() -> Value {
                         "angles": { "type": "array", "items": { "type": "string" }, "description": "可选：2-4 个互补的关注维度/子方向。每项必须是 4-12 字的精炼短标签（如「整机厂商与量产」「核心零部件供应链」「VLA 与具身智能」），严禁在标签里塞入括号举例；具体厂商名单与展开说明统一写进 goal" },
                         "sources": {
                             "type": "array",
-                            "items": { "type": "string", "enum": ["zhihu_site", "zhihu_global", "arxiv", "google_news", "rss", "tavily", "exa"] }
+                            "items": { "type": "string", "enum": ["zhihu_site", "zhihu_global", "arxiv", "google_news", "brightdata", "rss", "tavily", "exa"] }
                         },
                         "freq_type": { "type": "string", "enum": ["manual", "daily", "weekly"] },
                         "freq_time": { "type": "string", "description": "执行时间 HH:MM，支持 0:32 这类写法，后端会自动补零" },
@@ -1158,23 +1158,53 @@ fn tool_warning_label(name: &str, payload: &Value) -> Option<String> {
     None
 }
 
-/// 联网检索：按优先级自动挑选可用源，清空日报域名白名单，返回最多 6 条紧凑结果
+/// 联网检索：按优先级自动挑选可用且有配额的源，清空日报域名白名单，返回最多 6 条紧凑结果；
+/// 若首选源已达日/月配额上限，自动切换至下一个有配额的可用源。
 async fn tool_search_intel(db: &Arc<Mutex<Connection>>, args: &Value) -> Result<Value, String> {
     let query = arg_str(args, "query").ok_or_else(|| "缺少 query 参数".to_string())?;
     let provider = arg_str(args, "provider");
     let days = arg_i64(args, "time_window_days").filter(|days| *days > 0);
+    let today = providers::quota::local_today();
 
-    let (configs, available_ids) = {
+    let (configs, available_ids, quota_ok_ids, exhausted_ids) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let configs = providers::load_configs(&conn);
         let available_ids: Vec<String> =
             providers::available(&conn).into_iter().map(|item| item.id).collect();
-        (configs, available_ids)
+        let mut quota_ok_ids = Vec::new();
+        let mut exhausted_ids = Vec::new();
+        for id in &available_ids {
+            if providers::quota::remaining_daily_monthly(&conn, id, &today) == Some(0) {
+                exhausted_ids.push(id.clone());
+            } else {
+                quota_ok_ids.push(id.clone());
+            }
+        }
+        (configs, available_ids, quota_ok_ids, exhausted_ids)
     };
 
-    let sources = match plan_sources(provider.as_deref(), &available_ids) {
+    if let Some(ref requested) = provider {
+        if exhausted_ids.iter().any(|id| id == requested) {
+            return Ok(json!({
+                "message": format!("情报源 {requested} 今日或本月配额已满，请切换其他可用源或在设置页调整配额上限。"),
+                "results": []
+            }));
+        }
+    }
+
+    let sources = match plan_sources(provider.as_deref(), &quota_ok_ids) {
         Ok(sources) => sources,
-        Err(message) => return Ok(json!({ "message": message, "results": [] })),
+        Err(message) => {
+            let final_msg = if provider.is_none() && !available_ids.is_empty() && !exhausted_ids.is_empty() {
+                format!(
+                    "当前可用联网情报源（{}）今日或本月配额均已用满，请明日再试或在设置页调整配额上限。",
+                    exhausted_ids.join("、")
+                )
+            } else {
+                message
+            };
+            return Ok(json!({ "message": final_msg, "results": [] }));
+        }
     };
 
     let since_secs = days.map(|days| chrono::Utc::now().timestamp() - days * 86_400);
@@ -1200,6 +1230,12 @@ async fn tool_search_intel(db: &Arc<Mutex<Connection>>, args: &Value) -> Result<
         };
         match providers::search(source, &req, cfg, &[]).await {
             Ok(items) => {
+                // brightdata 仅 HTTP 2xx 成功才扣减；tavily/exa 同样在有效响应时记 1 次用量
+                if providers::quota::is_metered(source) {
+                    if let Ok(conn) = db.lock() {
+                        let _ = providers::quota::record_usage(&conn, source, &today, 1);
+                    }
+                }
                 for item in items {
                     if results.len() >= 6 {
                         break;
@@ -1229,13 +1265,13 @@ async fn tool_search_intel(db: &Arc<Mutex<Connection>>, args: &Value) -> Result<
     }))
 }
 
-/// 选择检索源：指定 provider 时只用一个；否则按 tavily、exa、zhihu_global、zhihu_site、arxiv 取前 2 个
+/// 选择检索源：指定 provider 时只用一个；否则按 brightdata、tavily、exa、google_news、zhihu_global、zhihu_site、arxiv 取前 2 个
 fn plan_sources(provider: Option<&str>, available: &[String]) -> Result<Vec<String>, String> {
     match provider {
         Some(id) => {
             if id == "rss" {
                 return Err(
-                    "rss 订阅源不支持即时联网检索，请改用 tavily / exa / 知乎 / arXiv".to_string(),
+                    "rss 订阅源不支持即时联网检索，请改用 brightdata / tavily / exa / google_news / 知乎 / arXiv".to_string(),
                 );
             }
             if !available.iter().any(|item| item == id) {
@@ -1251,7 +1287,8 @@ fn plan_sources(provider: Option<&str>, available: &[String]) -> Result<Vec<Stri
             Ok(vec![id.to_string()])
         }
         None => {
-            const PREFERRED: [&str; 6] = [
+            const PREFERRED: [&str; 7] = [
+                "brightdata",
                 "tavily",
                 "exa",
                 "google_news",
@@ -1266,7 +1303,7 @@ fn plan_sources(provider: Option<&str>, available: &[String]) -> Result<Vec<Stri
                 .map(|id| id.to_string())
                 .collect();
             if sources.is_empty() {
-                Err("当前没有可用联网情报源，请在设置页启用并配置 Tavily / Exa / 知乎 / arXiv 任一来源。"
+                Err("当前没有可用联网情报源，请在设置页启用并配置 Bright Data / Tavily / Exa / Google 新闻 / 知乎 / arXiv 任一来源。"
                     .to_string())
             } else {
                 Ok(sources)

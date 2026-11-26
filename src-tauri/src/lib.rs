@@ -2548,6 +2548,7 @@ fn list_providers(state: State<'_, AppState>) -> Result<Vec<providers::ProviderM
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn save_provider_config(
     state: State<'_, AppState>,
     id: String,
@@ -2556,6 +2557,11 @@ fn save_provider_config(
     domains: Option<String>,
     search_db: Option<String>,
     search_depth: Option<String>,
+    zone: Option<String>,
+    search_mode: Option<String>,
+    monthly_quota: Option<u32>,
+    daily_quota_limit: Option<u32>,
+    per_task_limit: Option<u32>,
 ) -> Result<providers::ProviderMeta, String> {
     if !providers::exists(&id) {
         return Err(format!("未知情报源 {id}"));
@@ -2570,6 +2576,11 @@ fn save_provider_config(
         domains.as_deref(),
         search_db.as_deref(),
         search_depth.as_deref(),
+        zone.as_deref(),
+        search_mode.as_deref(),
+        monthly_quota,
+        daily_quota_limit,
+        per_task_limit,
     )
     .map_err(|e| format!("保存情报源配置失败: {e}"))?;
 
@@ -2610,6 +2621,13 @@ async fn test_provider(
 
     let started = std::time::Instant::now();
     let items = providers::search(&id, &req, &cfg, &feeds).await?;
+
+    if providers::quota::is_metered(&id) {
+        if let Ok(conn) = state.db.lock() {
+            let today = providers::quota::local_today();
+            let _ = providers::quota::record_usage(&conn, &id, &today, 1);
+        }
+    }
 
     Ok(serde_json::json!({
         "latencyMs": started.elapsed().as_millis() as u64,

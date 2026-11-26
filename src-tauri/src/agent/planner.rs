@@ -1,6 +1,6 @@
 // 查询策略规划与补抓候选筛选：把“怎么搜、补抓哪些”从 runner 中剥离出来。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -18,6 +18,16 @@ pub struct PlannerProvider {
     pub name: String,
     pub languages: Vec<String>,
     pub supports_domain_filter: bool,
+}
+
+/// 单个信源在本轮检索规划中的预算与角色分工
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderBudget {
+    pub provider_id: String,
+    pub target_queries: usize,
+    pub max_queries: usize,
+    pub role: String,
 }
 
 /// 单组子查询计划
@@ -103,15 +113,16 @@ const PLANNER_PROMPT: &str = r#"你是 InteBuddy 的情报检索规划器。输�
 4. 参考 recentBriefTitles（该任务最近已推送的标题）：避免重复检索上期已充分报道过的旧事件，改为追其后续进展或换新的切面。
 5. providerId 必须来自输入 providers 的 id，禁止编造未提供的情报源，且尽量覆盖所有可用源。
 6. 给 arxiv 的 query 只能使用英文检索词或英文短语（arXiv 是英文学术库），中文词不会被命中；可用逗号或 OR 分隔多个英文短语。
-7. 中文源（zhihu_site / zhihu_global）用中文检索词；google_news、tavily、exa 均支持中英文，但给 google_news 的检索词必须保持 2 到 4 个核心短语（空格分隔，禁止长串 AND/OR 或复杂语法），且单次任务最多分配 2 到 3 路给 google_news；rss 用简短关键词。
-8. domains 只有在 provider 的 supportsDomainFilter 为 true 时才有意义，否则留空数组；不要编造域名。
-9. 每组 query 都不能为空字符串。
-10. rationale 和每条 reason 用简短中文说明，方便用户看懂 Agent 为什么这么搜。
-11. 严禁为 taskPreferences 中标注【少推/避开】的主题、以及 blocks（屏蔽词）中的主题规划任何检索词；标注【多推/偏好】的主题可以适当倾斜。
-12. 【反茧房】必须以当前任务自身的 topics、angles 与 keywords 为核心展开检索，禁止因为 userProfile 里的个人身份、专业或兴趣，把跨领域任务强行掰偏成个人偏好方向。
-13. 【广度保底】4 到 6 路查询中至少保留 1 路覆盖该任务领域的广度视角或重要行业进展，不要把全部查询都缩窄成极窄细分词，确保能捕捉该领域真正重大的变化。
-14. userProfile 只用于理解阅读深度与噪音过滤，不构成对任务主题的收窄；taskPreferences 里的【少推/避开】红线只用于排除，绝不为它们生成任何检索词。
-15. 只输出 JSON，不要解释或代码块标记。"#;
+7. 中文源（zhihu_site / zhihu_global）用中文检索词；brightdata、google_news、tavily、exa 均支持中英文，但给 brightdata 与 google_news 的检索词必须保持 2 到 4 个核心短语（空格分隔，不要用冗长逗号串、长串 AND/OR 或复杂语法）；rss 用简短关键词。
+8. 严格参考输入中的 providerBudgets（各源建议路数 targetQueries、硬上限 maxQueries 与角色 role）：主力搜索源（brightdata / tavily / exa / google_news）之间应均衡分工、跨源互补（一手快讯源追最新事实、深度搜索与 RSS 追原文分析、社区源仅做观点补充），不要把全部路数堆到单一信源上，也不要超出任何源的 maxQueries。
+9. domains 只有在 provider 的 supportsDomainFilter 为 true 时才有意义，否则留空数组；不要编造域名。
+10. 每组 query 都不能为空字符串。
+11. rationale 和每条 reason 用简短中文说明，方便用户看懂 Agent 为什么这么搜。
+12. 严禁为 taskPreferences 中标注【少推/避开】的主题、以及 blocks（屏蔽词）中的主题规划任何检索词；标注【多推/偏好】的主题可以适当倾斜。
+13. 【反茧房】必须以当前任务自身的 topics、angles 与 keywords 为核心展开检索，禁止因为 userProfile 里的个人身份、专业或兴趣，把跨领域任务强行掰偏成个人偏好方向。
+14. 【广度保底】4 到 6 路查询中至少保留 1 路覆盖该任务领域的广度视角或重要行业进展，不要把全部查询都缩窄成极窄细分词，确保能捕捉该领域真正重大的变化。
+15. userProfile 只用于理解阅读深度与噪音过滤，不构成对任务主题的收窄；taskPreferences 里的【少推/避开】红线只用于排除，绝不为它们生成任何检索词。
+16. 只输出 JSON，不要解释或代码块标记。"#;
 
 /// 从模型输出中容错解析检索计划：支持围栏、前后叙述文字、字段缺失或类型异常。
 pub fn parse_plan(content: &str) -> Result<SearchPlan, String> {
@@ -222,6 +233,14 @@ pub fn normalize_plan(
             google_news_count += 1;
         }
 
+        if query.provider_id == "brightdata" {
+            let compact = sanitize_google_news_query(&query.query);
+            if compact.is_empty() {
+                continue;
+            }
+            query.query = compact;
+        }
+
         if query.provider_id == "arxiv" {
             let mut phrases = arxiv_english_phrases(&query.query);
             if phrases.is_empty() {
@@ -242,7 +261,7 @@ pub fn normalize_plan(
         // zhihu_global 一律清空，执行时只用用户在设置里配置的 domains。
         if query.provider_id == "zhihu_global" {
             query.domains.clear();
-        } else if matches!(query.provider_id.as_str(), "tavily" | "exa") {
+        } else if matches!(query.provider_id.as_str(), "tavily" | "exa" | "brightdata") {
             let mut cleaned: Vec<String> = Vec::new();
             for domain in query.domains.drain(..) {
                 let domain = domain.trim().to_lowercase();
@@ -368,12 +387,388 @@ pub fn fallback_plan(task: &TaskConfig, available: &[PlannerProvider]) -> Search
     }
 }
 
+fn is_primary_engine(id: &str) -> bool {
+    matches!(id, "brightdata" | "tavily" | "exa" | "google_news")
+}
+
+fn is_community_source(id: &str) -> bool {
+    matches!(id, "zhihu_site" | "zhihu_global")
+}
+
+fn provider_role_label(id: &str) -> &'static str {
+    match id {
+        "brightdata" | "google_news" => "一手实时新闻主力",
+        "tavily" | "exa" => "深度检索主力",
+        "rss" => "一手订阅源",
+        "arxiv" => "英文学术论文",
+        "zhihu_site" | "zhihu_global" => "社区观点补充",
+        _ => "通用检索",
+    }
+}
+
+/// 配额感知的多源预算计算：
+/// - 在 total_slots（上限 6 路）内优先让多个搜索主力源均衡分摊，受剩余配额裁剪；
+/// - 只要存在至少一个一手或实时新闻源，社区源合计预算上限严格控制在 1-2 路；
+/// - rss 与 arxiv 各自保留合理席位（各 1 路），不挤占实时新闻主力。
+pub fn compute_provider_budgets(
+    available: &[PlannerProvider],
+    remaining_map: &HashMap<String, Option<u32>>,
+    total_slots: usize,
+) -> Vec<ProviderBudget> {
+    let slots = total_slots.min(6);
+    if available.is_empty() || slots == 0 {
+        return available
+            .iter()
+            .map(|p| ProviderBudget {
+                provider_id: p.id.clone(),
+                target_queries: 0,
+                max_queries: 0,
+                role: provider_role_label(&p.id).to_string(),
+            })
+            .collect();
+    }
+
+    let hard_caps: HashMap<&str, usize> = available
+        .iter()
+        .map(|p| {
+            let mut cap = remaining_map
+                .get(&p.id)
+                .copied()
+                .flatten()
+                .map(|v| v as usize)
+                .unwrap_or(slots)
+                .min(slots);
+            if p.id == "google_news" {
+                cap = cap.min(3);
+            }
+            (p.id.as_str(), cap)
+        })
+        .collect();
+
+    let active_primary: Vec<&str> = available
+        .iter()
+        .filter(|p| is_primary_engine(&p.id) && hard_caps[p.id.as_str()] > 0)
+        .map(|p| p.id.as_str())
+        .collect();
+    let active_fixed: Vec<&str> = available
+        .iter()
+        .filter(|p| matches!(p.id.as_str(), "rss" | "arxiv") && hard_caps[p.id.as_str()] > 0)
+        .map(|p| p.id.as_str())
+        .collect();
+    let active_community: Vec<&str> = available
+        .iter()
+        .filter(|p| is_community_source(&p.id) && hard_caps[p.id.as_str()] > 0)
+        .map(|p| p.id.as_str())
+        .collect();
+    let has_non_community = !active_primary.is_empty() || !active_fixed.is_empty();
+
+    let mut targets: HashMap<&str, usize> = available.iter().map(|p| (p.id.as_str(), 0)).collect();
+    let mut maxes: HashMap<&str, usize> = available.iter().map(|p| (p.id.as_str(), 0)).collect();
+    let mut used = 0usize;
+
+    // 1. 固定席位：rss 与 arxiv 各保留 1 路（不挤占新闻主力）
+    for &id in &active_fixed {
+        let cap = hard_caps[id].min(1);
+        maxes.insert(id, cap);
+        if used < slots && cap > 0 {
+            targets.insert(id, 1);
+            used += 1;
+        }
+    }
+
+    // 2. 社区源席位：只要存在一手/实时新闻/学术源，社区源合计上限严格控制在 1-2 路
+    if !active_community.is_empty() {
+        if has_non_community {
+            let combined_cap = if active_community.len() == 1 && active_primary.len() >= 2 {
+                1
+            } else {
+                2
+            };
+            let mut comm_max_left = combined_cap;
+            for &id in &active_community {
+                let per_cap = if active_community.len() >= 2 { 1 } else { comm_max_left };
+                let cap = hard_caps[id].min(per_cap).min(comm_max_left);
+                maxes.insert(id, cap);
+                comm_max_left = comm_max_left.saturating_sub(cap);
+            }
+            // 为主力源先预留至少 1 路/源，再给社区源分 target
+            let reserve_for_primary = active_primary.len().min(slots.saturating_sub(used));
+            let mut comm_target_budget = slots
+                .saturating_sub(used + reserve_for_primary)
+                .min(combined_cap);
+            for &id in &active_community {
+                if comm_target_budget == 0 {
+                    break;
+                }
+                let cap = maxes[id];
+                if cap > 0 {
+                    targets.insert(id, 1);
+                    used += 1;
+                    comm_target_budget -= 1;
+                }
+            }
+        } else {
+            // 仅社区源可用时，在社区源之间均衡分摊全部路数
+            let mut rem = slots.saturating_sub(used);
+            let mut progress = true;
+            while rem > 0 && progress {
+                progress = false;
+                for &id in &active_community {
+                    if rem == 0 {
+                        break;
+                    }
+                    let cur = targets[id];
+                    if cur < hard_caps[id] {
+                        targets.insert(id, cur + 1);
+                        used += 1;
+                        rem -= 1;
+                        progress = true;
+                    }
+                }
+            }
+            for &id in &active_community {
+                maxes.insert(id, targets[id].max(1).min(hard_caps[id]));
+            }
+        }
+    }
+
+    // 3. 主力搜索源之间均衡分摊剩余名额，并受剩余配额硬上限裁剪
+    if !active_primary.is_empty() {
+        let mut rem = slots.saturating_sub(used);
+        let mut progress = true;
+        while rem > 0 && progress {
+            progress = false;
+            for &id in &active_primary {
+                if rem == 0 {
+                    break;
+                }
+                let cur = targets[id];
+                if cur < hard_caps[id] {
+                    targets.insert(id, cur + 1);
+                    used += 1;
+                    rem -= 1;
+                    progress = true;
+                }
+            }
+        }
+        for &id in &active_primary {
+            // 多主力源共存时将 max_queries 锚定到均衡分摊后的 target_queries（受硬上限裁剪），
+            // 防止单个主力源吃满 6 路挤垮其余源的配额与覆盖面。
+            let cap = if active_primary.len() == 1 {
+                slots.min(hard_caps[id])
+            } else {
+                targets[id].min(hard_caps[id])
+            };
+            maxes.insert(id, cap);
+        }
+
+        // 若主力源因配额紧张仍留有空余路数，温和补回给仍有余量的社区源（合计仍不超 2）
+        let mut leftover = slots.saturating_sub(used);
+        if leftover > 0 && !active_community.is_empty() && has_non_community {
+            let mut comm_total: usize = active_community.iter().map(|id| targets[id]).sum();
+            for &id in &active_community {
+                if leftover == 0 || comm_total >= 2 {
+                    break;
+                }
+                let cur = targets[id];
+                let cap = maxes[id].min(hard_caps[id]);
+                if cur < cap {
+                    targets.insert(id, cur + 1);
+                    comm_total += 1;
+                    leftover -= 1;
+                }
+            }
+        }
+    }
+
+    // 4. 兜底其他未分类源（防御性兼容未来扩展）
+    for p in available {
+        let id = p.id.as_str();
+        if !is_primary_engine(id) && !matches!(id, "rss" | "arxiv") && !is_community_source(id) {
+            let cap = hard_caps[id];
+            maxes.insert(id, cap);
+            if used < slots && cap > 0 {
+                targets.insert(id, 1);
+                used += 1;
+            }
+        }
+    }
+
+    available
+        .iter()
+        .map(|p| ProviderBudget {
+            provider_id: p.id.clone(),
+            target_queries: targets[p.id.as_str()],
+            max_queries: maxes[p.id.as_str()],
+            role: provider_role_label(&p.id).to_string(),
+        })
+        .collect()
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3400}'..='\u{4dbf}').contains(&c))
+}
+
+/// 检查一条查询是否适合重分配到目标信源：
+/// - 绝不把纯中文查询分给 arxiv；
+/// - 仅中文源（知乎）不承接纯英文无中文查询（除非目标支持英文）。
+fn is_reassign_compatible(target: &PlannerProvider, query: &str) -> bool {
+    if target.id == "arxiv" {
+        let phrases = arxiv_english_phrases(query);
+        return providers::arxiv::build_query(&phrases).is_some();
+    }
+    if target.id == "rss" {
+        return true;
+    }
+    let supports_en = target.languages.iter().any(|l| l == "en");
+    let supports_zh = target.languages.iter().any(|l| l == "zh");
+    let has_cjk = contains_cjk(query);
+    if has_cjk && !supports_zh {
+        return false;
+    }
+    if !has_cjk && !supports_en {
+        return false;
+    }
+    true
+}
+
+/// 代码级确定性重平衡：在 parse_plan + normalize_plan 之后执行，防止模型偏科或超额。
+/// - 超出某源 budget.max_queries（或社区源合计超 2 路）的查询按轮转重分配给仍有余量且语言兼容的源；
+/// - 重分配时按目标能力清空不支持的 domains、对 brightdata/google_news 精简短语、对 arxiv 转为合法英文语法；
+/// - 若所有可用源均无剩余预算，则直接丢弃溢出查询。
+pub fn rebalance_plan_queries(
+    queries: Vec<SubQuery>,
+    available: &[PlannerProvider],
+    budgets: &[ProviderBudget],
+) -> Vec<SubQuery> {
+    if queries.is_empty() || budgets.is_empty() {
+        return Vec::new();
+    }
+
+    let max_map: HashMap<&str, usize> = budgets
+        .iter()
+        .map(|b| (b.provider_id.as_str(), b.max_queries))
+        .collect();
+    let provider_map: HashMap<&str, &PlannerProvider> =
+        available.iter().map(|p| (p.id.as_str(), p)).collect();
+    let has_non_community_budget = budgets
+        .iter()
+        .any(|b| !is_community_source(&b.provider_id) && b.max_queries > 0);
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut comm_total = 0usize;
+    let mut kept: Vec<SubQuery> = Vec::new();
+    let mut overflow: Vec<SubQuery> = Vec::new();
+
+    for q in queries {
+        let max_q = max_map.get(q.provider_id.as_str()).copied().unwrap_or(0);
+        let cur = counts.get(&q.provider_id).copied().unwrap_or(0);
+        let comm_blocked = has_non_community_budget
+            && is_community_source(&q.provider_id)
+            && comm_total >= 2;
+        if cur < max_q && !comm_blocked {
+            *counts.entry(q.provider_id.clone()).or_insert(0) += 1;
+            if is_community_source(&q.provider_id) {
+                comm_total += 1;
+            }
+            kept.push(q);
+        } else {
+            overflow.push(q);
+        }
+    }
+
+    // 轮转顺序：优先把溢出查询分配给仍有余量的主力搜索源，再考虑其余可用源
+    let mut candidate_order: Vec<&str> = budgets
+        .iter()
+        .filter(|b| is_primary_engine(&b.provider_id) && b.max_queries > 0)
+        .map(|b| b.provider_id.as_str())
+        .collect();
+    for b in budgets {
+        if !is_primary_engine(&b.provider_id) && b.max_queries > 0 {
+            candidate_order.push(b.provider_id.as_str());
+        }
+    }
+
+    let mut cursor = 0usize;
+    for mut q in overflow {
+        if kept.len() >= 6 || candidate_order.is_empty() {
+            break;
+        }
+        let n = candidate_order.len();
+        let mut reassigned = false;
+        for step in 0..n {
+            let idx = (cursor + step) % n;
+            let target_id = candidate_order[idx];
+            let max_q = max_map.get(target_id).copied().unwrap_or(0);
+            let cur = counts.get(target_id).copied().unwrap_or(0);
+            if cur >= max_q {
+                continue;
+            }
+            if has_non_community_budget && is_community_source(target_id) && comm_total >= 2 {
+                continue;
+            }
+            let Some(target) = provider_map.get(target_id).copied() else {
+                continue;
+            };
+            if !is_reassign_compatible(target, &q.query) {
+                continue;
+            }
+
+            // 按目标信源契约清洗查询词与域名
+            let mut next_query = q.query.clone();
+            if target.id == "arxiv" {
+                let phrases = arxiv_english_phrases(&next_query);
+                let Some(valid) = providers::arxiv::build_query(&phrases) else {
+                    continue;
+                };
+                next_query = valid;
+            } else if matches!(target.id.as_str(), "google_news" | "brightdata") {
+                let compact = sanitize_google_news_query(&next_query);
+                if compact.is_empty() {
+                    continue;
+                }
+                next_query = compact;
+            }
+
+            q.provider_id = target.id.clone();
+            q.query = next_query;
+            if !target.supports_domain_filter || target.id == "zhihu_global" {
+                q.domains.clear();
+            } else if matches!(target.id.as_str(), "tavily" | "exa" | "brightdata") {
+                q.domains.retain(|d| is_valid_domain(d));
+                q.domains.truncate(3);
+            }
+            if q.reason.trim().is_empty() {
+                q.reason = "按配额均衡重分配".to_string();
+            } else if !q.reason.contains("均衡重分配") {
+                q.reason.push_str("（按配额均衡重分配）");
+            }
+
+            *counts.entry(target.id.clone()).or_insert(0) += 1;
+            if is_community_source(&target.id) {
+                comm_total += 1;
+            }
+            kept.push(q);
+            cursor = (idx + 1) % n;
+            reassigned = true;
+            break;
+        }
+        let _ = reassigned;
+    }
+
+    kept.truncate(6);
+    kept
+}
+
 /// 调用模型生成检索计划；任何失败都降级为规则规划，返回 (计划, 是否降级)。
 /// today 为当前本地日期（YYYY-MM-DD），recent_brief_titles 为该任务最近 1-2 期已推送标题。
+#[allow(clippy::too_many_arguments)]
 pub async fn plan_queries(
     cfg: &LlmConfig,
     task: &TaskConfig,
     available: &[PlannerProvider],
+    remaining_map: &HashMap<String, Option<u32>>,
     user_profile: &str,
     task_preferences: &str,
     today: &str,
@@ -383,6 +778,7 @@ pub async fn plan_queries(
         return (fallback_plan(task, available), false);
     }
 
+    let budgets = compute_provider_budgets(available, remaining_map, 6);
     let providers_json: Vec<serde_json::Value> = available
         .iter()
         .map(|p| {
@@ -405,16 +801,23 @@ pub async fn plan_queries(
         "today": today,
         "recentBriefTitles": recent_brief_titles,
         "providers": providers_json,
+        "providerBudgets": budgets,
         "userProfile": user_profile,
         "taskPreferences": task_preferences,
     })
     .to_string();
 
-    let fallback = || fallback_plan(task, available);
+    let fallback = || {
+        let mut plan = fallback_plan(task, available);
+        plan.queries = rebalance_plan_queries(plan.queries, available, &budgets);
+        plan
+    };
     match crate::llm::json_completion(cfg, PLANNER_PROMPT, &user).await {
         Ok(content) => match parse_plan(&content) {
             Ok(plan) => {
-                let normalized = normalize_plan(plan, task, available);
+                let mut normalized = normalize_plan(plan, task, available);
+                normalized.queries =
+                    rebalance_plan_queries(normalized.queries, available, &budgets);
                 if normalized.queries.is_empty() {
                     crate::logging::warn("查询规划降级：模型返回合法 JSON 但校验后没有任何有效子查询（全为假 id 或不合法信源）");
                     (fallback(), true)
@@ -822,5 +1225,115 @@ mod tests {
         let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &available);
         assert_eq!(plan.queries.len(), 3, "google_news 单次任务最多 3 路");
         assert_eq!(plan.queries[0].query, "HBM4 三星 海力士 量产");
+    }
+
+    fn make_provider(id: &str, langs: &[&str], supports_domain_filter: bool) -> PlannerProvider {
+        PlannerProvider {
+            id: id.to_string(),
+            name: id.to_string(),
+            languages: langs.iter().map(|s| s.to_string()).collect(),
+            supports_domain_filter,
+        }
+    }
+
+    #[test]
+    fn compute_provider_budgets_balances_primary_engines_and_caps_community() {
+        // 仅 tavily + exa -> 各分 3 路
+        let two = vec![
+            make_provider("tavily", &["zh", "en"], true),
+            make_provider("exa", &["zh", "en"], true),
+        ];
+        let budgets = compute_provider_budgets(&two, &HashMap::new(), 6);
+        assert_eq!(budgets[0].target_queries, 3);
+        assert_eq!(budgets[1].target_queries, 3);
+
+        // brightdata + tavily + exa -> 各分 2 路
+        let three = vec![
+            make_provider("brightdata", &["zh", "en"], true),
+            make_provider("tavily", &["zh", "en"], true),
+            make_provider("exa", &["zh", "en"], true),
+        ];
+        let budgets = compute_provider_budgets(&three, &HashMap::new(), 6);
+        assert_eq!(budgets[0].target_queries, 2);
+        assert_eq!(budgets[1].target_queries, 2);
+        assert_eq!(budgets[2].target_queries, 2);
+
+        // 主力源 + RSS + 知乎双源：社区源合计上限 <= 2，受配额裁剪
+        let mixed = vec![
+            make_provider("brightdata", &["zh", "en"], true),
+            make_provider("tavily", &["zh", "en"], true),
+            make_provider("rss", &["zh", "en"], false),
+            make_provider("zhihu_site", &["zh"], false),
+            make_provider("zhihu_global", &["zh"], true),
+        ];
+        let mut rem = HashMap::new();
+        rem.insert("brightdata".to_string(), Some(1));
+        rem.insert("tavily".to_string(), Some(3));
+        let budgets = compute_provider_budgets(&mixed, &rem, 6);
+        let by_id: HashMap<&str, &ProviderBudget> =
+            budgets.iter().map(|b| (b.provider_id.as_str(), b)).collect();
+        assert_eq!(by_id["brightdata"].max_queries, 1, "应受剩余配额 1 裁剪");
+        assert!(by_id["tavily"].max_queries <= 3);
+        assert_eq!(by_id["rss"].max_queries, 1);
+        assert!(
+            by_id["zhihu_site"].max_queries + by_id["zhihu_global"].max_queries <= 2,
+            "存在一手新闻源时社区源合计预算不得超过 2 路"
+        );
+    }
+
+    #[test]
+    fn rebalance_plan_queries_redistributes_excess_and_protects_arxiv_language() {
+        let available = vec![
+            make_provider("brightdata", &["zh", "en"], true),
+            make_provider("tavily", &["zh", "en"], true),
+            make_provider("arxiv", &["en"], false),
+            make_provider("zhihu_global", &["zh"], true),
+        ];
+        let budgets = vec![
+            ProviderBudget {
+                provider_id: "brightdata".to_string(),
+                target_queries: 2,
+                max_queries: 2,
+                role: "一手实时新闻主力".to_string(),
+            },
+            ProviderBudget {
+                provider_id: "tavily".to_string(),
+                target_queries: 2,
+                max_queries: 2,
+                role: "深度检索主力".to_string(),
+            },
+            ProviderBudget {
+                provider_id: "arxiv".to_string(),
+                target_queries: 1,
+                max_queries: 1,
+                role: "英文学术论文".to_string(),
+            },
+            ProviderBudget {
+                provider_id: "zhihu_global".to_string(),
+                target_queries: 1,
+                max_queries: 1,
+                role: "社区观点补充".to_string(),
+            },
+        ];
+
+        // 模型严重偏科：把 5 路中文查询全塞给 tavily
+        let skewed: Vec<SubQuery> = (1..=5)
+            .map(|i| SubQuery {
+                provider_id: "tavily".to_string(),
+                query: format!("无人驾驶 商业化 进展 {i}"),
+                angle: "商业化".to_string(),
+                domains: vec!["reuters.com".to_string()],
+                reason: "原计划".to_string(),
+            })
+            .collect();
+
+        let balanced = rebalance_plan_queries(skewed, &available, &budgets);
+        let count_of = |id: &str| balanced.iter().filter(|q| q.provider_id == id).count();
+        assert_eq!(count_of("tavily"), 2, "tavily 不得超出 max_queries=2");
+        assert_eq!(count_of("brightdata"), 2, "溢出查询应优先均衡分摊到 brightdata");
+        assert_eq!(count_of("zhihu_global"), 1, "剩余 1 路可落到中文兼容源");
+        assert_eq!(count_of("arxiv"), 0, "绝不把纯中文查询重分配给 arxiv");
+        let zhihu_q = balanced.iter().find(|q| q.provider_id == "zhihu_global").unwrap();
+        assert!(zhihu_q.domains.is_empty(), "重分配到 zhihu_global 时必须清空 domains");
     }
 }

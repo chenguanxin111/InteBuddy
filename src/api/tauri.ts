@@ -206,7 +206,14 @@ export const saveProviderConfig = (
   apiKey?: string,
   domains?: string,
   searchDb?: string,
-  searchDepth?: string
+  searchDepth?: string,
+  extra?: {
+    zone?: string;
+    searchMode?: string;
+    monthlyQuota?: number;
+    dailyQuotaLimit?: number;
+    perTaskLimit?: number;
+  }
 ) =>
   invoke<ProviderMeta>("save_provider_config", {
     id,
@@ -215,6 +222,11 @@ export const saveProviderConfig = (
     domains: domains ?? null,
     searchDb: searchDb ?? null,
     searchDepth: searchDepth ?? null,
+    zone: extra?.zone ?? null,
+    searchMode: extra?.searchMode ?? null,
+    monthlyQuota: extra?.monthlyQuota ?? null,
+    dailyQuotaLimit: extra?.dailyQuotaLimit ?? null,
+    perTaskLimit: extra?.perTaskLimit ?? null,
   });
 export const testProvider = (id: string) =>
   invoke<ProviderTestResult>("test_provider", { id });

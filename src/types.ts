@@ -669,6 +669,13 @@ export type ProviderMeta = {
   domains: string;
   searchDb: string;
   searchDepth: string;
+  zone: string;
+  searchMode: string;
+  monthlyQuota: number;
+  dailyQuotaLimit: number;
+  perTaskLimit: number;
+  dailySearchUsed: number;
+  monthlySearchUsed: number;
   dailyUsed: number | null;
 };
 
@@ -696,6 +703,7 @@ export type FetchedPage = {
 export const SOURCE_LABEL: Record<string, string> = {
   arxiv: "arXiv",
   google_news: "Google 新闻",
+  brightdata: "Bright Data",
   rss: "RSS",
   zhihu_site: "知乎站内",
   zhihu_global: "知乎全网",

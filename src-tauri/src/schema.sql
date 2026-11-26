@@ -221,3 +221,11 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
+
+-- 供应商配额台账：按本地日期统计每日与当月调用次数
+CREATE TABLE IF NOT EXISTS provider_usage (
+  provider_id TEXT NOT NULL,
+  day         TEXT NOT NULL,
+  count       INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (provider_id, day)
+);
