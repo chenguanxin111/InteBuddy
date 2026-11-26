@@ -141,6 +141,9 @@ pub struct SelectedItem {
     pub recommend_reason: String,
     #[serde(default, deserialize_with = "de_bool")]
     pub is_exploration: bool,
+    /// 信源层级：primary（一手发布）/ paper（论文原文）/ news（一线报道）/ community（社区观点）
+    #[serde(default, deserialize_with = "de_string")]
+    pub source_tier: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -212,35 +215,41 @@ where
 
 // ---------- Prompt ----------
 
-const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入是一个情报任务、生效偏好和一批候选条目（JSON，含 id/title/snippet/source/publishedAt，部分条目带 webFetched=true 表示已抓取原文核验）。
+const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入是一个情报任务、生效偏好和一批候选条目（JSON，含 id/title/snippet/source/author/publishedAt，部分条目带 webFetched=true 表示已抓取原文核验）。
+本步只负责四件事：精选、精简 rejected、标出缺失维度、点名精读条目。补搜查询由后续独立步骤生成，本步不要输出任何补搜查询。
 只输出 JSON：
-{"rejected":[{"id":123,"reason":"一句简洁中文淘汰原因"}],"selected":[{"id":456,"eventGroup":"事件归组名","mergedIds":[789],"recommendReason":"一句给用户看的中文推荐理由","isExploration":false}],"missingAngles":["缺失的关注维度"],"followUpQueries":[{"providerId":"tavily","query":"定向补搜词","reason":"为什么补搜"}],"deepReadIds":[456]}
+{"rejected":[{"id":123,"reason":"精简淘汰原因"}],"selected":[{"id":456,"eventGroup":"事件归组名","mergedIds":[789],"recommendReason":"一句给用户看的中文推荐理由","isExploration":false,"sourceTier":"news"}],"missingAngles":["缺失的关注维度"],"deepReadIds":[456]}
 
 规则：
 1. selected 按价值与相关性从高到低排序，最多 8 条；id 必须来自输入候选，禁止编造。
-2. rejected 放边界噪音、跑题、软文广告，每条给一句不超过 15 字的简洁淘汰原因；如果候选只是常规次要信息而非明显噪音/跑题/红线，不必全部塞进 rejected 凑数；同一 id 不能既在 selected 又在 rejected。
-3. mergedIds：若多条候选报道同一件事，保留信息最全的一条作主条目 id，其余次要条目 id 放入 mergedIds；mergedIds 不能是主条目自己，也不能是其他 selected 主条目。
-4. recommendReason 用一句中文说清"为什么推荐给你"，不超过 30 字。
-5. isExploration：仅当该条不完全匹配关键词但质量较高、值得作为延伸阅读时设为 true，其余为 false。（若输入明确要求不留探索位，则全部为 false）
-6. eventGroup 用简短中文概括该条所属事件/主题。
-7. 严禁为 preferences 中标注【少推/避开】的主题、以及 blocks 中的主题保留或推荐条目；语义审校时若候选主要讨论这些主题，必须放入 rejected 并说明依据（如“命中少推主题：政策”）。标注【多推/偏好】的主题可优先保留。但第 9 条的弱负偏好重大事件豁免优先。
-8. 偏好、readingStyle 与 redlines 只用于提升信息密度、过滤低质噪音，绝不能借此收窄话题范围。
-9. 【反茧房豁免】若某条是该领域真正重大的行业突破、关键发布或高价值反共识观点，即使触及 preferences 中的弱负偏好（权重绝对值小于 0.15），也应豁免保留，不得仅以“命中少推”为由淘汰。
-10. 【破茧探索位】当输入允许探索位时，8 条入选里尽量保留 1 条高质量、跨子领域或不同立场的破茧延伸阅读，把 isExploration 设为 true，并在 recommendReason 中说明它的拓展视角价值（如“补充了对立观点”“提供了跨领域迁移视角”）。
-11. missingAngles：对照输入 angles，指出哪些关注维度在候选中 0 命中或只有二手泛泛信息、缺乏一手实质内容；没有缺失就给空数组。
-12. followUpQueries：最多 3 条定向补搜查询，只用于两类场景——针对 missingAngles 换维度或换源补搜；或首轮发现的重大事件目前只有二手快讯，需精准追搜官方发布或一手数据。providerId 必须来自输入 providers，query 不得为空；如果没有真正缺失的核心维度或必须追查的一手事件，必须返回空数组，不要为了凑数硬造补搜词。
-13. deepReadIds：从本次 selected 主条目里点名最多 5 条"标题重要或涉及核心数据，但当前摘要偏短 / 截断 / 缺关键细节"的条目 id，供后续撰稿前抓原文精读；不要点名 arxiv 条目。
-14. 严禁编造日期、数字、链接；只输出 JSON，不要解释或代码块标记。"#;
+2. 【一手优先、二手降权】优先保留一手发布、官方公告、论文原文与一线权威媒体首发；无新增事实的二手整合、盘点搬运或情绪讨论帖默认淘汰或降权（仅当社区帖提供了一手未披露的独特技术拆解或实测洞察时才保留）。
+3. 【同事件跨源合并强制一手为主】若多条候选报道同一件事，当同时命中一手新闻/官方 RSS/论文与知乎等社区转述时，必须选择一手源或一线新闻作为主条目 id，社区转述条目归入 mergedIds 或直接淘汰，严禁以二手社区帖为主条目去合并一手报道。mergedIds 不能是主条目自己，也不能是其他 selected 主条目。
+4. sourceTier：为每条 selected 标注信源层级，只能取以下四个值之一：
+   - primary：一手发布（官方博客、官方公告、开源仓库发布、一手 RSS）
+   - paper：论文原文（arXiv 等学术论文）
+   - news：一线报道（财联社、路透、TechCrunch、Google 新闻等权威媒体首发报道）
+   - community：社区观点（知乎问答、论坛讨论、个人二次解读）
+5. rejected 仅用于明显噪音、跑题、软文广告、无增量二手搬运或命中红线的条目，每条给一句不超过 12 字的精简淘汰原因；常规未入选的次要信息不必逐条写入 rejected 凑数；同一 id 不能既在 selected 又在 rejected。
+6. recommendReason 用一句中文说清"为什么推荐给你"，不超过 30 字。
+7. isExploration：仅当该条不完全匹配关键词但质量较高、值得作为延伸阅读时设为 true，其余为 false。（若输入明确要求不留探索位，则全部为 false）
+8. eventGroup 用简短中文概括该条所属事件/主题。
+9. 严禁为 preferences 中标注【少推/避开】的主题、以及 blocks 中的主题保留或推荐条目；语义审校时若候选主要讨论这些主题，必须放入 rejected 并说明依据（如“命中少推主题：政策”）。标注【多推/偏好】的主题可优先保留。但第 11 条的弱负偏好重大事件豁免优先。
+10. 偏好、readingStyle 与 redlines 只用于提升信息密度、过滤低质噪音，绝不能借此收窄话题范围。
+11. 【反茧房豁免】若某条是该领域真正重大的行业突破、关键发布或高价值反共识观点，即使触及 preferences 中的弱负偏好（权重绝对值小于 0.15），也应豁免保留，不得仅以“命中少推”为由淘汰。
+12. 【破茧探索位】当输入允许探索位时，8 条入选里尽量保留 1 条高质量、跨子领域或不同立场的破茧延伸阅读，把 isExploration 设为 true，并在 recommendReason 中说明它的拓展视角价值（如“补充了对立观点”“提供了跨领域迁移视角”）。
+13. missingAngles：对照输入 angles，指出哪些关注维度在候选中 0 命中或只有二手泛泛信息、缺乏一手实质内容；没有缺失就给空数组。
+14. deepReadIds：从本次 selected 主条目里点名最多 5 条"标题重要或涉及核心数据，但当前摘要偏短 / 截断 / 缺关键细节"的条目 id，供后续撰稿前抓原文精读；不要点名 arxiv 条目。
+15. 严禁编造日期、数字、链接；只输出 JSON，不要解释或代码块标记。"#;
 
-const REFLECT_PROMPT: &str = r#"你是 InteBuddy 的检索策略反思器。某情报任务首轮检索后有效条目偏少、缺少某些关注维度，或重大事件只有二手快讯。请给出最多 3 条定向补充查询。
+const REFLECT_PROMPT: &str = r#"你是 InteBuddy 的检索策略反思器。某情报任务首轮检索后有效条目偏少、缺少某些关注维度，或重大事件只命中了知乎等社区二手讨论、缺乏一手报道。请给出最多 3 条定向补充查询。
 只输出 JSON：
 {"queries":[{"providerId":"tavily","query":"新检索词","reason":"一句中文说明为何换这个角度"}]}
 
 规则：
 1. 最多 3 条，providerId 必须来自输入可用源 id，query 不得为空。
 2. 新 query 要与首轮已用查询明显不同（换说法、换子主题、放宽限定），不要原样重复。
-3. 优先对准 missingAngles（缺失的关注维度）换维度或换源补搜；若重大事件只有二手快讯，则定向追搜官方发布或一手数据。
-4. 中文源用中文词，arXiv 用英文词。
+3. 优先对准 missingAngles（缺失的关注维度）换维度或换源补搜；若首轮重要事件只命中知乎社区讨论或二手快讯、缺乏一手报道，必须优先向可用的 google_news、tavily、exa 或 arxiv 定向追查该事件的官方发布、论文原文或一线媒体首发。
+4. 中文源用中文词，arXiv 用英文词；给 google_news 的检索词保持 2-4 个核心短语，不要用长串 AND。
 5. 严禁为 blocks（屏蔽词）与 preferences 中【少推/避开】的主题生成任何检索词；也不要因为 userProfile 把跨领域任务掰偏。
 6. 参考 today 的当前日期设计时效表达，避免过时年份。
 7. 只输出 JSON，不要解释或代码块标记。"#;
@@ -293,6 +302,27 @@ pub fn parse_reflection(content: &str) -> Result<ReflectionPlan, String> {
 // ---------- 校验与组装 ----------
 
 const MERGED_REASON: &str = "已合并至同事件主条目";
+
+/// 按信源自动兜底映射 sourceTier，兼容规则降级与历史简报
+pub fn default_source_tier(source: &str) -> &'static str {
+    match source {
+        "arxiv" => "paper",
+        "rss" => "primary",
+        "google_news" | "tavily" | "exa" => "news",
+        "zhihu_site" | "zhihu_global" => "community",
+        _ => "news",
+    }
+}
+
+fn normalize_source_tier(raw: &str, source: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "primary" => "primary",
+        "paper" => "paper",
+        "news" => "news",
+        "community" => "community",
+        _ => default_source_tier(source),
+    }
+}
 
 /// 严格校验模型结果并组装候选：
 /// - 假 id 丢弃；入选/淘汰互斥（入选优先）
@@ -405,6 +435,7 @@ pub fn validate_decision(
             c.detail["recommendReason"] = json!(item.recommend_reason);
             c.detail["eventGroup"] = json!(item.event_group);
             c.detail["mergedIds"] = json!(clean_merged);
+            c.detail["sourceTier"] = json!(normalize_source_tier(&item.source_tier, &base.item.source));
             // 探索位最多 1 条：超出或开关关闭时强制为 false
             let is_exploration = exploration_enabled && item.is_exploration && !exploration_used;
             if is_exploration {
@@ -512,13 +543,16 @@ pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool)
             picked.push(e);
         }
     }
+    for c in &mut picked {
+        c.detail["sourceTier"] = json!(default_source_tier(&c.item.source));
+    }
     picked
 }
 
 // ---------- LLM 调用 ----------
 
-/// 语义重排只判断主题相关性，不需要全文：首次摘要最多 220 字 + 补抓正文最多 240 字，
-/// 重试时摘要压缩到 150 字，单次请求最长 50 秒。
+/// 语义重排只判断主题相关性，不需要全文：首次摘要最多 140 字 + 补抓正文最多 240 字，
+/// 重试时摘要压缩到 100 字；流式请求空闲 35 秒、总超时 150 秒。
 fn rerank_snippet(candidate: &Candidate, summary_limit: usize) -> String {
     let summary = truncate(candidate.item.snippet.trim(), summary_limit);
     match candidate
@@ -541,7 +575,6 @@ async fn request_decision(
     reading_style: &str,
     redlines: &str,
     interests: &str,
-    available: &[PlannerProvider],
     candidates: &[Candidate],
     today: &str,
     summary_limit: usize,
@@ -554,15 +587,12 @@ async fn request_decision(
                 "title": c.item.title,
                 "snippet": rerank_snippet(c, summary_limit),
                 "source": c.item.source,
+                "author": c.item.author,
                 "publishedAt": c.item.published_at,
                 "webFetched": c.detail.get("webFetched").cloned().unwrap_or(json!(false)),
             }))
             .collect::<Vec<_>>()
     );
-    let providers_json: Vec<serde_json::Value> = available
-        .iter()
-        .map(|p| json!({ "id": p.id, "name": p.name, "languages": p.languages }))
-        .collect();
     let user = serde_json::json!({
         "taskName": task.name,
         "goal": task.goal,
@@ -574,17 +604,17 @@ async fn request_decision(
         "readingStyle": reading_style,
         "redlines": redlines,
         "interests": interests,
-        "providers": providers_json,
         "candidates": payload,
     })
     .to_string();
 
-    let content = llm::json_completion_with_timeout(cfg, system, &user, 50, 0).await?;
+    // 流式接收 + 空闲/总超时：长 JSON 或推理模型持续吐字期间不会被硬超时提前掐断
+    let content = llm::json_completion_stream(cfg, system, &user, 35, 150).await?;
     parse_decision(&content)
 }
 
-/// 一次调用 DeepSeek 做批量审校重排；返回 (Outcome, 是否降级)。
-/// 首次网络/解析失败且候选超过 12 条时，自动缩减为前 12 条 + 摘要 180 字重试 1 次。
+/// 一次调用做批量审校重排；返回 (Outcome, 是否降级)。
+/// 首次网络/解析失败时，自动缩减为最多 10 条 + 摘要 100 字重试 1 次。
 #[allow(clippy::too_many_arguments)]
 pub async fn rerank_candidates(
     cfg: &LlmConfig,
@@ -621,9 +651,9 @@ pub async fn rerank_candidates(
         )
     };
 
-    // 首次失败后统一用更短的摘要重试一次：超过 12 条时缩减为前 12 条，否则保留全部候选
-    let retry_batch: Vec<Candidate> = if candidates.len() > 12 {
-        candidates[..12].to_vec()
+    // 首次失败后统一用更短的摘要重试一次：超过 10 条时缩减为前 10 条，否则保留全部候选
+    let retry_batch: Vec<Candidate> = if candidates.len() > 10 {
+        candidates[..10].to_vec()
     } else {
         candidates.to_vec()
     };
@@ -636,17 +666,16 @@ pub async fn rerank_candidates(
         reading_style,
         redlines,
         interests,
-        available,
         candidates,
         today,
-        220,
+        140,
     )
     .await;
     let mut used: &[Candidate] = candidates;
 
     if let Err(first_err) = &decision_result {
         crate::logging::warn(&format!(
-            "语义重排首次失败（单次超时 50s），降载为最多 12 条候选 + 150 字摘要后重试 1 次：{first_err}"
+            "语义重排首次失败，降载为最多 10 条候选 + 100 字摘要后重试 1 次：{first_err}"
         ));
         match request_decision(
             cfg,
@@ -656,10 +685,9 @@ pub async fn rerank_candidates(
             reading_style,
             redlines,
             interests,
-            available,
             &retry_batch,
             today,
-            150,
+            100,
         )
         .await
         {
@@ -750,7 +778,7 @@ pub async fn reflect_queries(
     })
     .to_string();
 
-    let content = match llm::json_completion(cfg, REFLECT_PROMPT, &user).await {
+    let content = match llm::json_completion_stream(cfg, REFLECT_PROMPT, &user, 30, 60).await {
         Ok(c) => c,
         Err(e) => {
             crate::logging::warn(&format!("反思补搜失败：模型服务调用异常 - {e}"));
@@ -796,6 +824,13 @@ fn validate_supplementary_queries(
         }
         if !allowed.contains(q.provider_id.as_str()) || q.query.trim().is_empty() {
             continue;
+        }
+        if q.provider_id == "google_news" {
+            let compact = super::planner::sanitize_google_news_query(&q.query);
+            if compact.is_empty() {
+                continue;
+            }
+            q.query = compact;
         }
         if q.provider_id == "arxiv" {
             // 复用 planner 的英文短语清洗：中文/非 ASCII 词一律丢弃
@@ -1168,5 +1203,31 @@ mod tests {
         assert!(queries[1].query.contains("large language model"));
         assert!(!queries[1].query.contains("固态电池"));
         assert!(queries[1].query.contains("all:\""));
+    }
+
+    #[test]
+    fn validate_decision_normalizes_and_falls_back_source_tier() {
+        let mut c1 = sample_candidate(1);
+        c1.item.source = "google_news".to_string();
+        let mut c2 = sample_candidate(2);
+        c2.item.source = "arxiv".to_string();
+        let mut c3 = sample_candidate(3);
+        c3.item.source = "zhihu_site".to_string();
+        let candidates = vec![c1, c2, c3];
+
+        let raw = r#"{"rejected":[],"selected":[
+            {"id":1,"eventGroup":"芯片","recommendReason":"首发","sourceTier":"primary"},
+            {"id":2,"eventGroup":"论文","recommendReason":"原文","sourceTier":"invalid_tier"},
+            {"id":3,"eventGroup":"讨论","recommendReason":"观点"}
+        ]}"#;
+        let out = validate_decision(parse_decision(raw).unwrap(), &candidates, false, &[]);
+        assert_eq!(out.selected[0].detail["sourceTier"], json!("primary"));
+        assert_eq!(out.selected[1].detail["sourceTier"], json!("paper"));
+        assert_eq!(out.selected[2].detail["sourceTier"], json!("community"));
+
+        let fallback = rule_based_selection(&candidates, false);
+        assert_eq!(fallback[0].detail["sourceTier"], json!("news"));
+        assert_eq!(fallback[1].detail["sourceTier"], json!("paper"));
+        assert_eq!(fallback[2].detail["sourceTier"], json!("community"));
     }
 }

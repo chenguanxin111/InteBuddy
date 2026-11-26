@@ -1,7 +1,7 @@
 // 单次任务执行：抓取 → 去重 → 过滤 → 排序 → 生成简报
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -34,6 +34,19 @@ const DEDUP_DAYS: i64 = 30;
 
 const CLICKBAIT: &[&str] = &["震惊", "必看", "速看", "惊了", "太可怕", "万万没想到"];
 
+/// 典型二手综述/社区讨论标题特征：不硬杀，仅轻量降分，避免挤压一手快讯进入审校前 20 名
+const SECONDARY_TITLE_PATTERNS: &[&str] = &[
+    "如何评价",
+    "一文看懂",
+    "一文读懂",
+    "盘点",
+    "合集",
+    "汇总",
+    "怎么看",
+    "全解析",
+    "整理",
+];
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelatedLink {
@@ -49,6 +62,7 @@ pub struct BriefItemView {
     pub title: String,
     pub url: String,
     pub source: String,
+    pub author: String,
     pub published_at: String,
     pub summary: String,
     pub relation: String,
@@ -505,6 +519,43 @@ fn recent_brief_titles_for_task(conn: &Connection, task_id: i64) -> rusqlite::Re
         .collect())
 }
 
+/// 进程级按 task_id 互斥集合，防止同一任务被手动/定时/托盘并发执行
+static RUNNING_TASKS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+
+pub(crate) const TASK_ALREADY_RUNNING_MSG: &str = "该任务正在执行中，请等待本轮完成后再试";
+
+fn running_tasks() -> &'static Mutex<HashSet<i64>> {
+    RUNNING_TASKS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 任务执行互斥守卫：任何正常返回、提前报错或异常退出路径均通过 Drop 释放锁
+pub struct RunningTaskGuard(i64);
+
+impl Drop for RunningTaskGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = running_tasks().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+/// 查询指定任务当前是否正在执行
+pub fn is_task_running(task_id: i64) -> bool {
+    running_tasks()
+        .lock()
+        .map(|set| set.contains(&task_id))
+        .unwrap_or(false)
+}
+
+/// 尝试获取指定任务的进程级互斥锁；若该任务已在运行则返回 None
+pub fn try_acquire_task(task_id: i64) -> Option<RunningTaskGuard> {
+    let mut set = running_tasks().lock().ok()?;
+    if !set.insert(task_id) {
+        return None;
+    }
+    Some(RunningTaskGuard(task_id))
+}
+
 fn mark_run_failed(db: &Mutex<Connection>, run_id: i64, error: &str) {
     if let Ok(conn) = db.lock() {
         let _ = conn.execute(
@@ -523,6 +574,9 @@ pub async fn run_task(
 ) -> Result<RunSummary, String> {
     use crate::agent::planner::{self, PlannerProvider};
     use crate::agent::{emit_progress, step, status};
+
+    let _running_guard =
+        try_acquire_task(task_id).ok_or_else(|| TASK_ALREADY_RUNNING_MSG.to_string())?;
 
     let (
         task,
@@ -772,55 +826,79 @@ pub async fn run_task(
     let mut final_deep_read_ids: Vec<i64> = outcome.deep_read_ids.clone();
 
     // Step 4 · 缺口驱动的 Round 2 迭代补搜（最多 1 轮，硬上限共 2 轮搜索）
-    // 收紧触发条件：首轮已选满 8 条时不再因为模型随手附带的追搜词硬跑第二轮。
-    let all_sources_failed = !available.is_empty()
-        && available.iter().all(|p| missing.contains(&p.id));
-    let need_round2 = !all_sources_failed
+    // 首轮审校已降级时不再追搜；首轮已选满 8 条时也不因模型附带的追搜词硬跑第二轮。
+    // Round 1 已全部失败/断连的信源（位于 missing）从 Round 2 可用列表排除，避免重复卡在已断连源上。
+    let reflect_available: Vec<PlannerProvider> = available
+        .iter()
+        .filter(|p| !missing.contains(&p.id))
+        .cloned()
+        .collect();
+    let all_sources_failed = reflect_available.is_empty();
+    let community_only_titles: Vec<String> = selected
+        .iter()
+        .filter(|c| matches!(c.item.source.as_str(), "zhihu_site" | "zhihu_global"))
+        .map(|c| c.item.title.clone())
+        .take(4)
+        .collect();
+    let non_community_count = selected
+        .iter()
+        .filter(|c| !matches!(c.item.source.as_str(), "zhihu_site" | "zhihu_global"))
+        .count();
+    let has_primary_provider = reflect_available
+        .iter()
+        .any(|p| matches!(p.id.as_str(), "google_news" | "tavily" | "exa" | "arxiv"));
+    let needs_primary_trace =
+        !community_only_titles.is_empty() && has_primary_provider && non_community_count < 3;
+
+    let need_round2 = !rerank_degraded
+        && !all_sources_failed
         && !available.is_empty()
         && (selected.len() < 5
             || (!outcome.missing_angles.is_empty() && selected.len() < 8)
-            || (!outcome.follow_up_queries.is_empty() && selected.len() < 6));
+            || (needs_primary_trace && selected.len() < 8));
     if need_round2 {
-        let supplementary: Vec<crate::agent::rerank::ReflectionQuery> =
-            if !outcome.follow_up_queries.is_empty() {
-                // 首轮审校已给出定向追搜查询，直接复用，省一次 LLM 反思调用
-                emit_progress(app, task_id, step::REFLECT, status::RUNNING,
-                    &format!("采用首轮审校给出的 {} 路定向追搜查询，正在补搜", outcome.follow_up_queries.len()));
-                outcome.follow_up_queries.clone()
+        // 主审校已减负，不再生成追搜词；补搜统一由轻量的独立反思调用生成
+        let missing_label = if !outcome.missing_angles.is_empty() {
+            outcome.missing_angles.join("、")
+        } else if needs_primary_trace {
+            "社区线索向上溯源一手报道".to_string()
+        } else {
+            "入选不足 5 条".to_string()
+        };
+        emit_progress(app, task_id, step::REFLECT, status::RUNNING,
+            &format!("首轮存在缺口（{missing_label}），正在反思补搜"));
+        let mut situation = format!(
+            "首轮并行检索 {} 路、抓回 {} 条，去重过滤与语义审校后仅 {} 条入选，缺失维度：{}",
+            first_queries.len(),
+            fetched_count,
+            selected.len(),
+            if outcome.missing_angles.is_empty() {
+                "无".to_string()
             } else {
-                let missing_label = if outcome.missing_angles.is_empty() {
-                    "入选不足 4 条".to_string()
-                } else {
-                    outcome.missing_angles.join("、")
-                };
-                emit_progress(app, task_id, step::REFLECT, status::RUNNING,
-                    &format!("首轮存在缺口（{missing_label}），正在反思补搜"));
-                let situation = format!(
-                    "首轮并行检索 {} 路、抓回 {} 条，去重过滤与语义审校后仅 {} 条入选，缺失维度：{}",
-                    first_queries.len(),
-                    fetched_count,
-                    selected.len(),
-                    if outcome.missing_angles.is_empty() {
-                        "无".to_string()
-                    } else {
-                        outcome.missing_angles.join("、")
-                    }
-                );
-                let rejected_summary = summarize_rejections(&outcome.filtered);
-                crate::agent::rerank::reflect_queries(
-                    cfg,
-                    &task,
-                    &first_queries,
-                    &situation,
-                    &available,
-                    &prefs_summary,
-                    &outcome.missing_angles,
-                    &rejected_summary,
-                    &today,
-                )
-                .await
-                .unwrap_or_default()
-            };
+                outcome.missing_angles.join("、")
+            }
+        );
+        if needs_primary_trace {
+            situation.push_str(&format!(
+                "；以下热点首轮仅命中社区讨论，请优先向一手新闻/官方/论文源溯源首发：{}",
+                community_only_titles.join("；")
+            ));
+        }
+        let rejected_summary = summarize_rejections(&outcome.filtered);
+        let supplementary: Vec<crate::agent::rerank::ReflectionQuery> =
+            crate::agent::rerank::reflect_queries(
+                cfg,
+                &task,
+                &first_queries,
+                &situation,
+                &reflect_available,
+                &prefs_summary,
+                &outcome.missing_angles,
+                &rejected_summary,
+                &today,
+            )
+            .await
+            .unwrap_or_default();
 
         if supplementary.is_empty() {
             emit_progress(app, task_id, step::REFLECT, status::DONE, "未产出有效的补搜查询，沿用首轮结果");
@@ -952,6 +1030,9 @@ pub async fn run_task(
                     ));
             }
         }
+    } else if rerank_degraded {
+        emit_progress(app, task_id, step::REFLECT, status::WARN,
+            "语义审校已降级，跳过缺口补搜");
     } else if available.is_empty() || all_sources_failed {
         emit_progress(app, task_id, step::REFLECT, status::WARN,
             "可用信源异常（未配置或全部抓取失败），已跳过缺口补搜");
@@ -1133,6 +1214,7 @@ pub async fn run_task(
                             title: row.title.clone(),
                             url: row.url.clone(),
                             source: row.source.clone(),
+                            author: row.author.clone(),
                             published_at: row.published_at.clone(),
                             summary: ref_item.summary.clone(),
                             relation: ref_item.relation.clone(),
@@ -1497,6 +1579,7 @@ fn build_brief_view(
                         title: row.title.clone(),
                         url: row.url.clone(),
                         source: row.source.clone(),
+                        author: row.author.clone(),
                         published_at: row.published_at.clone(),
                         summary: ref_item.summary.clone(),
                         relation: ref_item.relation.clone(),
@@ -1540,6 +1623,7 @@ fn build_brief_view(
                     title: row.title.clone(),
                     url: row.url.clone(),
                     source: row.source.clone(),
+                    author: row.author.clone(),
                     published_at: row.published_at.clone(),
                     summary: row.snippet.clone(),
                     relation: "手动恢复到本期".to_string(),
@@ -1719,18 +1803,27 @@ fn score_item(
 ) -> (f64, serde_json::Value) {
     let authority = match item.source.as_str() {
         "arxiv" => 1.0,
-        "zhihu_site" => 0.85,
-        "rss" => 0.8,
-        "tavily" | "exa" => 0.75,
-        _ => 0.7,
+        "rss" => 0.92,
+        "google_news" => 0.90,
+        "tavily" | "exa" => 0.88,
+        "zhihu_site" => 0.72,
+        "zhihu_global" => 0.68,
+        _ => 0.70,
     };
 
+    // 按小时计算新鲜度：强化 24-48 小时内的时效优势，超过 3 天后明显衰减
     let freshness = match chrono::DateTime::parse_from_rfc3339(&item.published_at) {
         Ok(dt) => {
-            let days = (chrono::Utc::now() - dt.with_timezone(&chrono::Utc))
-                .num_days()
+            let hours = (chrono::Utc::now() - dt.with_timezone(&chrono::Utc))
+                .num_hours()
                 .max(0) as f64;
-            (-days / 7.0).exp()
+            if hours <= 24.0 {
+                1.0 - (hours / 24.0) * 0.08
+            } else if hours <= 48.0 {
+                0.92 - ((hours - 24.0) / 24.0) * 0.14
+            } else {
+                0.78 * (-(hours - 48.0) / 96.0).exp()
+            }
         }
         Err(_) => 0.3,
     };
@@ -1771,6 +1864,20 @@ fn score_item(
         0.0
     };
 
+    // 二手综述/社区讨论标题轻量降分，不硬杀，防止二手长文把简短一手快讯挤出审校前 20 名
+    let secondary_penalty = if SECONDARY_TITLE_PATTERNS
+        .iter()
+        .any(|pattern| title_lower.contains(pattern))
+    {
+        if matches!(item.source.as_str(), "zhihu_site" | "zhihu_global") {
+            -0.16
+        } else {
+            -0.12
+        }
+    } else {
+        0.0
+    };
+
     // 知乎站点条目 external_id 为 content_id·votes·comments：点赞量做温和对数加成
     let votes_bonus = zhihu_votes_bonus(item);
 
@@ -1797,6 +1904,7 @@ fn score_item(
         + title_bonus
         + quality
         + soft_penalty
+        + secondary_penalty
         + votes_bonus
         + preference;
 
@@ -1812,6 +1920,7 @@ fn score_item(
             "extendedHits": extended_text_hits,
             "quality": quality,
             "softPenalty": soft_penalty,
+            "secondaryPenalty": secondary_penalty,
             "votesBonus": votes_bonus,
             "preference": preference,
         }),
@@ -2602,5 +2711,103 @@ mod tests {
         assert_eq!(merged.key_points, vec!["要点一".to_string()]);
         assert_eq!(merged.sections[0].topic, "行业动态");
         assert!(merged.sections[0].items[0].score_detail.get("authority").is_some());
+    }
+
+    #[test]
+    fn running_task_guard_prevents_concurrent_acquire_and_releases_on_drop() {
+        let task_a = 900_001;
+        let task_b = 900_002;
+        assert!(!is_task_running(task_a));
+        assert!(!is_task_running(task_b));
+
+        {
+            let _guard_a = try_acquire_task(task_a).expect("首次获取 task_a 锁应成功");
+            assert!(is_task_running(task_a));
+            assert!(
+                try_acquire_task(task_a).is_none(),
+                "同一 task_id 重复获取应被拒绝"
+            );
+
+            let _guard_b = try_acquire_task(task_b).expect("不同 task_id 应允许并行获取");
+            assert!(is_task_running(task_b));
+        }
+
+        assert!(!is_task_running(task_a), "Drop 后应自动释放 task_a 锁");
+        assert!(!is_task_running(task_b), "Drop 后应自动释放 task_b 锁");
+        assert!(try_acquire_task(task_a).is_some(), "释放后应可再次获取");
+    }
+
+    #[tokio::test]
+    async fn run_task_rejects_duplicate_execution_without_creating_run_row() {
+        let task_id = 900_003;
+        let db = Mutex::new(memory_db());
+        let cfg = LlmConfig {
+            base_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+        };
+        let _guard = try_acquire_task(task_id).expect("预占锁应成功");
+
+        let err = run_task(&db, &cfg, task_id, None, "manual")
+            .await
+            .expect_err("并发重复执行应直接报错拒绝");
+        assert!(err.contains("正在执行中"), "错误信息应明确提示正在执行中: {err}");
+
+        let conn = db.lock().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "被互斥拦截时不得创建重复 runs 记录");
+    }
+
+    #[test]
+    fn score_item_prefers_primary_fresh_and_penalizes_secondary_titles() {
+        let now = chrono::Utc::now();
+        let fresh_ts = (now - chrono::Duration::hours(6)).to_rfc3339();
+        let stale_ts = (now - chrono::Duration::days(6)).to_rfc3339();
+        let keywords = vec!["HBM4".to_string()];
+
+        let news_item = NewItem {
+            source: "google_news".to_string(),
+            external_id: "g1".to_string(),
+            title: "三星宣布 HBM4 正式进入量产阶段".to_string(),
+            url: "https://www.cls.cn/detail/1".to_string(),
+            url_norm: "https://www.cls.cn/detail/1".to_string(),
+            title_fp: "fp1".to_string(),
+            author: "财联社".to_string(),
+            published_at: fresh_ts.clone(),
+            snippet: "三星电子今日发布公告，第六代高带宽内存 HBM4 良率达标并启动量产。".to_string(),
+        };
+        let zhihu_secondary = NewItem {
+            source: "zhihu_site".to_string(),
+            external_id: "z1".to_string(),
+            title: "如何评价三星宣布 HBM4 量产？一文看懂存储芯片盘点".to_string(),
+            url: "https://www.zhihu.com/question/1".to_string(),
+            url_norm: "https://www.zhihu.com/question/1".to_string(),
+            title_fp: "fp2".to_string(),
+            author: "某答主".to_string(),
+            published_at: fresh_ts,
+            snippet: "本文汇总了各方对三星 HBM4 量产的观点与行业盘点整理。".to_string(),
+        };
+        let stale_news = NewItem {
+            published_at: stale_ts,
+            ..news_item.clone()
+        };
+
+        let (news_score, news_detail) = score_item(&news_item, &keywords, &[], &[]);
+        let (zhihu_score, zhihu_detail) = score_item(&zhihu_secondary, &keywords, &[], &[]);
+        let (stale_score, stale_detail) = score_item(&stale_news, &keywords, &[], &[]);
+
+        assert!(news_score > zhihu_score, "一手新闻应高于二手社区综述");
+        assert!(
+            zhihu_detail["secondaryPenalty"].as_f64().unwrap() < 0.0,
+            "二手综述标题应触发 secondaryPenalty"
+        );
+        assert_eq!(news_detail["secondaryPenalty"].as_f64().unwrap(), 0.0);
+        assert!(
+            news_detail["freshness"].as_f64().unwrap() > stale_detail["freshness"].as_f64().unwrap() + 0.5,
+            "24h 内新鲜度应显著高于 6 天前旧闻"
+        );
+        assert!(news_score > stale_score);
     }
 }

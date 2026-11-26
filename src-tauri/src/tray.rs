@@ -37,6 +37,12 @@ pub fn create(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
                     let db = handle.state::<crate::AppState>().db.clone();
                     for id in ids {
+                        if crate::runner::is_task_running(id) {
+                            crate::logging::info(&format!(
+                                "任务 #{id} 正在执行中，跳过本轮重复触发"
+                            ));
+                            continue;
+                        }
                         if let Err(e) =
                             crate::runner::run_task(&db, &cfg, id, Some(&handle), "manual").await
                         {

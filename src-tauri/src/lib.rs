@@ -1383,6 +1383,25 @@ struct TriageApplyInput {
     reason: Option<String>,
 }
 
+/// RSS 订阅确认卡落库的单条输入
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RssFeedApplyInput {
+    name: String,
+    url: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+/// RSS 订阅确认卡落库结果
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyRssProposalResult {
+    added: usize,
+    skipped: usize,
+    attached_task_name: Option<String>,
+}
+
 /// 写入一条对话产生的偏好规则（可直接单测的核心实现）
 fn apply_preference_row(
     conn: &Connection,
@@ -1473,6 +1492,84 @@ fn apply_watchlist_triage_rows(
     Ok(applied)
 }
 
+/// 批量写入确认后的 RSS 订阅源，并在指定任务未启用 rss 时自动追加（纯 DB 函数，便于单测）
+fn apply_rss_feeds_rows(
+    conn: &Connection,
+    feeds: &[RssFeedApplyInput],
+    task_id: Option<i64>,
+) -> Result<ApplyRssProposalResult, String> {
+    let existing = providers::rss::list(conn).map_err(|e| format!("读取现有订阅源失败: {e}"))?;
+    let mut seen: std::collections::HashSet<String> = existing
+        .iter()
+        .map(|feed| tools::rss_discover::normalize_feed_url(&feed.url))
+        .collect();
+
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+
+    for feed in feeds {
+        let url = feed.url.trim();
+        if url.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let norm = tools::rss_discover::normalize_feed_url(url);
+        if !seen.insert(norm) {
+            skipped += 1;
+            continue;
+        }
+        let fallback_name = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_string))
+            .unwrap_or_else(|| url.to_string());
+        let name = if feed.name.trim().is_empty() {
+            fallback_name.as_str()
+        } else {
+            feed.name.trim()
+        };
+
+        match providers::rss::save(conn, None, name, url, &feed.tags, true) {
+            Ok(_) => added += 1,
+            Err(err) if err.contains("已经存在") => skipped += 1,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let mut attached_task_name = None;
+    if let Some(tid) = task_id {
+        let found: Option<(String, String)> = conn
+            .query_row(
+                "SELECT name, sources FROM tasks WHERE id = ?1",
+                params![tid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some((task_name, sources_json)) = found {
+            let mut sources: Vec<String> =
+                serde_json::from_str(&sources_json).unwrap_or_default();
+            if !sources.iter().any(|item| item == "rss") {
+                sources.push("rss".to_string());
+                let updated_json =
+                    serde_json::to_string(&sources).unwrap_or_else(|_| "[\"rss\"]".to_string());
+                conn.execute(
+                    "UPDATE tasks SET sources = ?2, updated_at = datetime('now') WHERE id = ?1",
+                    params![tid, updated_json],
+                )
+                .map_err(|e| format!("关联任务 RSS 信源失败: {e}"))?;
+                attached_task_name = Some(task_name);
+            }
+        }
+    }
+
+    Ok(ApplyRssProposalResult {
+        added,
+        skipped,
+        attached_task_name,
+    })
+}
+
 #[tauri::command]
 fn apply_preference_proposal(
     state: State<'_, AppState>,
@@ -1546,6 +1643,23 @@ fn apply_watchlist_triage_proposal(
 ) -> Result<usize, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     apply_watchlist_triage_rows(&conn, &updates)
+}
+
+#[tauri::command]
+fn apply_rss_feeds_proposal(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    feeds: Vec<RssFeedApplyInput>,
+    task_id: Option<i64>,
+) -> Result<ApplyRssProposalResult, String> {
+    let result = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        apply_rss_feeds_rows(&conn, &feeds, task_id)?
+    };
+    if result.added > 0 || result.attached_task_name.is_some() {
+        let _ = app.emit("tasks://changed", ());
+    }
+    Ok(result)
 }
 
 /// 卡片确认或放弃后写回最新状态，防止切换会话/重启后复活
@@ -2551,6 +2665,27 @@ async fn test_rss_feed(url: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+async fn discover_rss_from_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Vec<tools::rss_discover::DiscoveredFeed>, String> {
+    let existing_urls = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        providers::rss::list(&conn)
+            .map_err(|e| format!("读取现有订阅源失败: {e}"))?
+            .into_iter()
+            .map(|feed| feed.url)
+            .collect::<Vec<_>>()
+    };
+
+    let feeds = tools::rss_discover::discover_from_url(&url, &existing_urls).await?;
+    if feeds.is_empty() {
+        return Err("未在该网页检测到可用的RSS或Atom订阅地址".to_string());
+    }
+    Ok(feeds)
+}
+
+#[tauri::command]
 async fn fetch_webpage(
     url: String,
     max_chars: Option<usize>,
@@ -2660,6 +2795,7 @@ pub fn run() {
             save_rss_feed,
             delete_rss_feed,
             test_rss_feed,
+            discover_rss_from_url,
             fetch_webpage,
             get_scheduler_settings,
             save_scheduler_settings,
@@ -2691,6 +2827,7 @@ pub fn run() {
             apply_preference_proposal,
             apply_profile_proposal,
             apply_watchlist_triage_proposal,
+            apply_rss_feeds_proposal,
             update_chat_message_proposals,
             create_task,
             list_tasks,
@@ -3005,5 +3142,91 @@ mod tests {
         )
         .unwrap();
         assert_eq!(applied, 0);
+    }
+
+    #[test]
+    fn apply_rss_feeds_rows_inserts_dedups_and_attaches_rss_to_task() {
+        let conn = memory_db();
+        providers::rss::save(
+            &conn,
+            None,
+            "36氪",
+            "https://36kr.com/feed/",
+            &["科技".to_string()],
+            true,
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO tasks (name, sources) VALUES ('AI 大模型动向', '[\"zhihu_global\"]')",
+            [],
+        )
+        .unwrap();
+        let task_id = conn.last_insert_rowid();
+
+        let result = apply_rss_feeds_rows(
+            &conn,
+            &[
+                RssFeedApplyInput {
+                    name: "36氪重复".to_string(),
+                    url: "https://36kr.com/feed".to_string(),
+                    tags: vec!["科技".to_string()],
+                },
+                RssFeedApplyInput {
+                    name: "Hugging Face Blog".to_string(),
+                    url: "https://huggingface.co/blog/feed.xml".to_string(),
+                    tags: vec!["AI".to_string(), "开源".to_string()],
+                },
+                RssFeedApplyInput {
+                    name: "HF 重复".to_string(),
+                    url: "https://huggingface.co/blog/feed.xml/".to_string(),
+                    tags: vec![],
+                },
+            ],
+            Some(task_id),
+        )
+        .unwrap();
+
+        assert_eq!(result.added, 1);
+        assert_eq!(result.skipped, 2);
+        assert_eq!(result.attached_task_name.as_deref(), Some("AI 大模型动向"));
+
+        let feeds = providers::rss::list(&conn).unwrap();
+        assert_eq!(feeds.len(), 2);
+
+        let sources_json: String = conn
+            .query_row(
+                "SELECT sources FROM tasks WHERE id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let sources: Vec<String> = serde_json::from_str(&sources_json).unwrap();
+        assert_eq!(sources, vec!["zhihu_global".to_string(), "rss".to_string()]);
+
+        // 再次关联同一任务时不应重复追加 rss
+        let second = apply_rss_feeds_rows(
+            &conn,
+            &[RssFeedApplyInput {
+                name: "阮一峰的网络日志".to_string(),
+                url: "https://www.ruanyifeng.com/blog/atom.xml".to_string(),
+                tags: vec!["工程".to_string()],
+            }],
+            Some(task_id),
+        )
+        .unwrap();
+        assert_eq!(second.added, 1);
+        assert_eq!(second.skipped, 0);
+        assert!(second.attached_task_name.is_none());
+
+        let sources_json: String = conn
+            .query_row(
+                "SELECT sources FROM tasks WHERE id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let sources: Vec<String> = serde_json::from_str(&sources_json).unwrap();
+        assert_eq!(sources, vec!["zhihu_global".to_string(), "rss".to_string()]);
     }
 }

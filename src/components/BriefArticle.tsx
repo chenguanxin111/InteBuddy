@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { openExternal } from "../api/tauri";
-import type { AnnotationRow, BriefItem, BriefView } from "../types";
-import { SOURCE_LABEL } from "../types";
+import type { AnnotationRow, BriefItem, BriefView, SourceTier } from "../types";
+import { SOURCE_LABEL, SOURCE_TIER_LABEL } from "../types";
 
 type Props = {
   brief: BriefView;
@@ -20,6 +20,40 @@ type Props = {
 function isExplorationItem(item: BriefItem): boolean {
   const detail = item.scoreDetail ?? {};
   return detail.isExploration === true || detail.exploration === true;
+}
+
+/** 优先读取审校产出的 sourceTier，历史简报缺失时按 source 自动兜底映射 */
+function resolveSourceTier(item: BriefItem): SourceTier {
+  const raw = typeof item.scoreDetail?.sourceTier === "string"
+    ? item.scoreDetail.sourceTier.trim().toLowerCase()
+    : "";
+  if (raw === "primary" || raw === "paper" || raw === "news" || raw === "community") {
+    return raw;
+  }
+  switch (item.source) {
+    case "arxiv":
+      return "paper";
+    case "rss":
+      return "primary";
+    case "zhihu_site":
+    case "zhihu_global":
+      return "community";
+    default:
+      return "news";
+  }
+}
+
+/** google_news / rss 携带真实媒体/频道名时直接展示，让用户一眼辨别来源 */
+function resolveSourceDisplay(item: BriefItem): { text: string; title: string } {
+  const baseLabel = SOURCE_LABEL[item.source] ?? item.source;
+  const author = (item.author ?? "").trim();
+  if ((item.source === "google_news" || item.source === "rss") && author) {
+    return {
+      text: author,
+      title: `${baseLabel} · ${author}`,
+    };
+  }
+  return { text: baseLabel, title: baseLabel };
 }
 
 function recommendationReasons(item: BriefItem): string[] {
@@ -53,6 +87,9 @@ function recommendationReasons(item: BriefItem): string[] {
 
   const soft = Number(detail.softPenalty ?? 0);
   if (soft < 0) reasons.push(`弱营销词扣分：${soft.toFixed(2)}`);
+
+  const secondary = Number(detail.secondaryPenalty ?? 0);
+  if (secondary < 0) reasons.push(`二手综述标题降权：${secondary.toFixed(2)}`);
 
   const quality = Number(detail.quality ?? 0);
   if (quality < 0) reasons.push("摘要偏短，质量分略低");
@@ -306,8 +343,27 @@ export default function BriefArticle({
                 {item.title}
               </button>
               <div className="meta">
-                <span className="brief-source-tag">{SOURCE_LABEL[item.source] ?? item.source}</span>
-                <span className="brief-date">{item.publishedAt.slice(0, 10)}</span>
+                {(() => {
+                  const tier = resolveSourceTier(item);
+                  const src = resolveSourceDisplay(item);
+                  return (
+                    <>
+                      <span className={`brief-tier-tag tier-${tier}`}>
+                        {SOURCE_TIER_LABEL[tier]}
+                      </span>
+                      <span className="brief-meta-sep" aria-hidden="true">·</span>
+                      <span className="brief-source-tag" title={src.title}>
+                        {src.text}
+                      </span>
+                      {item.publishedAt ? (
+                        <>
+                          <span className="brief-meta-sep" aria-hidden="true">·</span>
+                          <span className="brief-date">{item.publishedAt.slice(0, 10)}</span>
+                        </>
+                      ) : null}
+                    </>
+                  );
+                })()}
                 {isExplorationItem(item) ? (
                   <span className="explore-tag">探索发现</span>
                 ) : null}

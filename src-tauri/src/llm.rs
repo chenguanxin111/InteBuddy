@@ -150,10 +150,10 @@ const SYSTEM_PROMPT: &str = r#"你是 InteBuddy 的任务配置解析器。把�
 - blocks：屏蔽词数组，用户没提就返回空数组
 - goal：自然语言监控目标，一句话说清核心关注信号与排除边界（不超过 300 字），用户没提就返回空字符串
 - angles：关注维度数组，2-4 个互补的子方向，用户没提就返回空数组
-- sources：数组，取值只能是 zhihu_site、zhihu_global、arxiv、rss、tavily、exa；论文科研类用 arxiv，行业动向解读类用 zhihu_global 或 tavily，赛事认证类用 zhihu_site 和 zhihu_global，订阅源用 rss，英文深度内容用 exa
+- sources：数组，取值只能是 zhihu_site、zhihu_global、arxiv、google_news、rss、tavily、exa；实时新闻与行业首发优先用 google_news 或 tavily，论文科研类用 arxiv，社区观点解读可用 zhihu_global / zhihu_site，订阅源用 rss，英文深度内容用 exa
 - freq：{ "type": "manual"|"daily"|"weekly", "time": "HH:MM" }
 - freqDays：仅 weekly 使用，1-7 的整数数组（1=周一），为空视为周一
-- timeWindowDays：检索时间窗天数，默认 7
+- timeWindowDays：检索时间窗天数；每日（daily）任务默认建议 3，每周或手动任务默认 7
 - maxPerSource：每个信源最多抓取条数，默认 20
 - missing：缺少但必要的信息名称数组
 - question：需要向用户追问的一句话，没有则为空字符串
@@ -386,9 +386,9 @@ async fn post_body_with(
                 let payload = match response.text().await {
                     Ok(text) => text,
                     Err(e) => {
-                        last_err = format!("读取响应失败: {e}");
+                        last_err = format_reqwest_error("读取响应", &e);
                         if attempt + 1 < attempts {
-                            retry_wait("读取响应失败").await;
+                            retry_wait(&last_err).await;
                             continue;
                         }
                         return Err(last_err);
@@ -418,7 +418,7 @@ async fn post_body_with(
                 return Err(last_err);
             }
             Err(e) => {
-                last_err = format!("请求模型服务失败: {e}");
+                last_err = format_reqwest_error("请求模型服务", &e);
                 if attempt + 1 < attempts {
                     retry_wait(&last_err).await;
                     continue;
@@ -428,6 +428,49 @@ async fn post_body_with(
         }
     }
     Err(last_err)
+}
+
+/// 把 reqwest 错误格式化为可诊断的中文信息：明确区分超时、连接失败与底层 source。
+fn format_reqwest_error(context: &str, error: &reqwest::Error) -> String {
+    let mut kinds: Vec<&str> = Vec::new();
+    if error.is_timeout() {
+        kinds.push("请求超时");
+    }
+    if error.is_connect() {
+        kinds.push("连接失败");
+    }
+    if error.is_request() {
+        kinds.push("请求发送失败");
+    }
+    if error.is_body() || error.is_decode() {
+        kinds.push("响应读取/解码失败");
+    }
+    let kind = if kinds.is_empty() {
+        "网络错误".to_string()
+    } else {
+        kinds.join(" / ")
+    };
+
+    let mut sources: Vec<String> = Vec::new();
+    let mut cursor: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    let mut depth = 0;
+    while let Some(source) = cursor.filter(|_| depth < 5) {
+        let text = source.to_string();
+        if !text.is_empty() && !sources.iter().any(|existing| existing == &text) {
+            sources.push(text);
+        }
+        cursor = std::error::Error::source(source);
+        depth += 1;
+    }
+
+    if sources.is_empty() {
+        format!("{context}失败（{kind}）：{error}")
+    } else {
+        format!(
+            "{context}失败（{kind}）：{error}；底层原因：{}",
+            sources.join(" <- ")
+        )
+    }
 }
 
 /// 瞬时失败后的固定退避：间隔 1.5 秒重试一次
@@ -956,6 +999,156 @@ pub async fn json_completion_with_timeout(
     post_body_with(cfg, body, timeout_secs, max_retries).await
 }
 
+enum StreamFailure {
+    /// 兼容服务不支持 stream + json_object 组合（HTTP 400/422），可回退非流式
+    Unsupported(String),
+    Failed(String),
+}
+
+/// 基于流式接收的 JSON 补全：适合生成长 JSON 的审校/反思场景。
+/// 连接与每次 chunk 读取施加空闲超时，整个请求再施加总超时；
+/// 模型持续吐字期间不会被误杀，真正卡死才在空闲超时后快速失败。
+/// 若兼容服务不支持 stream + json_object（400/422），自动回退一次非流式调用。
+pub async fn json_completion_stream(
+    cfg: &LlmConfig,
+    system: &str,
+    user: &str,
+    idle_timeout_secs: u64,
+    total_timeout_secs: u64,
+) -> Result<String, String> {
+    if cfg.api_key.trim().is_empty() {
+        return Err("未配置 API Key，请在设置中填写模型服务的密钥".to_string());
+    }
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ],
+        "temperature": 0.2,
+        "stream": true,
+        "response_format": { "type": "json_object" }
+    });
+    let idle = std::time::Duration::from_secs(idle_timeout_secs.max(1));
+    let total = std::time::Duration::from_secs(total_timeout_secs.max(1));
+    let endpoint_url = endpoint(cfg);
+
+    let stream_attempt = async {
+        let client = reqwest::Client::builder()
+            .build()
+            .map_err(|e| StreamFailure::Failed(format!("创建请求客户端失败: {e}")))?;
+        let send = tokio::time::timeout(
+            idle,
+            client
+                .post(&endpoint_url)
+                .bearer_auth(&cfg.api_key)
+                .json(&body)
+                .send(),
+        )
+        .await;
+        let mut res = match send {
+            Err(_) => {
+                return Err(StreamFailure::Failed(format!(
+                    "建立连接空闲超时（{idle_timeout_secs}s）"
+                )))
+            }
+            Ok(Err(e)) => {
+                return Err(StreamFailure::Failed(format_reqwest_error(
+                    "请求模型服务",
+                    &e,
+                )))
+            }
+            Ok(Ok(res)) => res,
+        };
+
+        let status = res.status();
+        if !status.is_success() {
+            let payload = res.text().await.unwrap_or_default();
+            if matches!(status.as_u16(), 400 | 422) {
+                return Err(StreamFailure::Unsupported(format!(
+                    "HTTP {status}: {}",
+                    truncate(&payload, 120)
+                )));
+            }
+            return Err(StreamFailure::Failed(format!(
+                "模型服务返回 {status}：{}",
+                truncate(&payload, 240)
+            )));
+        }
+
+        let mut buffer = SseBuffer::default();
+        let mut text = String::new();
+        let mut raw = String::new();
+        loop {
+            let chunk = tokio::time::timeout(idle, res.chunk()).await;
+            match chunk {
+                Err(_) => {
+                    return Err(StreamFailure::Failed(format!(
+                        "流式响应空闲超时（{idle_timeout_secs}s）"
+                    )))
+                }
+                Ok(Err(e)) => {
+                    return Err(StreamFailure::Failed(format_reqwest_error(
+                        "读取流式响应",
+                        &e,
+                    )))
+                }
+                Ok(Ok(None)) => {
+                    for event in buffer.finish() {
+                        if let SseEvent::Delta(delta) = event {
+                            text.push_str(&delta);
+                        }
+                    }
+                    break;
+                }
+                Ok(Ok(Some(bytes))) => {
+                    raw.push_str(&String::from_utf8_lossy(&bytes));
+                    let mut done = false;
+                    for event in buffer.feed(&bytes) {
+                        match event {
+                            SseEvent::Delta(delta) => text.push_str(&delta),
+                            SseEvent::Done => done = true,
+                            _ => {}
+                        }
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !text.trim().is_empty() {
+            return Ok(text);
+        }
+        // 个别兼容服务忽略 stream 直接返回整段 JSON，做一次兜底解析
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(content) = json["choices"][0]["message"]["content"].as_str() {
+                if !content.trim().is_empty() {
+                    return Ok(content.to_string());
+                }
+            }
+        }
+        Err(StreamFailure::Failed("流式响应未包含模型输出".to_string()))
+    };
+
+    match tokio::time::timeout(total, stream_attempt).await {
+        Err(_) => Err(format!("流式请求总超时（{total_timeout_secs}s）")),
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(StreamFailure::Unsupported(reason))) => {
+            crate::logging::warn(&format!(
+                "流式 JSON 请求不被支持（{reason}），回退非流式调用"
+            ));
+            let mut fallback_body = body.clone();
+            if let Some(object) = fallback_body.as_object_mut() {
+                object.remove("stream");
+            }
+            post_body_with(cfg, fallback_body, total_timeout_secs, 0).await
+        }
+        Ok(Err(StreamFailure::Failed(reason))) => Err(reason),
+    }
+}
+
 /// 解析任务配置；以 JSON 模式要求模型返回结构化结果。
 pub async fn parse_task(
     cfg: &LlmConfig,
@@ -1301,7 +1494,7 @@ fn normalize_with(draft: &mut TaskDraft, providers: &[ProviderOption], filter_so
     draft.sources.retain(|s| {
         matches!(
             s.as_str(),
-            "zhihu_site" | "zhihu_global" | "arxiv" | "rss" | "tavily" | "exa"
+            "zhihu_site" | "zhihu_global" | "arxiv" | "google_news" | "rss" | "tavily" | "exa"
         )
     });
 
@@ -1345,7 +1538,7 @@ fn normalize_with(draft: &mut TaskDraft, providers: &[ProviderOption], filter_so
     }
     draft.freq.time = normalize_time(&draft.freq.time).unwrap_or_else(|| "08:30".to_string());
     if draft.time_window_days <= 0 {
-        draft.time_window_days = 7;
+        draft.time_window_days = if draft.freq.freq_type == "daily" { 3 } else { 7 };
     }
     draft.time_window_days = draft.time_window_days.clamp(1, 90);
     if draft.max_per_source <= 0 {
@@ -1400,15 +1593,15 @@ pub(crate) fn normalize_keep_sources(draft: &mut TaskDraft, providers: &[Provide
     normalize_with(draft, providers, false);
 }
 
-/// 兜底选择真正可用的信源：英文任务优先 arXiv，中文任务优先知乎全网。
+/// 兜底选择真正可用的信源：英文任务优先 arXiv，中文任务优先实时新闻与知乎全网。
 fn fallback_source(providers: &[ProviderOption], keywords: &[String]) -> Option<String> {
     let has_ascii = keywords
         .iter()
         .any(|keyword| keyword.chars().any(|c| c.is_ascii_alphabetic()));
     let order: &[&str] = if has_ascii {
-        &["arxiv", "zhihu_global", "tavily", "exa", "zhihu_site", "rss"]
+        &["arxiv", "google_news", "tavily", "exa", "zhihu_global", "zhihu_site", "rss"]
     } else {
-        &["zhihu_global", "tavily", "exa", "zhihu_site", "rss", "arxiv"]
+        &["google_news", "tavily", "zhihu_global", "exa", "zhihu_site", "rss", "arxiv"]
     };
 
     order

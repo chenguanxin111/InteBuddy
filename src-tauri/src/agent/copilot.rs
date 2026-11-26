@@ -2,6 +2,7 @@
 // 负责组装消息、驱动 OpenAI/DeepSeek 兼容的流式 Function Calling、
 // 执行 5 个只读工具、实时推送步骤，并在 4 轮后强制收敛，绝不死循环。
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension};
@@ -105,6 +106,27 @@ struct TriageUpdateItem {
     reason: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RssFeedsPayload {
+    summary: String,
+    task_id: Option<i64>,
+    task_name: Option<String>,
+    feeds: Vec<RssFeedProposalItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RssFeedProposalItem {
+    name: String,
+    url: String,
+    site_url: String,
+    tags: Vec<String>,
+    latest_title: String,
+    latest_published_at: String,
+    reason: String,
+}
+
 fn push_proposal(
     proposals: &mut Vec<CopilotProposal>,
     request_id: &str,
@@ -162,6 +184,7 @@ pub async fn run(
     let tools = tools_schema();
     let mut steps: Vec<Value> = Vec::new();
     let mut proposals: Vec<CopilotProposal> = Vec::new();
+    let mut verified_rss: HashMap<String, tools::rss_discover::DiscoveredFeed> = HashMap::new();
     let mut final_text = String::new();
     let mut round = 0usize;
     let mut tools_disabled = false;
@@ -317,7 +340,16 @@ pub async fn run(
                 _ = &mut *cancel => {
                     return Ok(CopilotOutcome { text: final_text, stopped: true, steps, proposals });
                 }
-                result = execute_tool(app, &db, cfg, &call.name, &args, &mut proposals, request_id) => result,
+                result = execute_tool(
+                    app,
+                    &db,
+                    cfg,
+                    &call.name,
+                    &args,
+                    &mut proposals,
+                    request_id,
+                    &mut verified_rss,
+                ) => result,
             };
 
             let (payload, status, label) = match result {
@@ -424,14 +456,16 @@ fn build_system_prompt(
          2. fetch_webpage：用户给出链接或需要看具体网页正文时抓取；\n\
          3. deep_dive_with_zhihu：需要知乎社区深度解析、且已知条目 id 时调用；\n\
          4. query_watchlist：查竞赛清单、最近截止或参赛优先级；\n\
-         5. get_brief_detail：查简报全文或指定简报详情。\n\n\
+         5. get_brief_detail：查简报全文或指定简报详情；\n\
+         6. discover_rss：当用户想为某个主题或监控任务寻找、推荐、添加 RSS 情报源时，先调用 discover_rss(topic=...) 从内置目录实测筛选；若主题较细分或返回不足 3 个源，可先用 search_intel 搜索该领域权威媒体、官网博客或行业站点的网址，再把主页网址传给 discover_rss(urls=[...]) 自动嗅探并实测验证。\n\n\
          状态变更工具（一律只生成确认卡片，绝不直接写库）：\n\
-         6. propose_task_change：新建或修改监控任务（改时间、频率、关键词、屏蔽词、信源）；update 时必须传 task_id，只传要改的字段；\n\
-         7. propose_preference_update：用户表达以后想多看 / 少看某类内容；\n\
-         8. propose_profile_update：根据对话更新个人背景画像；\n\
-         9. propose_watchlist_triage：批量调整竞赛条目的 P0/P1/P2 分级；\n\
-         10. control_task：用户明确要求立即执行、暂停或恢复某个任务。\n\
-         【强制 · 确认卡只能由真实工具调用产生】前端界面只会在你真实发起 propose_task_change、propose_preference_update、propose_profile_update、propose_watchlist_triage 函数调用后，才出现可点击的确认卡片；纯文字描述或 Markdown 表格永远不会产生任何确认按钮。用户要求新建/修改任务、调整偏好、更新画像或调整竞赛分级时，必须真实调用对应工具函数，严禁只用文字假装“已生成确认卡”。\n\
+         7. propose_task_change：新建或修改监控任务（改时间、频率、关键词、屏蔽词、信源）；update 时必须传 task_id，只传要改的字段；\n\
+         8. propose_preference_update：用户表达以后想多看 / 少看某类内容；\n\
+         9. propose_profile_update：根据对话更新个人背景画像；\n\
+         10. propose_watchlist_triage：批量调整竞赛条目的 P0/P1/P2 分级；\n\
+         11. propose_rss_feeds：把经过实测验证可用的 RSS/Atom 订阅源生成订阅确认卡（可选关联到某个监控任务）；严禁凭记忆编造未经验证的 RSS 地址，严禁只用纯文本列出链接而不调用 propose_rss_feeds 弹出订阅确认卡；\n\
+         12. control_task：用户明确要求立即执行、暂停或恢复某个任务。\n\
+         【强制 · 确认卡只能由真实工具调用产生】前端界面只会在你真实发起 propose_task_change、propose_preference_update、propose_profile_update、propose_watchlist_triage、propose_rss_feeds 函数调用后，才出现可点击的确认卡片；纯文字描述或 Markdown 表格永远不会产生任何确认按钮。用户要求新建/修改任务、调整偏好、更新画像、调整竞赛分级或推荐/添加 RSS 订阅源时，必须真实调用对应工具函数，严禁只用文字假装“已生成确认卡”，严禁凭记忆编造未经验证的 RSS 地址或只用纯文本列出链接而不调用 propose_rss_feeds。\n\
          工具返回 {{\"error\": ...}} 时不要中断，向用户简要说明失败原因，并尝试替代工具或基于已有信息回答。\n\n\
          提案铁律：\n\
          1. 只读查询工具可直接执行；凡新建/修改任务、表达以后想多看或少看某类内容、更新个人背景画像、批量调整竞赛优先级，必须调用对应的 propose_* 工具弹出确认卡。\n\
@@ -697,7 +731,7 @@ pub fn tools_schema() -> Value {
                         "provider": {
                             "type": "string",
                             "description": "可选：指定情报源",
-                            "enum": ["tavily", "exa", "zhihu_global", "zhihu_site", "arxiv"]
+                            "enum": ["tavily", "exa", "google_news", "zhihu_global", "zhihu_site", "arxiv"]
                         },
                         "time_window_days": { "type": "integer", "description": "只保留最近多少天内发布的结果，可选" }
                     },
@@ -775,6 +809,25 @@ pub fn tools_schema() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "discover_rss",
+                "description": "按主题从内置活跃目录筛选，或对指定网站主页/博客/订阅地址自动嗅探并实测验证可用的 RSS/Atom 订阅源。topic 与 urls 至少传其一；所有返回源均已实测连通并解析出有效文章。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "topic": { "type": "string", "description": "可选：主题或领域关键词，如「具身智能与机器人」「半导体与存储」「AI 大模型」" },
+                        "urls": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "可选：要探测的网站主页、博客或订阅地址数组，最多 6 个"
+                        }
+                    },
+                    "required": []
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "propose_task_change",
                 "description": "生成新建或修改监控任务的确认卡片。严禁直接写库。修改时只传需要改的字段，未传字段（含 goal、angles）保留原任务配置；用户只说改时间时只传 freq_time。",
                 "parameters": {
@@ -790,12 +843,12 @@ pub fn tools_schema() -> Value {
                         "angles": { "type": "array", "items": { "type": "string" }, "description": "可选：2-4 个互补的关注维度/子方向。每项必须是 4-12 字的精炼短标签（如「整机厂商与量产」「核心零部件供应链」「VLA 与具身智能」），严禁在标签里塞入括号举例；具体厂商名单与展开说明统一写进 goal" },
                         "sources": {
                             "type": "array",
-                            "items": { "type": "string", "enum": ["zhihu_site", "zhihu_global", "arxiv", "rss", "tavily", "exa"] }
+                            "items": { "type": "string", "enum": ["zhihu_site", "zhihu_global", "arxiv", "google_news", "rss", "tavily", "exa"] }
                         },
                         "freq_type": { "type": "string", "enum": ["manual", "daily", "weekly"] },
                         "freq_time": { "type": "string", "description": "执行时间 HH:MM，支持 0:32 这类写法，后端会自动补零" },
                         "freq_days": { "type": "array", "items": { "type": "integer" }, "description": "weekly 时的星期数组 1-7（1=周一）" },
-                        "time_window_days": { "type": "integer", "description": "检索时间窗天数，默认 7" },
+                        "time_window_days": { "type": "integer", "description": "检索时间窗天数；每日（daily）任务默认建议 3 天，每周/手动任务默认 7 天" },
                         "max_per_source": { "type": "integer", "description": "每个信源最多抓取条数，默认 20" },
                         "reply": { "type": "string", "description": "一句话说明本次改动点" }
                     },
@@ -866,6 +919,39 @@ pub fn tools_schema() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "propose_rss_feeds",
+                "description": "生成 RSS 订阅源确认卡片，绝不静默写入 rss_feeds 表。传入的链接必须经过 discover_rss 实测验证或由本工具实时校验通过；未连通或已订阅的链接会自动过滤。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "summary": { "type": "string", "description": "一句话说明本批推荐的 RSS 订阅源" },
+                        "task_id": { "type": "integer", "description": "可选：若用户是为某个监控任务补充 RSS 源，传入任务清单中的精确 id" },
+                        "feeds": {
+                            "type": "array",
+                            "description": "要推荐给用户确认订阅的 RSS/Atom 源列表",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string", "description": "订阅源名称" },
+                                    "url": { "type": "string", "description": "经实测验证可用的订阅地址（或可探测出订阅地址的网站链接）" },
+                                    "tags": {
+                                        "type": "array",
+                                        "items": { "type": "string" },
+                                        "description": "领域标签数组"
+                                    },
+                                    "reason": { "type": "string", "description": "一句话推荐理由" }
+                                },
+                                "required": ["name", "url"]
+                            }
+                        }
+                    },
+                    "required": ["summary", "feeds"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "control_task",
                 "description": "立即执行、暂停或恢复某个监控任务。会直接改变任务状态。",
                 "parameters": {
@@ -889,6 +975,7 @@ async fn execute_tool(
     args: &Value,
     proposals: &mut Vec<CopilotProposal>,
     request_id: &str,
+    verified_rss: &mut HashMap<String, tools::rss_discover::DiscoveredFeed>,
 ) -> Result<Value, String> {
     match name {
         "search_intel" => tool_search_intel(db, args).await,
@@ -896,12 +983,16 @@ async fn execute_tool(
         "deep_dive_with_zhihu" => tool_deep_dive(db, args).await,
         "query_watchlist" => tool_query_watchlist(db, args).await,
         "get_brief_detail" => tool_get_brief_detail(db, args).await,
+        "discover_rss" => tool_discover_rss(db, args, verified_rss).await,
         "propose_task_change" => tool_propose_task_change(db, args, proposals, request_id),
         "propose_preference_update" => {
             tool_propose_preference_update(db, args, proposals, request_id)
         }
         "propose_profile_update" => tool_propose_profile_update(db, args, proposals, request_id),
         "propose_watchlist_triage" => tool_propose_watchlist_triage(db, args, proposals, request_id),
+        "propose_rss_feeds" => {
+            tool_propose_rss_feeds(db, args, proposals, request_id, verified_rss).await
+        }
         "control_task" => tool_control_task(app, db, cfg, args).await,
         other => Ok(json!({ "error": format!("未知工具：{other}") })),
     }
@@ -930,10 +1021,18 @@ fn tool_running_label(name: &str, args: &Value) -> String {
             None => "正在查询本地追踪清单".to_string(),
         },
         "get_brief_detail" => "正在读取简报详情".to_string(),
+        "discover_rss" => match (arg_str(args, "topic"), arg_str_vec(args, "urls")) {
+            (Some(topic), _) => format!("正在探测并验证 RSS 源：{}", clip(&topic, 32)),
+            (None, Some(urls)) if !urls.is_empty() => {
+                format!("正在探测网页 RSS 订阅地址（{} 个）", urls.len())
+            }
+            _ => "正在探测可用 RSS 源".to_string(),
+        },
         "propose_task_change" => "正在生成任务变更确认卡".to_string(),
         "propose_preference_update" => "正在生成偏好更新确认卡".to_string(),
         "propose_profile_update" => "正在生成画像更新确认卡".to_string(),
         "propose_watchlist_triage" => "正在生成清单分级确认卡".to_string(),
+        "propose_rss_feeds" => "正在校验并生成 RSS 订阅确认卡".to_string(),
         "control_task" => match arg_str(args, "action").as_deref() {
             Some("pause") => "正在暂停任务".to_string(),
             Some("resume") => "正在恢复任务".to_string(),
@@ -963,10 +1062,18 @@ fn tool_done_label(name: &str, payload: &Value) -> String {
             payload["count"].as_u64().unwrap_or(0)
         ),
         "get_brief_detail" => "简报详情读取完成".to_string(),
+        "discover_rss" => format!(
+            "RSS 探测完成，验证通过 {} 个可用源",
+            payload["verifiedCount"].as_u64().unwrap_or(0)
+        ),
         "propose_task_change" => "已生成任务变更确认卡".to_string(),
         "propose_preference_update" => "已生成偏好更新确认卡".to_string(),
         "propose_profile_update" => "已生成画像更新确认卡".to_string(),
         "propose_watchlist_triage" => "已生成清单分级确认卡".to_string(),
+        "propose_rss_feeds" => format!(
+            "已生成 RSS 订阅确认卡（{} 个源）",
+            payload["count"].as_u64().unwrap_or(0)
+        ),
         "control_task" => payload["message"]
             .as_str()
             .map(|message| clip(message, 40))
@@ -1007,6 +1114,12 @@ fn tool_warning_label(name: &str, payload: &Value) -> Option<String> {
         if !errors.is_empty() {
             return Some(format!("联网检索失败：{}", clip(&errors.join("；"), 48)));
         }
+    }
+    if name == "discover_rss"
+        && payload["verifiedCount"].as_u64().unwrap_or(0) == 0
+        && payload["probedCount"].as_u64().unwrap_or(0) > 0
+    {
+        return Some("RSS 探测未找到当前网络可连通的有效源".to_string());
     }
     None
 }
@@ -1104,9 +1217,10 @@ fn plan_sources(provider: Option<&str>, available: &[String]) -> Result<Vec<Stri
             Ok(vec![id.to_string()])
         }
         None => {
-            const PREFERRED: [&str; 5] = [
+            const PREFERRED: [&str; 6] = [
                 "tavily",
                 "exa",
+                "google_news",
                 "zhihu_global",
                 "zhihu_site",
                 "arxiv",
@@ -1713,6 +1827,220 @@ fn tool_propose_watchlist_triage(
     }))
 }
 
+/// 只读工具：按主题从内置活跃目录筛选，或对指定网站主页/订阅链接自动嗅探并实测连通性
+async fn tool_discover_rss(
+    db: &Arc<Mutex<Connection>>,
+    args: &Value,
+    verified_rss: &mut HashMap<String, tools::rss_discover::DiscoveredFeed>,
+) -> Result<Value, String> {
+    let topic = arg_str(args, "topic");
+    let urls = arg_str_vec(args, "urls").unwrap_or_default();
+    if topic.is_none() && urls.is_empty() {
+        return Ok(json!({
+            "error": "topic 和 urls 至少需要传一个（例如传入领域关键词 topic，或传入网站主页 urls 数组）"
+        }));
+    }
+
+    let existing_urls = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        providers::rss::list(&conn)
+            .map_err(|e| format!("读取现有 RSS 订阅源失败: {e}"))?
+            .into_iter()
+            .map(|feed| feed.url)
+            .collect::<Vec<_>>()
+    };
+
+    let result =
+        tools::rss_discover::discover_feeds(topic.as_deref(), &urls, &existing_urls, 8).await;
+
+    for feed in &result.feeds {
+        let norm = tools::rss_discover::normalize_feed_url(&feed.url);
+        verified_rss.insert(norm, feed.clone());
+    }
+
+    Ok(serde_json::to_value(result).unwrap_or_else(|_| json!({})))
+}
+
+/// 状态变更工具：生成 RSS 订阅确认卡，绝不静默写 rss_feeds 表，且强制校验每条链接的真实可达性
+async fn tool_propose_rss_feeds(
+    db: &Arc<Mutex<Connection>>,
+    args: &Value,
+    proposals: &mut Vec<CopilotProposal>,
+    request_id: &str,
+    verified_rss: &mut HashMap<String, tools::rss_discover::DiscoveredFeed>,
+) -> Result<Value, String> {
+    let Some(raw_feeds) = args.get("feeds").and_then(|value| value.as_array()) else {
+        return Ok(json!({ "error": "feeds 必须是非空数组" }));
+    };
+    if raw_feeds.is_empty() {
+        return Ok(json!({ "error": "feeds 不能为空数组" }));
+    }
+
+    let task_id = arg_i64(args, "task_id");
+    let (existing_urls, existing_norms, task_name) = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let existing_urls: Vec<String> = providers::rss::list(&conn)
+            .map_err(|e| format!("读取现有 RSS 订阅源失败: {e}"))?
+            .into_iter()
+            .map(|feed| feed.url)
+            .collect();
+        let existing_norms: HashSet<String> = existing_urls
+            .iter()
+            .map(|url| tools::rss_discover::normalize_feed_url(url))
+            .collect();
+        let task_name = match task_id {
+            Some(id) => {
+                let name: Option<String> = conn
+                    .query_row(
+                        "SELECT name FROM tasks WHERE id = ?1",
+                        rusqlite::params![id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                match name {
+                    Some(name) => Some(name),
+                    None => {
+                        return Ok(json!({
+                            "error": format!("任务 #{id} 不存在，请核对任务清单中的精确 task_id")
+                        }));
+                    }
+                }
+            }
+            None => None,
+        };
+        (existing_urls, existing_norms, task_name)
+    };
+
+    let mut accepted: Vec<RssFeedProposalItem> = Vec::new();
+    let mut seen_batch: HashSet<String> = HashSet::new();
+    let mut unreachable: Vec<Value> = Vec::new();
+    let mut already_subscribed: Vec<String> = Vec::new();
+
+    for item in raw_feeds {
+        let raw_url = item
+            .get("url")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .unwrap_or_default();
+        if raw_url.is_empty() {
+            unreachable.push(json!({ "url": "", "reason": "链接为空" }));
+            continue;
+        }
+        let raw_name = item
+            .get("name")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .unwrap_or_default();
+        let raw_tags = arg_str_vec(item, "tags").unwrap_or_default();
+        let reason = item
+            .get("reason")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+
+        let norm = tools::rss_discover::normalize_feed_url(raw_url);
+        let verified = if let Some(cached) = verified_rss.get(&norm).cloned() {
+            cached
+        } else {
+            match tools::rss_discover::discover_from_url(raw_url, &existing_urls).await {
+                Ok(found) if !found.is_empty() => {
+                    for feed in &found {
+                        let key = tools::rss_discover::normalize_feed_url(&feed.url);
+                        verified_rss.insert(key, feed.clone());
+                    }
+                    found
+                        .iter()
+                        .find(|feed| !feed.already_subscribed)
+                        .cloned()
+                        .unwrap_or_else(|| found[0].clone())
+                }
+                Ok(_) => {
+                    unreachable.push(json!({
+                        "url": raw_url,
+                        "reason": "未探测到可用的 RSS/Atom 订阅地址"
+                    }));
+                    continue;
+                }
+                Err(err) => {
+                    unreachable.push(json!({
+                        "url": raw_url,
+                        "reason": err
+                    }));
+                    continue;
+                }
+            }
+        };
+
+        let final_norm = tools::rss_discover::normalize_feed_url(&verified.url);
+        if existing_norms.contains(&final_norm) {
+            already_subscribed.push(verified.url.clone());
+            continue;
+        }
+        if !seen_batch.insert(final_norm) {
+            continue;
+        }
+
+        let name = if raw_name.is_empty() {
+            verified.name.clone()
+        } else {
+            raw_name.to_string()
+        };
+        let tags = if raw_tags.is_empty() {
+            verified.tags.clone()
+        } else {
+            raw_tags
+        };
+
+        accepted.push(RssFeedProposalItem {
+            name,
+            url: verified.url,
+            site_url: verified.site_url,
+            tags,
+            latest_title: verified.latest_title,
+            latest_published_at: verified.latest_published_at,
+            reason,
+        });
+    }
+
+    if accepted.is_empty() {
+        return Ok(json!({
+            "error": "没有可生成确认卡的新订阅源：所有候选链接均无法连通/解析失败，或已在订阅列表中",
+            "unreachable": unreachable,
+            "alreadySubscribed": already_subscribed,
+            "hint": "请改用 discover_rss 或先用 search_intel 搜索该领域站点主页再探测，不要编造未验证链接"
+        }));
+    }
+
+    let summary = arg_str(args, "summary")
+        .unwrap_or_else(|| format!("已实测验证 {} 个可用 RSS 订阅源", accepted.len()));
+    let proposal_id = push_proposal(
+        proposals,
+        request_id,
+        "rss_feeds",
+        serde_json::to_value(RssFeedsPayload {
+            summary: summary.clone(),
+            task_id,
+            task_name: task_name.clone(),
+            feeds: accepted.clone(),
+        })
+        .unwrap_or_else(|_| json!({})),
+    );
+
+    Ok(json!({
+        "proposalId": proposal_id,
+        "summary": summary,
+        "taskId": task_id,
+        "taskName": task_name,
+        "count": accepted.len(),
+        "skippedAlreadySubscribed": already_subscribed,
+        "skippedUnreachable": unreachable,
+        "feeds": accepted,
+        "message": "已生成 RSS 订阅确认卡，请提醒用户点击确认后生效",
+    }))
+}
+
 /// 工具十：立即执行 / 暂停 / 恢复任务
 async fn tool_control_task(
     app: &AppHandle,
@@ -1873,10 +2201,12 @@ mod tests {
                 "deep_dive_with_zhihu",
                 "query_watchlist",
                 "get_brief_detail",
+                "discover_rss",
                 "propose_task_change",
                 "propose_preference_update",
                 "propose_profile_update",
                 "propose_watchlist_triage",
+                "propose_rss_feeds",
                 "control_task"
             ]
         );
@@ -1934,6 +2264,8 @@ mod tests {
         assert!(prompt.contains("按默认创建"));
         assert!(prompt.contains("修改类请求"));
         assert!(prompt.contains("严禁插入任何澄清追问"));
+        assert!(prompt.contains("discover_rss"));
+        assert!(prompt.contains("propose_rss_feeds"));
     }
 
     #[test]
@@ -2437,5 +2769,107 @@ mod tests {
             );
         }
         assert!(proposals.is_empty(), "非法时间不能生成确认卡");
+    }
+
+    #[test]
+    fn propose_rss_feeds_uses_verified_cache_and_filters_subscribed() {
+        let db = mem_db();
+        let task_id = {
+            let conn = db.lock().unwrap();
+            providers::rss::save(
+                &conn,
+                None,
+                "36氪",
+                "https://36kr.com/feed",
+                &["科技".to_string()],
+                true,
+            )
+            .unwrap();
+            conn.execute("INSERT INTO tasks (name) VALUES ('具身智能动向')", [])
+                .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        let mut cache: HashMap<String, tools::rss_discover::DiscoveredFeed> = HashMap::new();
+        let hf_url = "https://huggingface.co/blog/feed.xml";
+        cache.insert(
+            tools::rss_discover::normalize_feed_url(hf_url),
+            tools::rss_discover::DiscoveredFeed {
+                name: "Hugging Face Blog".to_string(),
+                url: hf_url.to_string(),
+                site_url: "https://huggingface.co/blog".to_string(),
+                tags: vec!["AI".to_string(), "开源".to_string()],
+                item_count: 10,
+                latest_title: "Latest HF Post".to_string(),
+                latest_published_at: "2026-11-26".to_string(),
+                already_subscribed: false,
+                origin: "catalog".to_string(),
+            },
+        );
+        let kr_url = "https://36kr.com/feed";
+        cache.insert(
+            tools::rss_discover::normalize_feed_url(kr_url),
+            tools::rss_discover::DiscoveredFeed {
+                name: "36氪".to_string(),
+                url: kr_url.to_string(),
+                site_url: "https://36kr.com".to_string(),
+                tags: vec!["科技".to_string()],
+                item_count: 15,
+                latest_title: "36kr News".to_string(),
+                latest_published_at: "2026-11-26".to_string(),
+                already_subscribed: true,
+                origin: "catalog".to_string(),
+            },
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut proposals = Vec::new();
+        let res = rt
+            .block_on(tool_propose_rss_feeds(
+                &db,
+                &json!({
+                    "summary": "推荐具身智能与 AI 开源博客源",
+                    "task_id": task_id,
+                    "feeds": [
+                        { "name": "36氪", "url": kr_url, "reason": "已订阅应自动过滤" },
+                        { "name": "Hugging Face 官方博客", "url": hf_url, "reason": "一线开源模型发布" }
+                    ]
+                }),
+                &mut proposals,
+                "req-rss-1",
+                &mut cache,
+            ))
+            .unwrap();
+
+        assert!(res.get("error").is_none(), "不应报错: {res}");
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].kind, "rss_feeds");
+        assert_eq!(proposals[0].payload["taskId"], json!(task_id));
+        assert_eq!(proposals[0].payload["taskName"], json!("具身智能动向"));
+        let feeds = proposals[0].payload["feeds"].as_array().unwrap();
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0]["url"], json!(hf_url));
+        assert_eq!(feeds[0]["latestTitle"], json!("Latest HF Post"));
+        assert_eq!(feeds[0]["siteUrl"], json!("https://huggingface.co/blog"));
+
+        // 全部已订阅时不得生成空卡片
+        let mut empty_proposals = Vec::new();
+        let err_res = rt
+            .block_on(tool_propose_rss_feeds(
+                &db,
+                &json!({
+                    "summary": "重复订阅测试",
+                    "feeds": [{ "name": "36氪", "url": kr_url }]
+                }),
+                &mut empty_proposals,
+                "req-rss-2",
+                &mut cache,
+            ))
+            .unwrap();
+        assert!(err_res.get("error").is_some(), "无新源应返回结构化错误");
+        assert!(empty_proposals.is_empty(), "无有效新源绝不能生成空卡片");
     }
 }

@@ -233,7 +233,8 @@ export type CopilotProposalKind =
   | "task_change"
   | "preference_update"
   | "profile_update"
-  | "watchlist_triage";
+  | "watchlist_triage"
+  | "rss_feeds";
 
 export type CopilotProposalStatus = "pending" | "confirmed" | "discarded";
 
@@ -275,6 +276,41 @@ export type WatchlistTriageProposalPayload = {
   updates: WatchlistTriageProposalUpdate[];
 };
 
+export type DiscoveredFeed = {
+  name: string;
+  url: string;
+  siteUrl: string;
+  tags: string[];
+  itemCount: number;
+  latestTitle: string;
+  latestPublishedAt: string;
+  alreadySubscribed: boolean;
+  origin: "direct" | "sniff" | "catalog";
+};
+
+export type RssFeedProposalItem = {
+  name: string;
+  url: string;
+  siteUrl: string;
+  tags: string[];
+  latestTitle: string;
+  latestPublishedAt: string;
+  reason: string;
+};
+
+export type RssFeedsProposalPayload = {
+  summary: string;
+  taskId: number | null;
+  taskName: string | null;
+  feeds: RssFeedProposalItem[];
+};
+
+export type ApplyRssProposalResult = {
+  added: number;
+  skipped: number;
+  attachedTaskName: string | null;
+};
+
 export type CopilotProposal =
   | {
       id: string;
@@ -299,6 +335,12 @@ export type CopilotProposal =
       kind: "watchlist_triage";
       status: CopilotProposalStatus;
       payload: WatchlistTriageProposalPayload;
+    }
+  | {
+      id: string;
+      kind: "rss_feeds";
+      status: CopilotProposalStatus;
+      payload: RssFeedsProposalPayload;
     };
 
 /** 确认清单分级提案时提交给后端的单条更新 */
@@ -422,11 +464,14 @@ export type ChatErrorEvent = {
   message: string;
 };
 
+export type SourceTier = "primary" | "paper" | "news" | "community";
+
 export type BriefItem = {
   id: number;
   title: string;
   url: string;
   source: string;
+  author?: string;
   publishedAt: string;
   summary: string;
   relation: string;
@@ -650,11 +695,19 @@ export type FetchedPage = {
 
 export const SOURCE_LABEL: Record<string, string> = {
   arxiv: "arXiv",
+  google_news: "Google 新闻",
   rss: "RSS",
   zhihu_site: "知乎站内",
   zhihu_global: "知乎全网",
   tavily: "Tavily",
   exa: "Exa",
+};
+
+export const SOURCE_TIER_LABEL: Record<SourceTier, string> = {
+  primary: "一手发布",
+  paper: "论文原文",
+  news: "一线报道",
+  community: "社区观点",
 };
 
 export const CONTEXT_LABEL: Record<string, string> = {

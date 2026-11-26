@@ -6,7 +6,8 @@ import type { CopilotProposal, CopilotProposalStatus, WatchlistTriagePriority } 
 export type ProposalConfirmOverride =
   | { kind: "preference_update"; ruleText: string }
   | { kind: "profile_update"; updatedProfile: string }
-  | { kind: "watchlist_triage"; itemIds: number[] };
+  | { kind: "watchlist_triage"; itemIds: number[] }
+  | { kind: "rss_feeds"; urls: string[]; attachToTask: boolean };
 
 type Props = {
   proposal: CopilotProposal;
@@ -63,6 +64,13 @@ const ICON = {
       <path d="M4 6h2M4 12h2M4 18h2" />
       <path d="M9 6h11M9 12h11M9 18h7" />
       <path d="m4 6 .8.8L6 5.5" />
+    </>
+  ),
+  rss: strokeIcon(
+    <>
+      <circle cx="6" cy="18" r="1.2" fill="currentColor" stroke="none" />
+      <path d="M5 11.5a7.5 7.5 0 0 1 7.5 7.5" />
+      <path d="M5 5a14 14 0 0 1 14 14" />
     </>
   ),
   close: strokeIcon(<path d="M6 6l12 12M18 6 6 18" />),
@@ -301,7 +309,115 @@ function WatchlistTriageCard({
   );
 }
 
-/** 统一渲染品味记忆 / 画像更新 / 清单分级三类确认卡；任务变更卡由 DraftCard 承载 */
+function RssFeedsProposalCard({
+  proposal,
+  busy,
+  onConfirm,
+  onDiscard,
+}: {
+  proposal: Extract<CopilotProposal, { kind: "rss_feeds" }>;
+  busy?: boolean;
+  onConfirm: (override: ProposalConfirmOverride) => void;
+  onDiscard: () => void;
+}) {
+  const payload = proposal.payload;
+  const [removedUrls, setRemovedUrls] = useState<string[]>([]);
+  const [attachToTask, setAttachToTask] = useState(payload.taskId != null);
+  const locked = proposal.status !== "pending";
+  const visible = payload.feeds.filter((item) => !removedUrls.includes(item.url));
+
+  return (
+    <CardShell
+      status={proposal.status}
+      icon={ICON.rss}
+      title="RSS 订阅源建议"
+      extra={<span className="prop-count">已验证 {visible.length} 个</span>}
+      footer={
+        <>
+          <button
+            type="button"
+            className="primary"
+            onClick={() =>
+              onConfirm({
+                kind: "rss_feeds",
+                urls: visible.map((item) => item.url),
+                attachToTask: payload.taskId != null && attachToTask,
+              })
+            }
+            disabled={visible.length === 0 || busy}
+          >
+            确认订阅（{visible.length} 个）
+          </button>
+          <button type="button" className="ghost" onClick={onDiscard}>
+            放弃
+          </button>
+        </>
+      }
+    >
+      {payload.summary ? <p className="prop-summary">{payload.summary}</p> : null}
+      <ul className="prop-rss-list">
+        {visible.map((feed) => (
+          <li className="prop-rss-row" key={feed.url}>
+            <div className="prop-rss-main">
+              <div className="prop-rss-head">
+                <span className="prop-rss-name">{feed.name}</span>
+                {feed.tags.length > 0 ? (
+                  <div className="prop-rss-tags">
+                    {feed.tags.slice(0, 3).map((tag) => (
+                      <span className="prop-rss-tag" key={tag}>
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+              <div className="prop-rss-url" title={feed.url}>
+                {feed.url}
+              </div>
+              {feed.latestTitle ? (
+                <div className="prop-rss-latest">
+                  <span className="prop-rss-latest-title" title={feed.latestTitle}>
+                    最新：{feed.latestTitle}
+                  </span>
+                  {feed.latestPublishedAt ? (
+                    <span className="prop-rss-latest-time">{feed.latestPublishedAt}</span>
+                  ) : null}
+                </div>
+              ) : null}
+              {feed.reason ? <p className="prop-rss-reason">{feed.reason}</p> : null}
+            </div>
+            {!locked ? (
+              <button
+                type="button"
+                className="prop-remove"
+                title="剔除这个订阅源"
+                onClick={() => setRemovedUrls((current) => [...current, feed.url])}
+              >
+                {ICON.close}
+              </button>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {visible.length === 0 ? <p className="prop-empty">已剔除全部订阅源</p> : null}
+      {payload.taskId != null ? (
+        <label className="prop-rss-attach">
+          <input
+            type="checkbox"
+            checked={attachToTask}
+            disabled={locked}
+            onChange={(event) => setAttachToTask(event.currentTarget.checked)}
+          />
+          <span>
+            同时为任务「{payload.taskName ?? `#${payload.taskId}`}」启用 RSS 信源
+          </span>
+        </label>
+      ) : null}
+    </CardShell>
+  );
+}
+
+/** 统一渲染品味记忆 / 画像更新 / 清单分级 / RSS 订阅四类确认卡；任务变更卡由 DraftCard 承载 */
 export default function ProposalCards({ proposal, busy, onConfirm, onDiscard }: Props) {
   if (proposal.kind === "task_change") return null;
 
@@ -319,6 +435,17 @@ export default function ProposalCards({ proposal, busy, onConfirm, onDiscard }: 
   if (proposal.kind === "profile_update") {
     return (
       <ProfileProposalCard
+        proposal={proposal}
+        busy={busy}
+        onConfirm={(override) => onConfirm(proposal, override)}
+        onDiscard={() => onDiscard(proposal)}
+      />
+    );
+  }
+
+  if (proposal.kind === "rss_feeds") {
+    return (
+      <RssFeedsProposalCard
         proposal={proposal}
         busy={busy}
         onConfirm={(override) => onConfirm(proposal, override)}

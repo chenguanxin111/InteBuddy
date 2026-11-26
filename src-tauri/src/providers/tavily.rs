@@ -73,6 +73,24 @@ fn build_body(
     domains: &[String],
     search_depth: &str,
 ) -> Value {
+    build_body_at(
+        query,
+        limit,
+        since_secs,
+        domains,
+        search_depth,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
+fn build_body_at(
+    query: &str,
+    limit: u32,
+    since_secs: Option<i64>,
+    domains: &[String],
+    search_depth: &str,
+    now_secs: i64,
+) -> Value {
     let mut body = serde_json::json!({
         "query": query,
         "max_results": limit.clamp(1, 20),
@@ -81,8 +99,14 @@ fn build_body(
     });
 
     if let Some(since) = since_secs {
-        // days 参数只在 news 模式下生效，普通搜索改用 start_date 限定时间窗
-        if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(since, 0) {
+        // 短时间窗（<= 7 天）自动启用 Tavily news 模式 + days，提升一线新闻时效与发布时间稳定度；
+        // 超过 7 天沿用普通检索 + start_date 覆盖长周期资料。
+        let diff_secs = (now_secs - since).max(0);
+        let window_days = ((diff_secs + 86_399) / 86_400).max(1);
+        if window_days <= 7 {
+            body["topic"] = serde_json::json!("news");
+            body["days"] = serde_json::json!(window_days);
+        } else if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(since, 0) {
             body["start_date"] = serde_json::json!(dt.format("%Y-%m-%d").to_string());
         }
     }
@@ -161,16 +185,37 @@ mod tests {
     }
 
     #[test]
-    fn time_window_uses_start_date_not_news_only_days() {
-        let body = build_body(
+    fn short_window_uses_news_topic_and_days() {
+        let now = 1_764_200_000_i64;
+        let body = build_body_at(
+            "AI",
+            10,
+            Some(now - 3 * 86_400),
+            &["example.com".to_string()],
+            "advanced",
+            now,
+        );
+        assert_eq!(body["topic"], "news");
+        assert_eq!(body["days"], 3);
+        assert!(body.get("start_date").is_none(), "短窗 news 模式使用 days，不混用 start_date");
+        assert_eq!(body["include_domains"][0], "example.com");
+        assert_eq!(body["search_depth"], "advanced");
+    }
+
+    #[test]
+    fn long_window_uses_start_date_not_news_only_days() {
+        let now = 1_764_200_000_i64;
+        let body = build_body_at(
             "AI",
             10,
             Some(1_700_000_000),
             &["example.com".to_string()],
             "advanced",
+            now,
         );
         assert_eq!(body["start_date"], "2023-11-14");
-        assert!(body.get("days").is_none(), "days 只在 news 模式生效，不应使用");
+        assert!(body.get("days").is_none(), "长窗普通模式不应使用 days");
+        assert!(body.get("topic").is_none());
         assert_eq!(body["include_domains"][0], "example.com");
         assert_eq!(body["search_depth"], "advanced");
     }

@@ -25,10 +25,11 @@ const TABS: { id: SettingsTab; label: string }[] = [
 ];
 
 type Props = {
+  refreshSignal?: number;
   onProvidersChanged?: () => void;
 };
 
-export default function SettingsView({ onProvidersChanged }: Props) {
+export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: Props) {
   const [baseUrl, setBaseUrl] = useState("");
   const [model, setModel] = useState("");
   const [apiKey, setApiKey] = useState("");
@@ -98,6 +99,13 @@ export default function SettingsView({ onProvidersChanged }: Props) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (refreshSignal > 0) {
+      void loadProviders();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshSignal]);
 
   async function saveLlm() {
     setSavingLlm(true);

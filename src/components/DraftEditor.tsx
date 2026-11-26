@@ -12,6 +12,8 @@ const WEEKDAYS = [
   { value: 7, label: "周日" },
 ];
 
+const WINDOW_PRESETS = [1, 3, 7, 14];
+
 /**
  * 关注维度专用切分：只按中英文逗号、顿号和中英文分号切分，
  * 保留词组内部空格（如 “HBM4 良率”“AI Agent 框架”），再逐项去空白并保序去重。
@@ -140,7 +142,14 @@ export default function DraftEditor({ draft, onChange, providers }: Props) {
         <div className="inline">
           <select
             value={draft.freq.type}
-            onChange={(e) => onChange({ freq: { ...draft.freq, type: e.currentTarget.value } })}
+            onChange={(e) => {
+              const nextType = e.currentTarget.value;
+              const patch: Partial<Draft> = { freq: { ...draft.freq, type: nextType } };
+              if (nextType === "daily" && draft.timeWindowDays === 7) {
+                patch.timeWindowDays = 3;
+              }
+              onChange(patch);
+            }}
           >
             <option value="manual">手动</option>
             <option value="daily">每日</option>
@@ -211,15 +220,32 @@ export default function DraftEditor({ draft, onChange, providers }: Props) {
       <div className="field inline">
         <label>
           时间窗（天）
-          <input
-            type="number"
-            min={1}
-            max={90}
-            value={draft.timeWindowDays}
-            onChange={(e) =>
-              onChange({ timeWindowDays: Number(e.currentTarget.value) || 7 })
-            }
-          />
+          <div className="window-input-wrap">
+            <input
+              type="number"
+              min={1}
+              max={90}
+              value={draft.timeWindowDays}
+              onChange={(e) =>
+                onChange({
+                  timeWindowDays:
+                    Number(e.currentTarget.value) || (draft.freq.type === "daily" ? 3 : 7),
+                })
+              }
+            />
+            <div className="window-presets" role="group" aria-label="快捷时间窗">
+              {WINDOW_PRESETS.map((days) => (
+                <button
+                  type="button"
+                  key={days}
+                  className={`window-preset-btn${draft.timeWindowDays === days ? " is-active" : ""}`}
+                  onClick={() => onChange({ timeWindowDays: days })}
+                >
+                  {days}天
+                </button>
+              ))}
+            </div>
+          </div>
         </label>
         <label>
           每源条数

@@ -50,6 +50,7 @@ import {
   applyPreferenceProposal,
   applyProfileProposal,
   applyWatchlistTriageProposal,
+  applyRssFeedsProposal,
   updateChatMessageProposals,
 } from "./api/tauri";
 import type {
@@ -211,6 +212,7 @@ export default function App() {
   const [progressTaskId, setProgressTaskId] = useState<number | null>(null);
   const activeRunTaskRef = useRef<number | null>(null);
   const [restoringId, setRestoringId] = useState<number | null>(null);
+  const [settingsVersion, setSettingsVersion] = useState(0);
 
   const [messages, setMessages] = useState<ChatMessage[]>(() => [welcomeMessage()]);
   const [input, setInput] = useState("");
@@ -420,7 +422,10 @@ export default function App() {
       if (disposed) fn();
       else unlistenBrief = fn;
     });
-    void listenTasksChanged(() => void refreshAll()).then((fn) => {
+    void listenTasksChanged(() => {
+      void refreshAll();
+      setSettingsVersion((value) => value + 1);
+    }).then((fn) => {
       if (disposed) fn();
       else unlistenTasks = fn;
     });
@@ -1550,6 +1555,35 @@ export default function App() {
           if (selection.kind === "watchlist") {
             setWatchlistItems(await getWatchlistItems(selection.watchlistId));
           }
+        } else if (proposal.kind === "rss_feeds") {
+          const urls =
+            override?.kind === "rss_feeds"
+              ? override.urls
+              : proposal.payload.feeds.map((item) => item.url);
+          const attachToTask =
+            override?.kind === "rss_feeds"
+              ? override.attachToTask
+              : proposal.payload.taskId != null;
+          const keptFeeds = proposal.payload.feeds.filter((item) => urls.includes(item.url));
+          if (keptFeeds.length === 0) return;
+          const result = await applyRssFeedsProposal({
+            feeds: keptFeeds.map((item) => ({
+              name: item.name,
+              url: item.url,
+              tags: item.tags,
+            })),
+            taskId: attachToTask ? proposal.payload.taskId : null,
+          });
+          payloadPatch = { feeds: keptFeeds };
+          const parts: string[] = [];
+          if (result.added > 0) parts.push(`已新增 ${result.added} 个 RSS 订阅源`);
+          if (result.skipped > 0) parts.push(`跳过 ${result.skipped} 个重复源`);
+          if (result.attachedTaskName) {
+            parts.push(`已为「${result.attachedTaskName}」启用 RSS`);
+          }
+          setToast(parts.length > 0 ? parts.join("，") : "订阅列表已是最新");
+          await refreshAll();
+          setSettingsVersion((value) => value + 1);
         }
         const proposals = markProposal(message, proposal.id, "confirmed", payloadPatch);
         await persistProposals(message.messageId, proposals);
@@ -1918,7 +1952,10 @@ export default function App() {
           />
         ) : null}
         {workspace === "settings" ? (
-          <SettingsView onProvidersChanged={() => void refreshProviders()} />
+          <SettingsView
+            refreshSignal={settingsVersion}
+            onProvidersChanged={() => void refreshProviders()}
+          />
         ) : null}
 
         {workspace === "watchlist" && selectedWatchlist ? (

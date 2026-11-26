@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { deleteRssFeed, saveRssFeed, testRssFeed } from "../api/tauri";
-import type { RssFeed } from "../types";
+import { deleteRssFeed, discoverRssFromUrl, saveRssFeed, testRssFeed } from "../api/tauri";
+import type { DiscoveredFeed, RssFeed } from "../types";
 import { splitTerms } from "../types";
 
 type Props = {
@@ -21,6 +21,8 @@ const EMPTY_FORM: Form = { id: null, name: "", url: "", tags: "", enabled: true 
 export default function RssManager({ feeds, onChanged }: Props) {
   const [form, setForm] = useState<Form>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
+  const [detecting, setDetecting] = useState(false);
+  const [candidates, setCandidates] = useState<DiscoveredFeed[]>([]);
   const [testingId, setTestingId] = useState<number | null>(null);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -33,8 +35,48 @@ export default function RssManager({ feeds, onChanged }: Props) {
       tags: feed.tags.join(", "),
       enabled: feed.enabled,
     });
+    setCandidates([]);
     setMessage("");
     setError("");
+  }
+
+  function applyCandidate(feed: DiscoveredFeed) {
+    setForm((current) => ({
+      ...current,
+      url: feed.url,
+      name: current.name.trim() ? current.name : feed.name,
+      tags: current.tags.trim() ? current.tags : feed.tags.join(", "),
+    }));
+    setCandidates([]);
+    setError("");
+    const latest = feed.latestTitle ? ` · 最新：${feed.latestTitle}` : "";
+    const subscribed = feed.alreadySubscribed ? "（已在订阅列表中）" : "";
+    setMessage(`已探测到「${feed.name}」· 实测 ${feed.itemCount} 篇${latest}${subscribed}`);
+  }
+
+  async function detect() {
+    const raw = form.url.trim();
+    if (!raw) {
+      setError("请先输入订阅地址或网站主页");
+      return;
+    }
+    setDetecting(true);
+    setCandidates([]);
+    setMessage("");
+    setError("");
+    try {
+      const found = await discoverRssFromUrl(raw);
+      if (found.length === 1) {
+        applyCandidate(found[0]);
+      } else {
+        setCandidates(found);
+        setMessage(`探测到 ${found.length} 个可用订阅源，点击下方候选即可填入`);
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setDetecting(false);
+    }
   }
 
   async function save() {
@@ -54,6 +96,7 @@ export default function RssManager({ feeds, onChanged }: Props) {
         enabled: form.enabled,
       });
       setForm(EMPTY_FORM);
+      setCandidates([]);
       setMessage("订阅源已保存");
       onChanged();
     } catch (e) {
@@ -179,13 +222,64 @@ export default function RssManager({ feeds, onChanged }: Props) {
           </label>
         </div>
         <label className="doc-field">
-          <span>订阅地址</span>
-          <input
-            value={form.url}
-            onChange={(e) => setForm({ ...form, url: e.currentTarget.value })}
-            placeholder="https://example.com/feed.xml"
-          />
+          <span>订阅地址或网站主页</span>
+          <div className="rss-url-row">
+            <input
+              value={form.url}
+              onChange={(e) => {
+                setForm({ ...form, url: e.currentTarget.value });
+                if (candidates.length > 0) setCandidates([]);
+              }}
+              placeholder="粘贴 RSS/Atom 链接，或输入网站主页后点击自动探测"
+            />
+            <button
+              type="button"
+              className="nb-btn nb-btn-outline"
+              onClick={() => void detect()}
+              disabled={detecting || !form.url.trim()}
+            >
+              {detecting ? "探测中…" : "自动探测 RSS"}
+            </button>
+          </div>
         </label>
+
+        {candidates.length > 0 ? (
+          <div className="rss-candidates">
+            <div className="rss-candidates-head">
+              <span>选择要填入的订阅源</span>
+              <button
+                type="button"
+                className="link"
+                onClick={() => setCandidates([])}
+              >
+                收起
+              </button>
+            </div>
+            <ul className="rss-candidates-list">
+              {candidates.map((item) => (
+                <li key={item.url}>
+                  <button
+                    type="button"
+                    className="rss-candidate-btn"
+                    onClick={() => applyCandidate(item)}
+                  >
+                    <div className="rss-candidate-top">
+                      <span className="rss-candidate-name">{item.name}</span>
+                      <span className="rss-candidate-meta">
+                        {item.itemCount} 篇
+                        {item.alreadySubscribed ? " · 已订阅" : ""}
+                      </span>
+                    </div>
+                    <div className="rss-candidate-url">{item.url}</div>
+                    {item.latestTitle ? (
+                      <div className="rss-candidate-latest">最新：{item.latestTitle}</div>
+                    ) : null}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
 
         {error ? <p className="err">{error}</p> : null}
         {message ? <p className="status">{message}</p> : null}

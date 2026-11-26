@@ -103,7 +103,7 @@ const PLANNER_PROMPT: &str = r#"你是 InteBuddy 的情报检索规划器。输�
 4. 参考 recentBriefTitles（该任务最近已推送的标题）：避免重复检索上期已充分报道过的旧事件，改为追其后续进展或换新的切面。
 5. providerId 必须来自输入 providers 的 id，禁止编造未提供的情报源，且尽量覆盖所有可用源。
 6. 给 arxiv 的 query 只能使用英文检索词或英文短语（arXiv 是英文学术库），中文词不会被命中；可用逗号或 OR 分隔多个英文短语。
-7. 中文源（zhihu_site / zhihu_global）用中文检索词；tavily / exa 可用中英文；rss 用简短关键词。
+7. 中文源（zhihu_site / zhihu_global）用中文检索词；google_news、tavily、exa 均支持中英文，但给 google_news 的检索词必须保持 2 到 4 个核心短语（空格分隔，禁止长串 AND/OR 或复杂语法），且单次任务最多分配 2 到 3 路给 google_news；rss 用简短关键词。
 8. domains 只有在 provider 的 supportsDomainFilter 为 true 时才有意义，否则留空数组；不要编造域名。
 9. 每组 query 都不能为空字符串。
 10. rationale 和每条 reason 用简短中文说明，方便用户看懂 Agent 为什么这么搜。
@@ -169,7 +169,22 @@ pub fn arxiv_english_phrases(query: &str) -> Vec<String> {
     phrases
 }
 
-/// 代码兜底校验：非法信源丢弃、arXiv 保留英文短语、空查询过滤、
+/// 精简 google_news 检索词：去除布尔连接符与多余引号，保留 2-4 个核心词段，避免长串 AND 导致空结果或风控
+pub fn sanitize_google_news_query(raw: &str) -> String {
+    let cleaned = raw
+        .replace(['"', '\'', '“', '”', '(', ')', '（', '）', ',', '，', '、', ';', '；'], " ");
+    let terms: Vec<&str> = cleaned
+        .split_whitespace()
+        .filter(|token| {
+            let lower = token.to_ascii_lowercase();
+            !token.is_empty() && !matches!(lower.as_str(), "and" | "or" | "not")
+        })
+        .take(4)
+        .collect();
+    terms.join(" ")
+}
+
+/// 代码兜底校验：非法信源丢弃、arXiv 保留英文短语、google_news 限制短语与路数上限、空查询过滤、
 /// 域名护栏（zhihu_global 清空、tavily/exa 仅保留合法域名且最多 3 个）、
 /// 漏源补全、最多 6 组。
 pub fn normalize_plan(
@@ -179,6 +194,7 @@ pub fn normalize_plan(
 ) -> SearchPlan {
     let allowed: HashSet<&str> = available.iter().map(|p| p.id.as_str()).collect();
     let mut queries: Vec<SubQuery> = Vec::new();
+    let mut google_news_count = 0usize;
 
     for mut query in plan.queries {
         if queries.len() >= 6 {
@@ -192,6 +208,19 @@ pub fn normalize_plan(
             continue;
         }
         query.angle = query.angle.trim().to_string();
+
+        if query.provider_id == "google_news" {
+            // 单次任务最多分配 3 路给 google_news，防止触发风控或断连放大耗时
+            if google_news_count >= 3 {
+                continue;
+            }
+            let compact = sanitize_google_news_query(&query.query);
+            if compact.is_empty() {
+                continue;
+            }
+            query.query = compact;
+            google_news_count += 1;
+        }
 
         if query.provider_id == "arxiv" {
             let mut phrases = arxiv_english_phrases(&query.query);
@@ -774,5 +803,24 @@ mod tests {
         candidates.push(sample_item("tavily", "短摘要", "https://example.com/beyond-ten"));
         let picked = pick_enrichment_candidates(&candidates, 3);
         assert!(picked.is_empty(), "超过前 10 条的候选不应被选中");
+    }
+
+    #[test]
+    fn normalize_plan_limits_google_news_routes_and_compacts_query() {
+        let raw = r#"{"rationale":"测试","queries":[
+            {"providerId":"google_news","query":"\"HBM4\" AND 三星 OR 海力士 量产 扩产 价格 趋势"},
+            {"providerId":"google_news","query":"存储芯片 涨价 DDR5"},
+            {"providerId":"google_news","query":"AI 服务器 内存"},
+            {"providerId":"google_news","query":"第四路应当被截断"}
+        ]}"#;
+        let available = vec![PlannerProvider {
+            id: "google_news".to_string(),
+            name: "Google 新闻".to_string(),
+            languages: vec!["zh".to_string(), "en".to_string()],
+            supports_domain_filter: false,
+        }];
+        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &available);
+        assert_eq!(plan.queries.len(), 3, "google_news 单次任务最多 3 路");
+        assert_eq!(plan.queries[0].query, "HBM4 三星 海力士 量产");
     }
 }

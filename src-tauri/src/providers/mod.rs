@@ -3,6 +3,7 @@
 
 pub mod arxiv;
 pub mod exa;
+pub mod google_news;
 pub mod rss;
 pub mod tavily;
 pub mod zhihu;
@@ -22,6 +23,7 @@ use crate::settings;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
     Arxiv,
+    GoogleNews,
     Rss,
     ZhihuSite,
     ZhihuGlobal,
@@ -36,7 +38,10 @@ impl ProviderKind {
     /// 前端展示用的能力类型：search / feed / deep_qa / custom_cli
     pub fn as_str(self) -> &'static str {
         match self {
-            ProviderKind::Arxiv | ProviderKind::ZhihuSite | ProviderKind::ZhihuGlobal => "search",
+            ProviderKind::Arxiv
+            | ProviderKind::GoogleNews
+            | ProviderKind::ZhihuSite
+            | ProviderKind::ZhihuGlobal => "search",
             ProviderKind::Rss => "feed",
             ProviderKind::Tavily | ProviderKind::Exa => "search",
             ProviderKind::CustomCli => "custom_cli",
@@ -129,6 +134,19 @@ const DEFINITIONS: &[Definition] = &[
         languages: &["en"],
         daily_quota: None,
         description: "学术论文源，零密钥；自动只用英文检索词",
+    },
+    Definition {
+        id: "google_news",
+        name: "Google 新闻",
+        kind: ProviderKind::GoogleNews,
+        builtin: true,
+        requires_key: false,
+        default_enabled: true,
+        supports_time_filter: true,
+        supports_domain_filter: false,
+        languages: &["zh", "en"],
+        daily_quota: None,
+        description: "零密钥实时新闻源，自动识别中英文并标注一手媒体；连接异常时自动快速退出",
     },
     Definition {
         id: "rss",
@@ -430,6 +448,7 @@ pub async fn search(
 ) -> Result<Vec<NewItem>, String> {
     match source {
         "arxiv" => arxiv::search(&req.query, req.limit, req.since_secs).await,
+        "google_news" => google_news::search(&req.query, req.limit, req.since_secs).await,
         "rss" => rss::search(feeds, req).await,
         "zhihu_site" => {
             zhihu::search_site(&req.query, req.limit, req.since_secs, &cfg.api_key).await

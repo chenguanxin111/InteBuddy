@@ -50,11 +50,19 @@ async fn tick(app: &AppHandle) {
     let mut last_brief: Option<i64> = None;
 
     for id in ids {
+        if crate::runner::is_task_running(id) {
+            crate::logging::info(&format!("任务 #{id} 正在执行中，跳过本轮重复触发"));
+            continue;
+        }
         match crate::runner::run_task(&db, &cfg, id, Some(app), "scheduled").await {
             Ok(summary) => {
                 ready += 1;
                 last_brief = Some(summary.brief.id);
                 crate::logging::info(&format!("定时任务 #{id} 执行完成"));
+            }
+            Err(e) if e == crate::runner::TASK_ALREADY_RUNNING_MSG => {
+                crate::logging::info(&format!("任务 #{id} 正在执行中，跳过本轮重复触发"));
+                continue;
             }
             Err(e) => crate::logging::warn(&format!("定时任务 #{id} 执行失败: {e}")),
         }

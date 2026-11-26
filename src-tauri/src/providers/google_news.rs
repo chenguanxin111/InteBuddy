@@ -1,0 +1,472 @@
+// Google 新闻 RSS 适配器：零密钥实时新闻源
+// 支持中英文自动路由、时间窗参数 + 本地兜底、提取真实媒体名（<source>）、
+// 离线解包经典 Google News 跳转链接，以及严格的连接/读流超时快速退出机制。
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use base64::Engine;
+use quick_xml::events::Event;
+use quick_xml::Reader;
+
+use super::{fingerprint, is_recent, normalize_date, normalize_url};
+use crate::items::NewItem;
+use crate::tools::web_fetch::strip_html;
+
+/// 建立 TCP/TLS 连接的硬超时（秒）：Google 不可达或丢包时快速退出
+const CONNECT_TIMEOUT_SECS: u64 = 5;
+
+/// 整次请求（含响应头与读流）的硬超时（秒）：防止半开连接或中途断流拖慢整轮任务
+const REQUEST_TIMEOUT_SECS: u64 = 10;
+
+/// 单次 RSS 响应体上限 2MB
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+const USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) InteBuddy/0.1 Safari/537.36";
+
+pub async fn search(
+    query: &str,
+    limit: u32,
+    since_secs: Option<i64>,
+) -> Result<Vec<NewItem>, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("Google 新闻检索词为空".to_string());
+    }
+
+    let now_secs = chrono::Utc::now().timestamp();
+    let url = build_search_url(query, since_secs, now_secs);
+
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .map_err(|e| format!("创建 Google 新闻请求客户端失败: {e}"))?;
+
+    let send_result = tokio::time::timeout(
+        Duration::from_secs(REQUEST_TIMEOUT_SECS),
+        client
+            .get(&url)
+            .header(
+                reqwest::header::ACCEPT,
+                "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
+            )
+            .send(),
+    )
+    .await;
+
+    let mut res = match send_result {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => return Err(classify_network_error(&e)),
+        Err(_) => {
+            return Err(format!(
+                "Google 新闻连接超时（>{REQUEST_TIMEOUT_SECS}s），已快速退出"
+            ));
+        }
+    };
+
+    let status = res.status();
+    if !status.is_success() {
+        return Err(format!("Google 新闻返回 HTTP {}", status.as_u16()));
+    }
+
+    // 显式带总超时与体积上限分块读取响应体，防止 Google 中途断连或卡死
+    let read_result = tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), async {
+        let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        while let Some(chunk) = res.chunk().await.map_err(|e| classify_network_error(&e))? {
+            if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+                let remain = MAX_BODY_BYTES.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..remain]);
+                break;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok::<Vec<u8>, String>(buf)
+    })
+    .await;
+
+    let bytes = match read_result {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            return Err(format!(
+                "Google 新闻响应读取超时（>{REQUEST_TIMEOUT_SECS}s），已快速退出"
+            ));
+        }
+    };
+
+    let xml = String::from_utf8_lossy(&bytes);
+    parse_rss(&xml, limit.clamp(1, 50), since_secs)
+}
+
+fn classify_network_error(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        "Google 新闻连接超时，已快速退出".to_string()
+    } else if e.is_connect() {
+        format!("Google 新闻连接失败或被重置，已快速退出: {e}")
+    } else {
+        format!("Google 新闻请求异常断开，已快速退出: {e}")
+    }
+}
+
+/// 判断字符串是否包含中文字符（CJK 统一表意文字）
+pub fn contains_cjk(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF))
+}
+
+fn when_clause(since_secs: Option<i64>, now_secs: i64) -> Option<&'static str> {
+    let since = since_secs?;
+    let diff = (now_secs - since).max(0);
+    let days = (diff + 86_399) / 86_400;
+    match days {
+        0..=1 => Some("when:1d"),
+        2..=3 => Some("when:3d"),
+        4..=7 => Some("when:7d"),
+        8..=14 => Some("when:14d"),
+        15..=30 => Some("when:30d"),
+        _ => None,
+    }
+}
+
+/// 构造 Google News RSS 搜索 URL：含中文自动走 zh-CN，纯英文走 en-US，并附加时间窗指令
+pub fn build_search_url(query: &str, since_secs: Option<i64>, now_secs: i64) -> String {
+    let cleaned = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut full_query = cleaned.clone();
+    if !full_query.to_ascii_lowercase().contains("when:") {
+        if let Some(when) = when_clause(since_secs, now_secs) {
+            full_query.push(' ');
+            full_query.push_str(when);
+        }
+    }
+
+    let mut url = reqwest::Url::parse("https://news.google.com/rss/search")
+        .expect("Google News RSS 基础 URL 合法");
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("q", &full_query);
+        if contains_cjk(&cleaned) {
+            pairs.append_pair("hl", "zh-CN");
+            pairs.append_pair("gl", "CN");
+            pairs.append_pair("ceid", "CN:zh-Hans");
+        } else {
+            pairs.append_pair("hl", "en-US");
+            pairs.append_pair("gl", "US");
+            pairs.append_pair("ceid", "US:en");
+        }
+    }
+    url.to_string()
+}
+
+/// 离线尝试解包经典 Google News RSS 跳转链接（Base64 protobuf 编码的 CBMi...），
+/// 还原真实一手媒体文章 URL；新版加密 token 无法离线解包时安全保留原链接，绝不发起额外网络请求。
+pub fn decode_google_news_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if !host.ends_with("news.google.com") {
+        return trimmed.to_string();
+    }
+
+    let path = parsed.path();
+    let token = path
+        .split('/')
+        .rev()
+        .find(|seg| !seg.is_empty() && !matches!(*seg, "articles" | "read" | "rss"))
+        .unwrap_or("");
+    if token.len() < 12 {
+        return trimmed.to_string();
+    }
+
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.trim_end_matches('='))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(token.trim_end_matches('=')));
+    let Ok(bytes) = decoded else {
+        return trimmed.to_string();
+    };
+
+    // 扫描解码字节中的首个合法外部 http(s) URL（经典格式为 0x08 0x13 0x22 <len> <url>）
+    if let Some(extracted) = extract_embedded_http_url(&bytes) {
+        return extracted;
+    }
+    trimmed.to_string()
+}
+
+fn extract_embedded_http_url(bytes: &[u8]) -> Option<String> {
+    for needle in [b"https://".as_slice(), b"http://".as_slice()] {
+        let mut start = 0;
+        while start + needle.len() <= bytes.len() {
+            let Some(rel) = bytes[start..].windows(needle.len()).position(|w| w == needle) else {
+                break;
+            };
+            let pos = start + rel;
+            let mut end = pos + needle.len();
+            while end < bytes.len() {
+                let b = bytes[end];
+                // URL 合法 ASCII 可打印字符，遇到控制字符、非 ASCII、空格或 protobuf 终止符即停
+                if b <= 0x20 || b >= 0x7F || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'\\') {
+                    break;
+                }
+                end += 1;
+            }
+            if let Ok(candidate) = std::str::from_utf8(&bytes[pos..end]) {
+                if let Ok(parsed) = reqwest::Url::parse(candidate) {
+                    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+                    if !host.is_empty() && !host.ends_with("google.com") {
+                        return Some(candidate.to_string());
+                    }
+                }
+            }
+            start = pos + 1;
+        }
+    }
+    None
+}
+
+/// 清理 Google News 标题尾部附带的 " - 媒体名"，若 <source> 为空也尝试回退提取媒体名
+fn clean_title_and_source(raw_title: &str, raw_source: &str) -> (String, String) {
+    let title = raw_title.trim();
+    let source = raw_source.trim();
+    if !source.is_empty() {
+        for sep in [" - ", " — ", " | "] {
+            let suffix = format!("{sep}{source}");
+            if let Some(stripped) = title.strip_suffix(&suffix) {
+                let stripped = stripped.trim();
+                if stripped.chars().count() >= 6 {
+                    return (stripped.to_string(), source.to_string());
+                }
+            }
+        }
+        return (title.to_string(), source.to_string());
+    }
+
+    // <source> 缺失时，尝试从末尾 " - 媒体名" 提取简短媒体名
+    if let Some((head, tail)) = title.rsplit_once(" - ") {
+        let head = head.trim();
+        let tail = tail.trim();
+        if head.chars().count() >= 6 && !tail.is_empty() && tail.chars().count() <= 24 {
+            return (head.to_string(), tail.to_string());
+        }
+    }
+    (title.to_string(), String::new())
+}
+
+/// 解析 Google News RSS 2.0 XML，提取真实媒体名并做本地时间窗兜底与去重
+pub fn parse_rss(xml: &str, limit: u32, since_secs: Option<i64>) -> Result<Vec<NewItem>, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut in_item = false;
+    let mut current_tag = String::new();
+    let mut title = String::new();
+    let mut link = String::new();
+    let mut pub_date = String::new();
+    let mut description = String::new();
+    let mut source_name = String::new();
+
+    let mut items: Vec<NewItem> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut seen_fps: HashSet<String> = HashSet::new();
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = local_name(e.name().as_ref());
+                if local == "item" {
+                    in_item = true;
+                    current_tag.clear();
+                    title.clear();
+                    link.clear();
+                    pub_date.clear();
+                    description.clear();
+                    source_name.clear();
+                } else if in_item {
+                    current_tag = local;
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if !in_item {
+                    buf.clear();
+                    continue;
+                }
+                let text = e.unescape().unwrap_or_default();
+                match current_tag.as_str() {
+                    "title" => title.push_str(&text),
+                    "link" => link.push_str(&text),
+                    "pubdate" => pub_date.push_str(&text),
+                    "description" => description.push_str(&text),
+                    "source" => source_name.push_str(&text),
+                    _ => {}
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if !in_item {
+                    buf.clear();
+                    continue;
+                }
+                let text = String::from_utf8_lossy(e.as_ref());
+                match current_tag.as_str() {
+                    "title" => title.push_str(&text),
+                    "description" => description.push_str(&text),
+                    "source" => source_name.push_str(&text),
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = local_name(e.name().as_ref());
+                if local == "item" && in_item {
+                    in_item = false;
+                    let (clean_title, author) = clean_title_and_source(&title, &source_name);
+                    let final_url = decode_google_news_url(&link);
+                    let published_at = normalize_date(&pub_date);
+
+                    let recent_ok = since_secs
+                        .map(|since| is_recent(&published_at, since))
+                        .unwrap_or(true);
+
+                    if !clean_title.is_empty() && !final_url.is_empty() && recent_ok {
+                        let url_norm = normalize_url(&final_url);
+                        let title_fp = fingerprint(&clean_title);
+                        if seen_urls.insert(url_norm.clone()) && seen_fps.insert(title_fp.clone()) {
+                            let cleaned_desc = truncate(&strip_html(&description), 400);
+                            let snippet = if cleaned_desc.chars().count() >= 10 {
+                                cleaned_desc
+                            } else if !author.is_empty() {
+                                format!("{clean_title}（来源：{author}）")
+                            } else {
+                                clean_title.clone()
+                            };
+
+                            items.push(NewItem {
+                                source: "google_news".to_string(),
+                                external_id: final_url.clone(),
+                                title_fp,
+                                url_norm,
+                                title: clean_title,
+                                url: final_url,
+                                author,
+                                published_at,
+                                snippet,
+                            });
+                            if items.len() >= limit as usize {
+                                break;
+                            }
+                        }
+                    }
+                } else if in_item && current_tag == local {
+                    current_tag.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("解析 Google 新闻 RSS 失败: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok(items)
+}
+
+fn local_name(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let local = text.rsplit(':').next().unwrap_or(&text);
+    local.to_ascii_lowercase()
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", chars[..max].iter().collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_zh_and_en_with_when_window() {
+        let now = 1_764_200_000_i64;
+        let zh_url = build_search_url("存储芯片 HBM", Some(now - 3 * 86_400), now);
+        assert!(zh_url.contains("hl=zh-CN"));
+        assert!(zh_url.contains("gl=CN"));
+        assert!(zh_url.contains("ceid=CN%3Azh-Hans"));
+        assert!(zh_url.contains("when%3A3d"));
+
+        let en_url = build_search_url("NVIDIA Blackwell GPU", Some(now - 86_400), now);
+        assert!(en_url.contains("hl=en-US"));
+        assert!(en_url.contains("gl=US"));
+        assert!(en_url.contains("when%3A1d"));
+    }
+
+    #[test]
+    fn unwraps_classic_google_news_article_url_and_preserves_opaque() {
+        // 模拟经典 protobuf payload: 0x08 0x13 0x22 <len> <url>
+        let target = "https://www.reuters.com/technology/ai-chip-launch-2026/";
+        let mut payload = vec![0x08u8, 0x13, 0x22, target.len() as u8];
+        payload.extend_from_slice(target.as_bytes());
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+        let wrapped = format!("https://news.google.com/rss/articles/{token}?oc=5");
+        assert_eq!(decode_google_news_url(&wrapped), target);
+
+        // 新版无法离线解码的 token 应安全保留原链接
+        let opaque = "https://news.google.com/rss/articles/CBMiOpaqueInvalidBase64Token?oc=5";
+        assert_eq!(decode_google_news_url(opaque), opaque);
+    }
+
+    #[test]
+    fn parses_google_news_rss_extracting_source_and_cleaning_title() {
+        let target = "https://www.cls.cn/detail/20261126";
+        let mut payload = vec![0x08u8, 0x13, 0x22, target.len() as u8];
+        payload.extend_from_slice(target.as_bytes());
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+        let xml = format!(
+            r##"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Google 新闻</title>
+                <item>
+                  <title>三星量产第六代HBM4存储芯片 - 财联社</title>
+                  <link>https://news.google.com/rss/articles/{token}?oc=5</link>
+                  <pubDate>Thu, 26 Nov 2026 08:30:00 GMT</pubDate>
+                  <description><![CDATA[<a href="https://news.google.com/rss/articles/{token}">三星量产第六代HBM4存储芯片</a>&nbsp;&nbsp;<font color="#6f6f6f">财联社</font>]]></description>
+                  <source url="https://www.cls.cn">财联社</source>
+                </item>
+                <item>
+                  <title>十年前的旧闻应当被本地时间窗过滤 - 某网站</title>
+                  <link>https://example.com/old-news</link>
+                  <pubDate>Mon, 01 Jan 2018 00:00:00 GMT</pubDate>
+                  <description>这是一条十年前的旧闻测试摘要</description>
+                  <source url="https://example.com">某网站</source>
+                </item>
+              </channel>
+            </rss>"##
+        );
+
+        let since = chrono::DateTime::parse_from_rfc3339("2026-11-20T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let items = parse_rss(&xml, 10, Some(since)).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source, "google_news");
+        assert_eq!(items[0].title, "三星量产第六代HBM4存储芯片");
+        assert_eq!(items[0].author, "财联社");
+        assert_eq!(items[0].url, target);
+        assert_eq!(items[0].url_norm, target);
+        assert_eq!(items[0].published_at, "2026-11-26T08:30:00+00:00");
+    }
+}

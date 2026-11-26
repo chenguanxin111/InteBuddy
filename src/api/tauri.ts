@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AnnotationRow,
+  ApplyRssProposalResult,
   BriefSettings,
   ChatAttachmentPayload,
   ChatDeltaEvent,
@@ -12,6 +13,7 @@ import type {
   ChatErrorEvent,
   ChatSessionRow,
   ChatStepEvent,
+  DiscoveredFeed,
   ItemDraft,
   ParseWatchlistResult,
   PreviewItem,
@@ -161,6 +163,16 @@ export const applyProfileProposal = (updatedProfile: string) =>
 export const applyWatchlistTriageProposal = (updates: WatchlistTriageApplyUpdate[]) =>
   invoke<number>("apply_watchlist_triage_proposal", { updates });
 
+/** 确认卡片：批量订阅 RSS 源并可选为关联任务启用 RSS 信源 */
+export const applyRssFeedsProposal = (args: {
+  feeds: { name: string; url: string; tags: string[] }[];
+  taskId?: number | null;
+}) =>
+  invoke<ApplyRssProposalResult>("apply_rss_feeds_proposal", {
+    feeds: args.feeds,
+    taskId: args.taskId ?? null,
+  });
+
 /** 2.2B 卡片确认/放弃后写回消息状态，避免重启复活 */
 export const updateChatMessageProposals = (messageId: number, proposalsJson: string) =>
   invoke<boolean>("update_chat_message_proposals", { messageId, proposalsJson });
@@ -219,6 +231,8 @@ export const deleteRssFeed = (id: number) =>
   invoke<boolean>("delete_rss_feed", { id });
 export const testRssFeed = (url: string) =>
   invoke<ProviderTestResult>("test_rss_feed", { url });
+export const discoverRssFromUrl = (url: string) =>
+  invoke<DiscoveredFeed[]>("discover_rss_from_url", { url });
 
 export const fetchWebpage = (url: string, maxChars = 4000) =>
   invoke<FetchedPage>("fetch_webpage", { url, maxChars });

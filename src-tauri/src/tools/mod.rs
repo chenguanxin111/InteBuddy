@@ -2,3 +2,4 @@
 
 pub mod web_fetch;
 pub mod doc_reader;
+pub mod rss_discover;
