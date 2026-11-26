@@ -309,13 +309,23 @@ pub fn validate_decision(
         filtered.push((rej.id, reason));
     }
 
-    // 3) mergedIds 严格校验：真实候选、非自身、非其他主条目、不跨条目重复引用
+    // 3) mergedIds 严格校验：真实候选、非自身、非其他主条目、不跨条目重复引用。
+    //    先保留 B1 聚类阶段已写入的 mergedIds（不可被模型结果清零），再与模型本次返回的按序合并去重。
     let mut used_secondary: HashSet<i64> = HashSet::new();
     let mut merged_pairs: Vec<(i64, i64)> = Vec::new(); // (secondary_id, main_id)
     let mut clean_selected: Vec<(SelectedItem, Vec<i64>)> = Vec::new();
     for item in selected_raw {
+        let existing_merged: Vec<i64> = by_id
+            .get(&item.id)
+            .and_then(|base| base.detail.get("mergedIds"))
+            .and_then(|value| value.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+            .unwrap_or_default();
         let mut clean_merged: Vec<i64> = Vec::new();
-        for mid in item.merged_ids.iter().copied() {
+        for mid in existing_merged
+            .into_iter()
+            .chain(item.merged_ids.iter().copied())
+        {
             if mid == item.id
                 || !valid_ids.contains(&mid)
                 || selected_main_ids.contains(&mid)
@@ -323,7 +333,9 @@ pub fn validate_decision(
             {
                 continue;
             }
-            clean_merged.push(mid);
+            if !clean_merged.contains(&mid) {
+                clean_merged.push(mid);
+            }
             merged_pairs.push((mid, item.id));
         }
         clean_selected.push((item, clean_merged));
@@ -730,6 +742,40 @@ mod tests {
         // 被合并的 2、3 应写入 filtered，原因为"已合并至同事件主条目"
         assert!(out.filtered.iter().all(|(_, r)| r == MERGED_REASON));
         assert_eq!(out.filtered.len(), 2);
+    }
+
+    #[test]
+    fn validate_preserves_clustered_merged_ids_and_merges_model_ids() {
+        // B1 聚类阶段已把次要条目 2 写入主候选 detail["mergedIds"]
+        let mut main = sample_candidate(1);
+        main.detail["mergedIds"] = json!([2]);
+        let candidates = vec![
+            main,
+            sample_candidate(2),
+            sample_candidate(3),
+            sample_candidate(4),
+        ];
+        // 模型只返回 3（并重复带上了 2），不得把聚类得到的 2 清零
+        let raw = r#"{"rejected":[],"selected":[
+            {"id":1,"eventGroup":"E","mergedIds":[3,2],"recommendReason":"r"}
+        ]}"#;
+        let d = parse_decision(raw).unwrap();
+        let out = validate_decision(d, &candidates, true);
+        assert_eq!(out.selected.len(), 1);
+        let merged: Vec<i64> = out.selected[0].detail["mergedIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect();
+        assert_eq!(
+            merged,
+            vec![2, 3],
+            "聚类 mergedIds 不得被清零，且需与模型结果按序去重合并"
+        );
+        // 2、3 均应记录为已合并的过滤项
+        assert_eq!(out.filtered.len(), 2);
+        assert!(out.filtered.iter().all(|(_, reason)| reason == MERGED_REASON));
     }
 
     #[test]

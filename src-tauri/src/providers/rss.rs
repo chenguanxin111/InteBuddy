@@ -154,7 +154,7 @@ pub fn delete(conn: &Connection, id: i64) -> Result<bool, String> {
     Ok(affected > 0)
 }
 
-/// 逐个拉取启用中的订阅源；单源失败只记日志，不阻断整体。
+/// 并发拉取启用中的订阅源；单源失败只记日志，至少一源成功即返回结果。
 pub async fn search(
     feeds: &[RssFeed],
     req: &SearchRequest,
@@ -164,12 +164,25 @@ pub async fn search(
     }
 
     let terms = super::split_list(&req.query);
-    let mut outcomes = Vec::with_capacity(feeds.len());
+    let limit = req.limit;
+    let since = req.since_secs;
+    let mut join_set = tokio::task::JoinSet::new();
     for feed in feeds {
-        let outcome = fetch_feed(feed, &terms, req.limit, req.since_secs)
-            .await
-            .map_err(|e| format!("「{}」{e}", feed.name));
-        outcomes.push(outcome);
+        let feed = feed.clone();
+        let terms = terms.clone();
+        join_set.spawn(async move {
+            fetch_feed(&feed, &terms, limit, since)
+                .await
+                .map_err(|e| format!("「{}」{e}", feed.name))
+        });
+    }
+
+    let mut outcomes = Vec::with_capacity(feeds.len());
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(e) => outcomes.push(Err(format!("RSS 抓取任务异常: {e}"))),
+        }
     }
     merge_feed_results(outcomes)
 }
@@ -239,12 +252,18 @@ pub async fn fetch_feed(
     if let Some(since) = since_secs {
         items.retain(|item| is_recent(&item.published_at, since));
     }
-    // 保守策略：命中关键词的排前面，但不丢弃未命中的条目，避免误杀订阅源里的有效内容
+    Ok(filter_by_terms(items, terms, limit))
+}
+
+/// 关键词本地筛选：terms 非空时只保留标题/摘要命中任一关键词的条目；
+/// 若该源所有条目都不命中则返回空数组，避免把完全无关的文章灌入候选池。
+/// terms 为空（连通性测试或用户未给查询词）时保留全部最新条目。
+fn filter_by_terms(mut items: Vec<NewItem>, terms: &[String], limit: u32) -> Vec<NewItem> {
     if !terms.is_empty() {
-        items.sort_by_key(|item| if matches_terms(item, terms) { 0 } else { 1 });
+        items.retain(|item| matches_terms(item, terms));
     }
     items.truncate(limit as usize);
-    Ok(items)
+    items
 }
 
 fn matches_terms(item: &NewItem, terms: &[String]) -> bool {
@@ -615,6 +634,57 @@ mod tests {
         assert!(matches_terms(&item, &["openai".to_string()]));
         assert!(matches_terms(&item, &["大模型".to_string()]));
         assert!(!matches_terms(&item, &["锂电".to_string()]));
+    }
+
+    fn rss_item(title: &str, snippet: &str) -> NewItem {
+        NewItem {
+            source: "rss".to_string(),
+            external_id: title.to_string(),
+            title: title.to_string(),
+            url: format!("https://example.com/{}", crate::providers::fingerprint(title)),
+            url_norm: format!("https://example.com/{}", crate::providers::fingerprint(title)),
+            title_fp: crate::providers::fingerprint(title),
+            author: String::new(),
+            published_at: "2026-11-22T08:00:00Z".to_string(),
+            snippet: snippet.to_string(),
+        }
+    }
+
+    #[test]
+    fn filter_by_terms_returns_empty_when_no_item_matches() {
+        let items = vec![
+            rss_item("新能源车销量创新高", "与半导体无关的内容"),
+            rss_item("咖啡市场观察", "另一条无关内容"),
+        ];
+        let kept = filter_by_terms(items, &["存储芯片".to_string()], 10);
+        assert!(kept.is_empty(), "所有条目都不命中时必须返回空数组");
+    }
+
+    #[test]
+    fn filter_by_terms_keeps_only_matched_items() {
+        let items = vec![
+            rss_item("存储芯片价格持续上涨", "正文"),
+            rss_item("新能源车销量创新高", "正文"),
+            rss_item("DRAM 现货行情", "存储芯片供需变化"),
+        ];
+        let kept = filter_by_terms(items, &["存储芯片".to_string()], 10);
+        assert_eq!(kept.len(), 2, "只保留命中关键词的条目");
+        assert_eq!(kept[0].title, "存储芯片价格持续上涨");
+        assert_eq!(kept[1].title, "DRAM 现货行情");
+    }
+
+    #[test]
+    fn filter_by_terms_keeps_all_when_terms_empty() {
+        let items = vec![
+            rss_item("第一条", ""),
+            rss_item("第二条", ""),
+            rss_item("第三条", ""),
+        ];
+        let kept = filter_by_terms(items.clone(), &[], 10);
+        assert_eq!(kept.len(), 3, "terms 为空时应保留全部条目");
+
+        let limited = filter_by_terms(items, &[], 2);
+        assert_eq!(limited.len(), 2, "terms 为空时仍按 limit 截断");
     }
 
     fn sample_item() -> NewItem {

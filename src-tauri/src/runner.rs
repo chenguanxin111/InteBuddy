@@ -165,6 +165,58 @@ async fn fetch_queries(
     (fetched, source_results)
 }
 
+/// 从 Planner 子查询中提取用于规则打分的扩展匹配词：
+/// 按非字母数字/中文的分隔切词、丢弃单字符噪音与 arXiv 字段前缀，并保序去重。
+fn plan_search_terms(queries: &[SubQuery]) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for query in queries {
+        let cleaned = query
+            .query
+            .replace("all:", " ")
+            .replace("ti:", " ")
+            .replace("abs:", " ")
+            .replace("au:", " ")
+            .replace("cat:", " ");
+        for token in cleaned.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '+') {
+            let token = token.trim_matches(|c: char| c == '-' || c == '+').trim();
+            if token.chars().count() < 2 {
+                continue;
+            }
+            if matches!(token.to_ascii_lowercase().as_str(), "or" | "and") {
+                continue;
+            }
+            if !terms.iter().any(|existing| existing == token) {
+                terms.push(token.to_string());
+            }
+        }
+    }
+    terms
+}
+
+/// 合并 topic / angles / 规划词作为扩展匹配词，排除已在原始 keywords 中出现的词，
+/// 保证原始关键词权重略高于扩展词且不被重复计分。
+fn extended_match_terms(task: &tasks::TaskConfig, plan_terms: &[String]) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for term in task
+        .topics
+        .iter()
+        .chain(task.angles.iter())
+        .chain(plan_terms.iter())
+    {
+        let term = term.trim();
+        if term.chars().count() < 2 {
+            continue;
+        }
+        if task.keywords.iter().any(|keyword| keyword.trim() == term) {
+            continue;
+        }
+        if !terms.iter().any(|existing| existing == term) {
+            terms.push(term.to_string());
+        }
+    }
+    terms
+}
+
 /// 条目入库 + 跨期去重 + 硬过滤 + 规则初打分；seen_ids 跨轮累计避免重复条目回流
 fn ingest_and_score(
     conn: &Connection,
@@ -172,6 +224,7 @@ fn ingest_and_score(
     task: &tasks::TaskConfig,
     prefs: &[crate::preferences::ActivePreference],
     fetched: &[NewItem],
+    plan_terms: &[String],
     seen_ids: &mut HashSet<i64>,
 ) -> Result<(Vec<crate::agent::Candidate>, usize), String> {
     let mut with_ids: Vec<(NewItem, i64)> = Vec::new();
@@ -192,10 +245,27 @@ fn ingest_and_score(
 
     let mut filtered_count = 0usize;
     let mut scored: Vec<crate::agent::Candidate> = Vec::new();
+    let task_id = conn
+        .query_row(
+            "SELECT task_id FROM runs WHERE id = ?1",
+            params![run_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .map_err(|e| format!("读取执行记录所属任务失败: {e}"))?;
+    let extended = extended_match_terms(task, plan_terms);
     for (item, id) in with_ids {
-        if items::pushed_within_days(conn, &item.url_norm, &item.title_fp, DEDUP_DAYS)
-            .map_err(|e| format!("检查历史推送失败: {e}"))?
-        {
+        let already_pushed = match task_id {
+            Some(task_id) => items::pushed_within_days_for_task(
+                conn,
+                task_id,
+                &item.url_norm,
+                &item.title_fp,
+                DEDUP_DAYS,
+            ),
+            None => items::pushed_within_days(conn, &item.url_norm, &item.title_fp, DEDUP_DAYS),
+        }
+        .map_err(|e| format!("检查历史推送失败: {e}"))?;
+        if already_pushed {
             filtered_count += 1;
             conn.execute(
                 "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
@@ -215,7 +285,7 @@ fn ingest_and_score(
             .ok();
             continue;
         }
-        let (score, detail) = score_item(&item, &task.keywords, prefs);
+        let (score, detail) = score_item(&item, &task.keywords, &extended, prefs);
         scored.push(crate::agent::Candidate {
             item,
             id,
@@ -369,6 +439,28 @@ fn format_prefs_summary(prefs: &[crate::preferences::ActivePreference]) -> Strin
         .join("；")
 }
 
+/// 读取当前任务最近 2 期简报中最多 12 条已推送标题，供规划器避免重复检索旧事件。
+fn recent_brief_titles_for_task(conn: &Connection, task_id: i64) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT i.title
+           FROM brief_items bi
+           JOIN items i ON i.id = bi.item_id
+          WHERE bi.brief_id IN (
+                SELECT id FROM briefs WHERE task_id = ?1 ORDER BY id DESC LIMIT 2
+          )
+          ORDER BY bi.brief_id DESC, bi.rank ASC
+          LIMIT 12",
+    )?;
+    let rows = stmt.query_map(params![task_id], |row| row.get::<_, String>(0))?;
+    let titles = rows.collect::<rusqlite::Result<Vec<String>>>()?;
+    // 标题去重，避免同一事件在主候选与合并项里重复出现
+    let mut seen: HashSet<String> = HashSet::new();
+    Ok(titles
+        .into_iter()
+        .filter(|title| seen.insert(title.clone()))
+        .collect())
+}
+
 fn mark_run_failed(db: &Mutex<Connection>, run_id: i64, error: &str) {
     if let Ok(conn) = db.lock() {
         let _ = conn.execute(
@@ -477,8 +569,22 @@ pub async fn run_task(
     if available.is_empty() {
         emit_progress(app, task_id, step::PLAN, status::WARN, "任务没有可用的情报源，请检查信源开关与密钥配置");
     }
-    let (mut plan, degraded) =
-        planner::plan_queries(cfg, &task, &available, &planner_profile, &prefs_summary).await;
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let recent_titles = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        recent_brief_titles_for_task(&conn, task_id).unwrap_or_default()
+    };
+    let (mut plan, degraded) = planner::plan_queries(
+        cfg,
+        &task,
+        &available,
+        &planner_profile,
+        &prefs_summary,
+        &today,
+        &recent_titles,
+    )
+    .await;
+    let plan_terms = plan_search_terms(&plan.queries);
 
     // arXiv 延迟判定：规划与降级后若仍无有效的 arXiv 英文查询，才记入 missing
     if available.iter().any(|p| p.id == "arxiv")
@@ -537,14 +643,22 @@ pub async fn run_task(
     };
     let result: Result<RunSummary, String> = async {
     let mut seen_ids: HashSet<i64> = HashSet::new();
-    let (mut scored, mut filtered_count) = {
+    let (scored, mut filtered_count) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        ingest_and_score(&conn, run_id, &task, &prefs, &fetched, &mut seen_ids)?
+        ingest_and_score(&conn, run_id, &task, &prefs, &fetched, &plan_terms, &mut seen_ids)?
     };
-    emit_progress(app, task_id, step::DEDUPE, status::DONE, &format!("去重与基础过滤后剩 {} 条候选", scored.len()));
+
+    // 初打分后的标题近重复聚类：合并同事件转载，避免挤占后续语义审校名额
+    let (mut clustered, merged_away) = cluster_near_duplicates(scored);
+    if !merged_away.is_empty() {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        filtered_count += mark_merged_duplicates(&conn, run_id, &merged_away);
+    }
+    emit_progress(app, task_id, step::DEDUPE, status::DONE,
+        &format!("去重与基础过滤后剩 {} 条候选，同事件聚类后 {} 条", clustered.len() + merged_away.len(), clustered.len()));
 
     // Step 4 · Agent 自主网页正文补抓（并发，失败只跳过不中断）
-    enrich_candidates(&mut scored, app, task_id).await;
+    enrich_candidates(&mut clustered, app, task_id).await;
 
     // Step 5 · LLM 批量语义审校 + 跨源合并重排
     emit_progress(app, task_id, step::RERANK, status::RUNNING, "正在语义审校与跨源合并重排");
@@ -555,8 +669,8 @@ pub async fn run_task(
     } else {
         String::new()
     };
-    let top_n = 15.min(scored.len());
-    let batch: Vec<crate::agent::Candidate> = scored[..top_n].to_vec();
+    // 多源均衡配额：先按信源轮询保底，再按全局分数补齐到 20 条
+    let batch = select_balanced_batch(clustered.clone(), 20);
     let (mut outcome, rerank_degraded) = if batch.is_empty() {
         (
             crate::agent::rerank::RerankOutcome {
@@ -590,7 +704,7 @@ pub async fn run_task(
     }
     {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        filtered_count += write_rerank_run_items(&conn, run_id, &scored, &outcome);
+        filtered_count += write_rerank_run_items(&conn, run_id, &clustered, &outcome);
     }
     let mut selected: Vec<crate::agent::Candidate> = outcome.selected.clone();
 
@@ -617,10 +731,13 @@ pub async fn run_task(
                 .map(|q| SubQuery {
                     provider_id: q.provider_id.clone(),
                     query: q.query.clone(),
+                    angle: String::new(),
                     domains: Vec::new(),
                     reason: q.reason.clone(),
                 })
                 .collect();
+            let mut reflect_terms = plan_terms.clone();
+            reflect_terms.extend(plan_search_terms(&reflect_subqueries));
             let (fetched2, results2) = fetch_queries(
                 &reflect_subqueries, &provider_configs, &rss_feeds, reflect_since, task.max_per_source,
             )
@@ -639,11 +756,18 @@ pub async fn run_task(
             }
             let (scored2, filtered2) = {
                 let conn = db.lock().map_err(|e| e.to_string())?;
-                ingest_and_score(&conn, run_id, &task, &prefs, &fetched2, &mut seen_ids)?
+                ingest_and_score(&conn, run_id, &task, &prefs, &fetched2, &reflect_terms, &mut seen_ids)?
             };
             filtered_count += filtered2;
             let mut scored2 = scored2;
             enrich_candidates(&mut scored2, app, task_id).await;
+
+            // 第二轮新候选同样先做近重复聚类，避免重复转载挤占补搜重排名额
+            let (scored2, merged_away2) = cluster_near_duplicates(scored2);
+            if !merged_away2.is_empty() {
+                let conn = db.lock().map_err(|e| e.to_string())?;
+                filtered_count += mark_merged_duplicates(&conn, run_id, &merged_away2);
+            }
 
             // 合并候选：第一轮已入选的 0/1 条 + 第二轮新候选（seen_ids 已排除第一轮出现过的 id）
             let first_kept: Vec<crate::agent::Candidate> = selected.clone();
@@ -657,7 +781,8 @@ pub async fn run_task(
             combined.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
             if !combined.is_empty() {
-                let batch2: Vec<crate::agent::Candidate> = combined[..15.min(combined.len())].to_vec();
+                // 多源均衡采样，避免补搜结果再次被单一信源挤占
+                let batch2 = select_balanced_batch(combined.clone(), 20);
                 let (outcome2, rerank2_degraded) = crate::agent::rerank::rerank_candidates(
                     cfg,
                     &task,
@@ -1392,6 +1517,7 @@ fn is_homepage(url: &str) -> bool {
 fn score_item(
     item: &NewItem,
     keywords: &[String],
+    extended_terms: &[String],
     prefs: &[crate::preferences::ActivePreference],
 ) -> (f64, serde_json::Value) {
     let authority = match item.source.as_str() {
@@ -1414,17 +1540,27 @@ fn score_item(
 
     let title_lower = item.title.to_lowercase();
     let text_lower = format!("{} {}", item.title, item.snippet).to_lowercase();
-    let title_hits = keywords
+    let keyword_title_hits = keywords
         .iter()
         .filter(|k| !k.is_empty() && title_lower.contains(&k.to_lowercase()))
         .count();
-    let all_hits = keywords
+    let keyword_text_hits = keywords
+        .iter()
+        .filter(|k| !k.is_empty() && text_lower.contains(&k.to_lowercase()))
+        .count();
+    let extended_title_hits = extended_terms
+        .iter()
+        .filter(|k| !k.is_empty() && title_lower.contains(&k.to_lowercase()))
+        .count();
+    let extended_text_hits = extended_terms
         .iter()
         .filter(|k| !k.is_empty() && text_lower.contains(&k.to_lowercase()))
         .count();
 
-    let relevance = (all_hits as f64 / 3.0).min(1.0);
-    let title_bonus = (title_hits as f64 / 2.0).min(1.0) * 0.3;
+    // 原始关键词权重略高于扩展词（0.7），避免规划器拆出的宽泛词反客为主
+    let relevance = ((keyword_text_hits as f64 + extended_text_hits as f64 * 0.7) / 3.0).min(1.0);
+    let title_bonus =
+        (((keyword_title_hits as f64 + extended_title_hits as f64 * 0.7) / 2.0).min(1.0)) * 0.3;
     let quality = if item.snippet.chars().count() < 40 {
         -0.1
     } else {
@@ -1437,6 +1573,9 @@ fn score_item(
     } else {
         0.0
     };
+
+    // 知乎站点条目 external_id 为 content_id·votes·comments：点赞量做温和对数加成
+    let votes_bonus = zhihu_votes_bonus(item);
 
     let mut preference = 0.0;
     for pref in prefs {
@@ -1461,6 +1600,7 @@ fn score_item(
         + title_bonus
         + quality
         + soft_penalty
+        + votes_bonus
         + preference;
 
     (
@@ -1470,12 +1610,190 @@ fn score_item(
             "freshness": freshness,
             "relevance": relevance,
             "titleBonus": title_bonus,
-            "titleHits": title_hits,
+            "titleHits": keyword_title_hits + extended_title_hits,
+            "keywordHits": keyword_text_hits,
+            "extendedHits": extended_text_hits,
             "quality": quality,
             "softPenalty": soft_penalty,
+            "votesBonus": votes_bonus,
             "preference": preference,
         }),
     )
+}
+
+/// 从知乎条目的 external_id（content_id·votes·comments）解析点赞量，
+/// 给予上限 0.08 的对数质量加成，不压倒权威度与相关性。
+fn zhihu_votes_bonus(item: &NewItem) -> f64 {
+    if !matches!(item.source.as_str(), "zhihu_site" | "zhihu_global") {
+        return 0.0;
+    }
+    let Some(votes) = item
+        .external_id
+        .split('·')
+        .nth(1)
+        .and_then(|value| value.trim().parse::<f64>().ok())
+    else {
+        return 0.0;
+    };
+    if votes <= 0.0 {
+        return 0.0;
+    }
+    ((1.0 + votes).ln() * 0.015).min(0.08)
+}
+
+const NEAR_DUP_THRESHOLD: f64 = 0.55;
+
+/// 标题规范化后提取连续 2 字符切分集合（char bigrams）；标点与空白全部剔除。
+fn title_bigrams(title: &str) -> HashSet<String> {
+    let chars: Vec<char> = title
+        .chars()
+        .flat_map(|c| c.to_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    if chars.len() < 2 {
+        return chars.into_iter().map(|c| c.to_string()).collect();
+    }
+    chars.windows(2).map(|pair| pair.iter().collect()).collect()
+}
+
+fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let intersection = a.intersection(b).count() as f64;
+    let union = a.union(b).count() as f64;
+    if union == 0.0 {
+        0.0
+    } else {
+        intersection / union
+    }
+}
+
+/// 轻量级标题近重复聚类：输入按分数降序，相似度 ≥ 0.55 的条目归入同一簇，
+/// 保留分数最高的一条为主候选，其余条目 id 追加到主候选的 detail["mergedIds"]。
+/// 返回 (主候选列表, 被归并的次要条目)。
+fn cluster_near_duplicates(
+    candidates: Vec<crate::agent::Candidate>,
+) -> (Vec<crate::agent::Candidate>, Vec<crate::agent::Candidate>) {
+    let mut kept: Vec<crate::agent::Candidate> = Vec::new();
+    // 主候选的 bigram 集合随主候选一起缓存，避免内层循环反复分词
+    let mut kept_bigrams: Vec<HashSet<String>> = Vec::new();
+    let mut merged_away: Vec<crate::agent::Candidate> = Vec::new();
+
+    for candidate in candidates {
+        let bigrams = title_bigrams(&candidate.item.title);
+        let matched = kept_bigrams
+            .iter()
+            .position(|main| jaccard_similarity(&bigrams, main) >= NEAR_DUP_THRESHOLD);
+        match matched {
+            Some(index) => {
+                let mut ids: Vec<i64> = kept[index]
+                    .detail
+                    .get("mergedIds")
+                    .and_then(|value| value.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+                    .unwrap_or_default();
+                if !ids.contains(&candidate.id) {
+                    ids.push(candidate.id);
+                }
+                kept[index].detail["mergedIds"] = serde_json::json!(ids);
+                merged_away.push(candidate);
+            }
+            None => {
+                kept_bigrams.push(bigrams);
+                kept.push(candidate);
+            }
+        }
+    }
+
+    (kept, merged_away)
+}
+
+/// 多源均衡配额采样：先为每个非空信源轮询保底名额（最多 3 轮，
+/// 同时不超过 max_total / 信源数），再用剩余未选候选按全局 score 降序补满，
+/// 避免弱相关信源平均分走高相关信源的名额，并保证最终批次按分数降序。
+fn select_balanced_batch(
+    candidates: Vec<crate::agent::Candidate>,
+    max_total: usize,
+) -> Vec<crate::agent::Candidate> {
+    if max_total == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    // 组内保持输入顺序（输入已按 score 降序）；BTreeMap 让轮询顺序稳定可复现
+    let mut groups: std::collections::BTreeMap<String, Vec<crate::agent::Candidate>> =
+        std::collections::BTreeMap::new();
+    for candidate in candidates {
+        groups
+            .entry(candidate.item.source.clone())
+            .or_default()
+            .push(candidate);
+    }
+    let sources: Vec<String> = groups.keys().cloned().collect();
+    let source_count = sources.len().max(1);
+    let quota_rounds = 3.min((max_total / source_count).max(1));
+
+    let mut selected: Vec<crate::agent::Candidate> = Vec::new();
+    'quota: for round in 0..quota_rounds {
+        for source in &sources {
+            if selected.len() >= max_total {
+                break 'quota;
+            }
+            if let Some(candidate) = groups.get(source).and_then(|list| list.get(round)) {
+                selected.push(candidate.clone());
+            }
+        }
+    }
+
+    // 保底名额抽完后，剩余名额按全局分数降序补齐
+    if selected.len() < max_total {
+        let chosen: HashSet<i64> = selected.iter().map(|c| c.id).collect();
+        let mut rest: Vec<crate::agent::Candidate> = groups
+            .into_values()
+            .flatten()
+            .filter(|c| !chosen.contains(&c.id))
+            .collect();
+        rest.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for candidate in rest {
+            if selected.len() >= max_total {
+                break;
+            }
+            selected.push(candidate);
+        }
+    }
+
+    selected.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    selected
+}
+
+/// 把被近重复归并的次要条目写入 run_items 的已过滤列表。
+fn mark_merged_duplicates(
+    conn: &Connection,
+    run_id: i64,
+    merged: &[crate::agent::Candidate],
+) -> usize {
+    for candidate in merged {
+        conn.execute(
+            "INSERT OR REPLACE INTO run_items (run_id, item_id, score, score_detail, state, filter_reason)
+             VALUES (?1, ?2, ?3, ?4, 'filtered', ?5)",
+            params![
+                run_id,
+                candidate.id,
+                candidate.score,
+                candidate.detail.to_string(),
+                "同事件近重复报道，已归并至主条目"
+            ],
+        )
+        .ok();
+    }
+    merged.len()
 }
 
 fn fallback_digest(task_name: &str, selected: &[crate::agent::Candidate]) -> BriefDigest {
@@ -1603,13 +1921,105 @@ mod tests {
             "多家公司公布新进展，行业讨论持续升温，开发者更关注广告推广与成本变化，以及后续的开放节奏。",
         );
 
-        let (plain_score, _) = score_item(&plain, &[], &[]);
-        let (promo_score, _) = score_item(&promo, &[], &[]);
+        let (plain_score, _) = score_item(&plain, &[], &[], &[]);
+        let (promo_score, _) = score_item(&promo, &[], &[], &[]);
         assert!(
             (plain_score - promo_score - 0.15).abs() < 1e-9,
             "弱营销词应只扣 0.15 分，实际差值 {}",
             plain_score - promo_score
         );
+    }
+
+    fn candidate(id: i64, source: &str, title: &str, score: f64) -> crate::agent::Candidate {
+        crate::agent::Candidate {
+            item: NewItem {
+                source: source.to_string(),
+                external_id: format!("{id}·0·0"),
+                title: title.to_string(),
+                url: format!("https://example.com/{id}"),
+                url_norm: format!("https://example.com/{id}"),
+                title_fp: crate::providers::fingerprint(title),
+                author: "tester".to_string(),
+                published_at: "2026-11-22T08:00:00Z".to_string(),
+                snippet: "用于测试的完整摘要内容，长度足够避免质量扣分，覆盖标题相关信息。".to_string(),
+            },
+            id,
+            score,
+            detail: serde_json::json!({}),
+            enriched_text: None,
+        }
+    }
+
+    #[test]
+    fn cluster_near_duplicates_merges_similar_titles() {
+        let candidates = vec![
+            candidate(1, "tavily", "OpenAI 发布新一代大模型 GPT-5，性能大幅提升", 0.9),
+            candidate(2, "exa", "OpenAI 发布新一代大模型 GPT-5 性能大幅提升", 0.8),
+            candidate(3, "tavily", "存储芯片价格持续上涨带动产业链扩产", 0.7),
+        ];
+        let (kept, merged) = cluster_near_duplicates(candidates);
+        assert_eq!(kept.len(), 2, "两篇同事件报道应聚合成一个主候选");
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, 2, "次要条目应被归并");
+        assert_eq!(
+            kept[0].detail["mergedIds"],
+            serde_json::json!([2]),
+            "次要条目 id 应写入主候选 mergedIds"
+        );
+        assert_eq!(kept[0].id, 1, "保留初打分最高的主候选");
+    }
+
+    #[test]
+    fn select_balanced_batch_reserves_quota_for_minor_sources() {
+        let mut candidates: Vec<crate::agent::Candidate> = (0..10)
+            .map(|i| candidate(i, "tavily", &format!("强源高分新闻 {i}"), 0.9 - i as f64 * 0.01))
+            .collect();
+        candidates.push(candidate(100, "arxiv", "其他信源的论文", 0.2));
+        candidates.push(candidate(101, "rss", "订阅源文章", 0.1));
+
+        let batch = select_balanced_batch(candidates, 5);
+        assert_eq!(batch.len(), 5, "总数不得超过上限");
+        assert!(
+            batch.iter().any(|c| c.item.source == "arxiv"),
+            "低分但其他信源的条目也应获得审校名额"
+        );
+        assert!(batch.iter().any(|c| c.item.source == "rss"));
+    }
+
+    #[test]
+    fn select_balanced_batch_caps_weak_source_quota_and_sorts_by_score() {
+        let mut candidates: Vec<crate::agent::Candidate> = (0..20)
+            .map(|i| candidate(i, "tavily", &format!("强源高分新闻 {i}"), 0.9 - i as f64 * 0.01))
+            .collect();
+        for i in 0..20 {
+            candidates.push(candidate(
+                100 + i,
+                "arxiv",
+                &format!("弱源低分论文 {i}"),
+                0.2 - i as f64 * 0.001,
+            ));
+        }
+
+        let batch = select_balanced_batch(candidates, 8);
+        assert_eq!(batch.len(), 8, "总数不得超过上限");
+        let weak = batch.iter().filter(|c| c.item.source == "arxiv").count();
+        assert_eq!(weak, 3, "弱源只拿保底轮数名额，不参与均分");
+        let strong = batch.iter().filter(|c| c.item.source == "tavily").count();
+        assert_eq!(strong, 5, "剩余名额按全局分数归还强源");
+        assert!(
+            batch.windows(2).all(|w| w[0].score >= w[1].score),
+            "返回批次必须按分数降序排列"
+        );
+    }
+
+    #[test]
+    fn select_balanced_batch_caps_total_when_single_source() {
+        let candidates: Vec<crate::agent::Candidate> = (0..10)
+            .map(|i| candidate(i, "tavily", &format!("单源新闻 {i}"), 0.9 - i as f64 * 0.01))
+            .collect();
+        let batch = select_balanced_batch(candidates, 4);
+        assert_eq!(batch.len(), 4);
+        assert!(batch.iter().all(|c| c.item.source == "tavily"));
     }
 
     fn memory_db() -> Connection {

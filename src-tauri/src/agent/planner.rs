@@ -28,6 +28,9 @@ pub struct SubQuery {
     pub provider_id: String,
     #[serde(default, deserialize_with = "de_string")]
     pub query: String,
+    /// 该路子查询服务的关注维度；广度保底视角也在这里标注
+    #[serde(default, deserialize_with = "de_string")]
+    pub angle: String,
     #[serde(default, deserialize_with = "de_vec_string")]
     pub domains: Vec<String>,
     #[serde(default, deserialize_with = "de_string")]
@@ -89,23 +92,26 @@ where
     })
 }
 
-const PLANNER_PROMPT: &str = r#"你是 InteBuddy 的情报检索规划器。输入是一个情报任务和当前真实可用的情报源。
+const PLANNER_PROMPT: &str = r#"你是 InteBuddy 的情报检索规划器。输入是一个情报任务、当前日期、上期已推送标题和当前真实可用的情报源。
 只输出 JSON：
-{"rationale":"一句话说明你的规划思路","queries":[{"providerId":"tavily","query":"具体检索词","domains":["可选域名白名单"],"reason":"为什么这么搜"}]}
+{"rationale":"一句话说明你的规划思路","queries":[{"providerId":"tavily","query":"具体检索词","angle":"该路服务的关注维度或广度视角","domains":["可选域名白名单"],"reason":"为什么这么搜"}]}
 
 规则：
-1. 输出 3 到 5 组互补的子查询，结合输入 topics（主题）和 keywords（关键词）从不同维度覆盖，不要重复同一个词。
-2. providerId 必须来自输入 providers 的 id，禁止编造未提供的情报源，且尽量覆盖所有可用源。
-3. 给 arxiv 的 query 只能使用英文检索词或英文短语（arXiv 是英文学术库），中文词不会被命中；可用逗号或 OR 分隔多个英文短语。
-4. 中文源（zhihu_site / zhihu_global）用中文检索词；tavily / exa 可用中英文；rss 用简短关键词。
-5. domains 只有在 provider 的 supportsDomainFilter 为 true 时才有意义，否则留空数组。
-6. 每组 query 都不能为空字符串。
-7. rationale 和每条 reason 用简短中文说明，方便用户看懂 Agent 为什么这么搜。
-8. 严禁为 taskPreferences 中标注【少推/避开】的主题、以及 blocks（屏蔽词）中的主题规划任何检索词；标注【多推/偏好】的主题可以适当倾斜。
-9. 【反茧房】必须以当前任务自身的 topics 与 keywords 为核心展开检索，禁止因为 userProfile 里的个人身份、专业或兴趣，把跨领域任务强行掰偏成个人偏好方向。
-10. 【广度保底】3 到 5 路查询中至少保留 1 路覆盖该任务领域的广度视角或重要行业进展，不要把全部查询都缩窄成极窄细分词，确保能捕捉该领域真正重大的变化。
-11. userProfile 只用于理解阅读深度与噪音过滤，不构成对任务主题的收窄；taskPreferences 里的【少推/避开】红线只用于排除，绝不为它们生成任何检索词。
-12. 只输出 JSON，不要解释或代码块标记。"#;
+1. 输出 4 到 6 组互补的子查询，结合 taskName 与 goal 提炼核心信号，优先覆盖 angles（关注维度）中的每个方向；方向多于查询数时至少覆盖最重要的几项，同时保留广度视角。
+2. 每路查询都要标注 angle：写明它服务于 angles 中的哪个关注维度，广度保底的一路标注为「广度保底」。
+3. 参考 today（当前本地日期）与 windowDays 设计契合当前时效性的查询表达（如最新、本月、今年），不要沿用已经过时的年份或旧事件措辞。
+4. 参考 recentBriefTitles（该任务最近已推送的标题）：避免重复检索上期已充分报道过的旧事件，改为追其后续进展或换新的切面。
+5. providerId 必须来自输入 providers 的 id，禁止编造未提供的情报源，且尽量覆盖所有可用源。
+6. 给 arxiv 的 query 只能使用英文检索词或英文短语（arXiv 是英文学术库），中文词不会被命中；可用逗号或 OR 分隔多个英文短语。
+7. 中文源（zhihu_site / zhihu_global）用中文检索词；tavily / exa 可用中英文；rss 用简短关键词。
+8. domains 只有在 provider 的 supportsDomainFilter 为 true 时才有意义，否则留空数组；不要编造域名。
+9. 每组 query 都不能为空字符串。
+10. rationale 和每条 reason 用简短中文说明，方便用户看懂 Agent 为什么这么搜。
+11. 严禁为 taskPreferences 中标注【少推/避开】的主题、以及 blocks（屏蔽词）中的主题规划任何检索词；标注【多推/偏好】的主题可以适当倾斜。
+12. 【反茧房】必须以当前任务自身的 topics、angles 与 keywords 为核心展开检索，禁止因为 userProfile 里的个人身份、专业或兴趣，把跨领域任务强行掰偏成个人偏好方向。
+13. 【广度保底】4 到 6 路查询中至少保留 1 路覆盖该任务领域的广度视角或重要行业进展，不要把全部查询都缩窄成极窄细分词，确保能捕捉该领域真正重大的变化。
+14. userProfile 只用于理解阅读深度与噪音过滤，不构成对任务主题的收窄；taskPreferences 里的【少推/避开】红线只用于排除，绝不为它们生成任何检索词。
+15. 只输出 JSON，不要解释或代码块标记。"#;
 
 /// 从模型输出中容错解析检索计划：支持围栏、前后叙述文字、字段缺失或类型异常。
 pub fn parse_plan(content: &str) -> Result<SearchPlan, String> {
@@ -164,7 +170,8 @@ pub fn arxiv_english_phrases(query: &str) -> Vec<String> {
 }
 
 /// 代码兜底校验：非法信源丢弃、arXiv 保留英文短语、空查询过滤、
-/// 域名白名单能力校验、漏源补全、最多 5 组。
+/// 域名护栏（zhihu_global 清空、tavily/exa 仅保留合法域名且最多 3 个）、
+/// 漏源补全、最多 6 组。
 pub fn normalize_plan(
     plan: SearchPlan,
     task: &TaskConfig,
@@ -174,7 +181,7 @@ pub fn normalize_plan(
     let mut queries: Vec<SubQuery> = Vec::new();
 
     for mut query in plan.queries {
-        if queries.len() >= 5 {
+        if queries.len() >= 6 {
             break;
         }
         if !allowed.contains(query.provider_id.as_str()) {
@@ -184,6 +191,7 @@ pub fn normalize_plan(
         if query.provider_id != "rss" && query.query.trim().is_empty() {
             continue;
         }
+        query.angle = query.angle.trim().to_string();
 
         if query.provider_id == "arxiv" {
             let mut phrases = arxiv_english_phrases(&query.query);
@@ -201,13 +209,31 @@ pub fn normalize_plan(
             }
         }
 
-        let supports_domains = available
-            .iter()
-            .find(|p| p.id == query.provider_id)
-            .map(|p| p.supports_domain_filter)
-            .unwrap_or(false);
-        if !supports_domains {
+        // 域名护栏：避免模型编造域名把搜索结果打成 0 条。
+        // zhihu_global 一律清空，执行时只用用户在设置里配置的 domains。
+        if query.provider_id == "zhihu_global" {
             query.domains.clear();
+        } else if matches!(query.provider_id.as_str(), "tavily" | "exa") {
+            let mut cleaned: Vec<String> = Vec::new();
+            for domain in query.domains.drain(..) {
+                let domain = domain.trim().to_lowercase();
+                if is_valid_domain(&domain) && !cleaned.contains(&domain) {
+                    cleaned.push(domain);
+                }
+                if cleaned.len() >= 3 {
+                    break;
+                }
+            }
+            query.domains = cleaned;
+        } else {
+            let supports_domains = available
+                .iter()
+                .find(|p| p.id == query.provider_id)
+                .map(|p| p.supports_domain_filter)
+                .unwrap_or(false);
+            if !supports_domains {
+                query.domains.clear();
+            }
         }
 
         queries.push(query);
@@ -217,7 +243,7 @@ pub fn normalize_plan(
     if available.len() > 1 {
         let covered: HashSet<String> = queries.iter().map(|q| q.provider_id.clone()).collect();
         for provider in available {
-            if queries.len() >= 5 {
+            if queries.len() >= 6 {
                 break;
             }
             if covered.contains(&provider.id) {
@@ -251,6 +277,7 @@ pub fn normalize_plan(
             queries.push(SubQuery {
                 provider_id: provider.id.clone(),
                 query: default_query,
+                angle: String::new(),
                 domains: Vec::new(),
                 reason: "模型计划遗漏该信源，自动补全默认关键词检索".to_string(),
             });
@@ -261,6 +288,20 @@ pub fn normalize_plan(
         rationale: plan.rationale,
         queries,
     }
+}
+
+/// 基本域名格式校验：非空、不含空白、不含协议头、不含路径与查询串、
+/// 包含点号且不以点号开头或结尾。
+fn is_valid_domain(value: &str) -> bool {
+    let domain = value.trim();
+    !domain.is_empty()
+        && !domain.chars().any(char::is_whitespace)
+        && !domain.contains("://")
+        && !domain.contains('/')
+        && !domain.contains('?')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
 }
 
 /// 降级规则规划：模型失败/超时/解析失败时按任务关键词为每个可用源生成一组子查询。
@@ -274,7 +315,7 @@ pub fn fallback_plan(task: &TaskConfig, available: &[PlannerProvider]) -> Search
         .join(" ");
     let mut queries = Vec::new();
 
-    for provider in available.iter().take(5) {
+    for provider in available.iter().take(6) {
         let query = if provider.id == "arxiv" {
             match providers::arxiv::build_query(&task.keywords) {
                 Some(valid) => valid,
@@ -286,6 +327,7 @@ pub fn fallback_plan(task: &TaskConfig, available: &[PlannerProvider]) -> Search
         queries.push(SubQuery {
             provider_id: provider.id.clone(),
             query,
+            angle: String::new(),
             domains: Vec::new(),
             reason: "模型规划不可用，按规则拆分关键词".to_string(),
         });
@@ -298,12 +340,15 @@ pub fn fallback_plan(task: &TaskConfig, available: &[PlannerProvider]) -> Search
 }
 
 /// 调用模型生成检索计划；任何失败都降级为规则规划，返回 (计划, 是否降级)。
+/// today 为当前本地日期（YYYY-MM-DD），recent_brief_titles 为该任务最近 1-2 期已推送标题。
 pub async fn plan_queries(
     cfg: &LlmConfig,
     task: &TaskConfig,
     available: &[PlannerProvider],
     user_profile: &str,
     task_preferences: &str,
+    today: &str,
+    recent_brief_titles: &[String],
 ) -> (SearchPlan, bool) {
     if available.is_empty() {
         return (fallback_plan(task, available), false);
@@ -322,9 +367,14 @@ pub async fn plan_queries(
         .collect();
     let user = json!({
         "taskName": task.name,
+        "goal": task.goal,
+        "angles": task.angles,
         "topics": task.topics,
         "keywords": task.keywords,
         "blocks": task.blocks,
+        "windowDays": task.window_days,
+        "today": today,
+        "recentBriefTitles": recent_brief_titles,
         "providers": providers_json,
         "userProfile": user_profile,
         "taskPreferences": task_preferences,
@@ -469,6 +519,16 @@ mod tests {
             PLANNER_PROMPT.contains("【少推/避开】") && PLANNER_PROMPT.contains("绝不为它们生成"),
             "缺少禁止为少推/红线规划检索词的规则"
         );
+        // 多视角覆盖与历史防重
+        assert!(
+            PLANNER_PROMPT.contains("4 到 6 组") && PLANNER_PROMPT.contains("angle"),
+            "缺少 4-6 路多视角查询与 angle 标注规则"
+        );
+        assert!(
+            PLANNER_PROMPT.contains("recentBriefTitles") && PLANNER_PROMPT.contains("today")
+                && PLANNER_PROMPT.contains("避免重复检索"),
+            "缺少参考当前日期与上期标题的历史防重规则"
+        );
     }
 
     #[test]
@@ -498,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_plan_filters_illegal_providers_and_caps_at_five() {
+    fn normalize_plan_filters_illegal_providers() {
         let raw = r#"{"rationale":"测试","queries":[
             {"providerId":"tavily","query":"a"},
             {"providerId":"unknown_source","query":"b"},
@@ -512,6 +572,63 @@ mod tests {
         assert_eq!(plan.queries.len(), 5);
         assert!(plan.queries.iter().all(|q| q.provider_id != "unknown_source"));
         assert!(plan.queries.iter().all(|q| q.provider_id != "exa"));
+    }
+
+    #[test]
+    fn normalize_plan_caps_at_six_queries() {
+        let raw = r#"{"rationale":"测试","queries":[
+            {"providerId":"tavily","query":"a"},
+            {"providerId":"tavily","query":"b"},
+            {"providerId":"tavily","query":"c"},
+            {"providerId":"tavily","query":"d"},
+            {"providerId":"tavily","query":"e"},
+            {"providerId":"tavily","query":"f"},
+            {"providerId":"tavily","query":"g"}
+        ]}"#;
+        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &sample_providers());
+        assert_eq!(plan.queries.len(), 6, "子查询上限应提升到 6 路");
+    }
+
+    fn domain_providers() -> Vec<PlannerProvider> {
+        vec![
+            PlannerProvider {
+                id: "tavily".to_string(),
+                name: "Tavily".to_string(),
+                languages: vec!["zh".to_string(), "en".to_string()],
+                supports_domain_filter: true,
+            },
+            PlannerProvider {
+                id: "zhihu_global".to_string(),
+                name: "知乎全网".to_string(),
+                languages: vec!["zh".to_string()],
+                supports_domain_filter: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn normalize_plan_clears_zhihu_global_domains() {
+        let raw = r#"{"rationale":"测试","queries":[
+            {"providerId":"zhihu_global","query":"存储芯片","domains":["zhihu.com","evil.com"]}
+        ]}"#;
+        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &domain_providers());
+        assert!(
+            plan.queries[0].domains.is_empty(),
+            "zhihu_global 必须清空模型编造的 domains，执行时仅用用户自配域名"
+        );
+    }
+
+    #[test]
+    fn normalize_plan_keeps_valid_tavily_domains_at_most_three() {
+        let raw = r#"{"rationale":"测试","queries":[
+            {"providerId":"tavily","query":"存储芯片","domains":["a.com","b.com","c.com","d.com","https://bad.com","bad domain.com","no-dot"]}
+        ]}"#;
+        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &domain_providers());
+        assert_eq!(
+            plan.queries[0].domains,
+            vec!["a.com", "b.com", "c.com"],
+            "只保留合法域名且每路最多 3 个"
+        );
     }
 
     fn arxiv_query_of(plan: &SearchPlan) -> Option<&str> {

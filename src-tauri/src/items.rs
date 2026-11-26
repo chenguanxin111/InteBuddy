@@ -149,6 +149,30 @@ pub fn pushed_within_days(
     )
 }
 
+/// 该条目在最近 days 天内是否已经进入过指定任务的简报。
+/// 按任务隔离去重：A 任务推送过的内容不会误杀 B 任务同样高度相关的条目。
+pub fn pushed_within_days_for_task(
+    conn: &Connection,
+    task_id: i64,
+    url_norm: &str,
+    title_fp: &str,
+    days: i64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+              FROM brief_items bi
+              JOIN items i ON i.id = bi.item_id
+              JOIN briefs b ON b.id = bi.brief_id
+             WHERE b.task_id = ?1
+               AND (i.url_norm = ?2 OR i.title_fp = ?3)
+               AND b.created_at >= datetime('now', ?4)
+        )",
+        params![task_id, url_norm, title_fp, format!("-{} days", days.max(1))],
+        |row| row.get(0),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +232,21 @@ mod tests {
         .unwrap();
     }
 
+    fn push_into_brief_for_task(conn: &Connection, task_id: i64, item_id: i64, days_ago: i64) {
+        conn.execute(
+            "INSERT INTO briefs (task_id, trigger, status, created_at)
+             VALUES (?1, 'scheduled', 'ready', datetime('now', ?2))",
+            params![task_id, format!("-{days_ago} days")],
+        )
+        .unwrap();
+        let brief_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO brief_items (brief_id, item_id) VALUES (?1, ?2)",
+            params![brief_id, item_id],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn detects_items_pushed_within_window() {
         let conn = memory_db();
@@ -234,6 +273,29 @@ mod tests {
             !pushed_within_days(&conn2, "https://a.com/1", &crate::providers::fingerprint("Paper A"), 30)
                 .unwrap(),
             "40 天前推送过，超出 30 天窗口，不应判定为重复"
+        );
+    }
+
+    #[test]
+    fn pushed_within_days_for_task_is_isolated_by_task_id() {
+        let conn = memory_db();
+        insert_many(&conn, &[sample("https://a.com/1", "Paper A")]).unwrap();
+        let item_id = id_by_url_norm(&conn, "https://a.com/1").unwrap().unwrap();
+        let title_fp = crate::providers::fingerprint("Paper A");
+
+        conn.execute("INSERT INTO tasks (name) VALUES ('任务A')", []).unwrap();
+        let task_a = conn.last_insert_rowid();
+        conn.execute("INSERT INTO tasks (name) VALUES ('任务B')", []).unwrap();
+        let task_b = conn.last_insert_rowid();
+
+        push_into_brief_for_task(&conn, task_a, item_id, 3);
+        assert!(
+            pushed_within_days_for_task(&conn, task_a, "https://a.com/1", &title_fp, 30).unwrap(),
+            "同一任务推送过，应判定为重复"
+        );
+        assert!(
+            !pushed_within_days_for_task(&conn, task_b, "https://a.com/1", &title_fp, 30).unwrap(),
+            "A 任务推送过不应导致 B 任务被判重复"
         );
     }
 }
