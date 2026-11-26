@@ -218,7 +218,7 @@ const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入�
 
 规则：
 1. selected 按价值与相关性从高到低排序，最多 8 条；id 必须来自输入候选，禁止编造。
-2. rejected 放边界噪音、跑题、软文广告，每条给一句人话淘汰原因；同一 id 不能既在 selected 又在 rejected。
+2. rejected 放边界噪音、跑题、软文广告，每条给一句不超过 15 字的简洁淘汰原因；如果候选只是常规次要信息而非明显噪音/跑题/红线，不必全部塞进 rejected 凑数；同一 id 不能既在 selected 又在 rejected。
 3. mergedIds：若多条候选报道同一件事，保留信息最全的一条作主条目 id，其余次要条目 id 放入 mergedIds；mergedIds 不能是主条目自己，也不能是其他 selected 主条目。
 4. recommendReason 用一句中文说清"为什么推荐给你"，不超过 30 字。
 5. isExploration：仅当该条不完全匹配关键词但质量较高、值得作为延伸阅读时设为 true，其余为 false。（若输入明确要求不留探索位，则全部为 false）
@@ -228,7 +228,7 @@ const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入�
 9. 【反茧房豁免】若某条是该领域真正重大的行业突破、关键发布或高价值反共识观点，即使触及 preferences 中的弱负偏好（权重绝对值小于 0.15），也应豁免保留，不得仅以“命中少推”为由淘汰。
 10. 【破茧探索位】当输入允许探索位时，8 条入选里尽量保留 1 条高质量、跨子领域或不同立场的破茧延伸阅读，把 isExploration 设为 true，并在 recommendReason 中说明它的拓展视角价值（如“补充了对立观点”“提供了跨领域迁移视角”）。
 11. missingAngles：对照输入 angles，指出哪些关注维度在候选中 0 命中或只有二手泛泛信息、缺乏一手实质内容；没有缺失就给空数组。
-12. followUpQueries：最多 3 条定向补搜查询，只用于两类场景——针对 missingAngles 换维度或换源补搜；或首轮发现的重大事件目前只有二手快讯，需精准追搜官方发布或一手数据。providerId 必须来自输入 providers，query 不得为空；没有必要时给空数组。
+12. followUpQueries：最多 3 条定向补搜查询，只用于两类场景——针对 missingAngles 换维度或换源补搜；或首轮发现的重大事件目前只有二手快讯，需精准追搜官方发布或一手数据。providerId 必须来自输入 providers，query 不得为空；如果没有真正缺失的核心维度或必须追查的一手事件，必须返回空数组，不要为了凑数硬造补搜词。
 13. deepReadIds：从本次 selected 主条目里点名最多 5 条"标题重要或涉及核心数据，但当前摘要偏短 / 截断 / 缺关键细节"的条目 id，供后续撰稿前抓原文精读；不要点名 arxiv 条目。
 14. 严禁编造日期、数字、链接；只输出 JSON，不要解释或代码块标记。"#;
 
@@ -517,8 +517,8 @@ pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool)
 
 // ---------- LLM 调用 ----------
 
-/// 语义重排只判断主题相关性，不需要全文：摘要默认最多 250 字 + 补抓正文最多 240 字，
-/// 单条候选总文本控制在 500 字以内；重试时摘要可压缩到 180 字。
+/// 语义重排只判断主题相关性，不需要全文：首次摘要最多 220 字 + 补抓正文最多 240 字，
+/// 重试时摘要压缩到 150 字，单次请求最长 50 秒。
 fn rerank_snippet(candidate: &Candidate, summary_limit: usize) -> String {
     let summary = truncate(candidate.item.snippet.trim(), summary_limit);
     match candidate
@@ -579,7 +579,7 @@ async fn request_decision(
     })
     .to_string();
 
-    let content = llm::json_completion(cfg, system, &user).await?;
+    let content = llm::json_completion_with_timeout(cfg, system, &user, 50, 0).await?;
     parse_decision(&content)
 }
 
@@ -639,14 +639,14 @@ pub async fn rerank_candidates(
         available,
         candidates,
         today,
-        250,
+        220,
     )
     .await;
     let mut used: &[Candidate] = candidates;
 
     if let Err(first_err) = &decision_result {
         crate::logging::warn(&format!(
-            "语义重排首次失败，压缩摘要至 180 字后在 1 次重试内重试：{first_err}"
+            "语义重排首次失败（单次超时 50s），降载为最多 12 条候选 + 150 字摘要后重试 1 次：{first_err}"
         ));
         match request_decision(
             cfg,
@@ -659,7 +659,7 @@ pub async fn rerank_candidates(
             available,
             &retry_batch,
             today,
-            180,
+            150,
         )
         .await
         {

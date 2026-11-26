@@ -618,6 +618,7 @@ pub async fn run_task(
         let conn = db.lock().map_err(|e| e.to_string())?;
         recent_brief_titles_for_task(&conn, task_id).unwrap_or_default()
     };
+    let plan_started = std::time::Instant::now();
     let (mut plan, degraded) = planner::plan_queries(
         cfg,
         &task,
@@ -628,6 +629,10 @@ pub async fn run_task(
         &recent_titles,
     )
     .await;
+    crate::logging::info(&format!(
+        "[耗时] 查询规划 {:.2}s",
+        plan_started.elapsed().as_secs_f64()
+    ));
     let plan_terms = plan_search_terms(&plan.queries);
 
     // arXiv 延迟判定：规划与降级后若仍无有效的 arXiv 英文查询，才记入 missing
@@ -717,6 +722,7 @@ pub async fn run_task(
     } else {
         String::new()
     };
+    let rerank_started = std::time::Instant::now();
     let (outcome, rerank_degraded) = if batch.is_empty() {
         (crate::agent::rerank::RerankOutcome::default(), false)
     } else {
@@ -734,6 +740,11 @@ pub async fn run_task(
         )
         .await
     };
+    crate::logging::info(&format!(
+        "[耗时] 首轮语义审校 {:.2}s（{} 条候选）",
+        rerank_started.elapsed().as_secs_f64(),
+        batch.len()
+    ));
     if rerank_degraded {
         let reason = outcome.degrade_reason.clone().unwrap_or_else(|| "未知原因".to_string());
         emit_progress(app, task_id, step::RERANK, status::WARN,
@@ -761,13 +772,14 @@ pub async fn run_task(
     let mut final_deep_read_ids: Vec<i64> = outcome.deep_read_ids.clone();
 
     // Step 4 · 缺口驱动的 Round 2 迭代补搜（最多 1 轮，硬上限共 2 轮搜索）
+    // 收紧触发条件：首轮已选满 8 条时不再因为模型随手附带的追搜词硬跑第二轮。
     let all_sources_failed = !available.is_empty()
         && available.iter().all(|p| missing.contains(&p.id));
     let need_round2 = !all_sources_failed
         && !available.is_empty()
-        && (selected.len() < 4
-            || !outcome.missing_angles.is_empty()
-            || !outcome.follow_up_queries.is_empty());
+        && (selected.len() < 5
+            || (!outcome.missing_angles.is_empty() && selected.len() < 8)
+            || (!outcome.follow_up_queries.is_empty() && selected.len() < 6));
     if need_round2 {
         let supplementary: Vec<crate::agent::rerank::ReflectionQuery> =
             if !outcome.follow_up_queries.is_empty() {
@@ -813,6 +825,7 @@ pub async fn run_task(
         if supplementary.is_empty() {
             emit_progress(app, task_id, step::REFLECT, status::DONE, "未产出有效的补搜查询，沿用首轮结果");
         } else {
+            let round2_started = std::time::Instant::now();
             let reflect_route_count = supplementary.len();
             // 时间窗按需放宽到 2 倍，最长 30 天
             let reflect_days = (task.window_days.max(1) * 2).min(30);
@@ -857,6 +870,13 @@ pub async fn run_task(
                 let conn = db.lock().map_err(|e| e.to_string())?;
                 filtered_count += mark_merged_duplicates(&conn, run_id, &merged_away2);
             }
+            crate::logging::info(&format!(
+                "[耗时] Round 2 补搜 {:.2}s（{} 路，新抓回 {} 条，聚类后 {} 条）",
+                round2_started.elapsed().as_secs_f64(),
+                reflect_route_count,
+                fetched2.len(),
+                scored2.len()
+            ));
 
             if scored2.is_empty() {
                 // 补搜没有带回任何新候选：不再对同一批首轮结果重复调用模型
@@ -878,12 +898,13 @@ pub async fn run_task(
                 }
                 combined.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
-                // 定稿审校：首轮已入选条目全部保底进入 batch2，剩余名额从新候选中均衡补齐
-                let remaining = 20usize.saturating_sub(first_kept.len());
+                // 定稿审校：首轮已入选条目全部保底进入 batch2，剩余名额从新候选中均衡补齐（上限 16）
+                let remaining = 16usize.saturating_sub(first_kept.len());
                 let mut batch2: Vec<crate::agent::Candidate> = first_kept.clone();
                 batch2.extend(select_balanced_batch(scored2, remaining));
                 batch2.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
+                let final_rerank_started = std::time::Instant::now();
                 let (outcome2, rerank2_degraded) = crate::agent::rerank::rerank_candidates(
                     cfg,
                     &task,
@@ -897,6 +918,11 @@ pub async fn run_task(
                     &available,
                 )
                 .await;
+                crate::logging::info(&format!(
+                    "[耗时] Round 2 定稿审校 {:.2}s（{} 条候选）",
+                    final_rerank_started.elapsed().as_secs_f64(),
+                    batch2.len()
+                ));
                 {
                     let conn = db.lock().map_err(|e| e.to_string())?;
                     filtered_count += write_rerank_run_items(&conn, run_id, &combined, &outcome2);
@@ -938,7 +964,23 @@ pub async fn run_task(
     }
 
     // Step 5 · 撰稿前精准原文精读（最多 5 篇，失败静默回退原摘要）
+    let fetch_started = std::time::Instant::now();
     deep_read_selected(&mut selected, &final_deep_read_ids, app, task_id).await;
+    let enriched_count = selected
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .detail
+                .get("webFetched")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+        })
+        .count();
+    crate::logging::info(&format!(
+        "[耗时] 原文精读 {:.2}s（成功 {} 篇）",
+        fetch_started.elapsed().as_secs_f64(),
+        enriched_count
+    ));
 
     // 精读结果回写 run_items.score_detail，保证重新打开简报时原文核验标记不丢失
     {
@@ -988,6 +1030,7 @@ pub async fn run_task(
                 .collect::<Vec<_>>()
         );
 
+        let brief_started = std::time::Instant::now();
         let (raw_digest, degraded) = match llm::generate_brief(
             cfg,
             &task.name,
@@ -1006,6 +1049,11 @@ pub async fn run_task(
                 (fallback_digest(&task.name, &selected), true)
             }
         };
+        crate::logging::info(&format!(
+            "[耗时] 简报生成 {:.2}s（{} 条精选条目）",
+            brief_started.elapsed().as_secs_f64(),
+            selected.len()
+        ));
         // 代码级防漏条：假 id/重复剔除 + 遗漏条目自动补回，确保 100% 覆盖
         let digest = reconcile_brief_digest(raw_digest, &selected, "其他动态");
         if degraded {

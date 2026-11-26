@@ -350,18 +350,29 @@ async fn post_chat(
 }
 
 /// 发送已组装好的请求体并返回模型文本输出（post_chat / vision_completion 共用）
-/// 对瞬时网络错误、超时与 429/5xx 自动重试 1 次（间隔 1.5s），避免接口偶发波动直接触发降级。
+/// 默认 120 秒超时，对瞬时网络错误、超时与 429/5xx 自动重试 1 次（间隔 1.5s）。
 async fn post_body(cfg: &LlmConfig, body: serde_json::Value) -> Result<String, String> {
+    post_body_with(cfg, body, 120, 1).await
+}
+
+/// 可配置超时与重试次数的请求体发送实现，供需要严格控制单次耗时的调用方使用。
+async fn post_body_with(
+    cfg: &LlmConfig,
+    body: serde_json::Value,
+    timeout_secs: u64,
+    max_retries: u32,
+) -> Result<String, String> {
     if cfg.api_key.trim().is_empty() {
         return Err("未配置 API Key，请在设置中填写模型服务的密钥".to_string());
     }
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(std::time::Duration::from_secs(timeout_secs.max(1)))
         .build()
         .map_err(|e| format!("创建请求客户端失败: {e}"))?;
 
+    let attempts = max_retries.saturating_add(1);
     let mut last_err = String::new();
-    for attempt in 0..2 {
+    for attempt in 0..attempts {
         let res = client
             .post(endpoint(cfg))
             .bearer_auth(&cfg.api_key)
@@ -376,7 +387,7 @@ async fn post_body(cfg: &LlmConfig, body: serde_json::Value) -> Result<String, S
                     Ok(text) => text,
                     Err(e) => {
                         last_err = format!("读取响应失败: {e}");
-                        if attempt == 0 {
+                        if attempt + 1 < attempts {
                             retry_wait("读取响应失败").await;
                             continue;
                         }
@@ -400,7 +411,7 @@ async fn post_body(cfg: &LlmConfig, body: serde_json::Value) -> Result<String, S
                 );
                 // 仅 429 与 5xx 视为瞬时错误可重试，4xx 业务错误直接返回
                 let retriable = status.as_u16() == 429 || status.is_server_error();
-                if retriable && attempt == 0 {
+                if retriable && attempt + 1 < attempts {
                     retry_wait(&last_err).await;
                     continue;
                 }
@@ -408,7 +419,7 @@ async fn post_body(cfg: &LlmConfig, body: serde_json::Value) -> Result<String, S
             }
             Err(e) => {
                 last_err = format!("请求模型服务失败: {e}");
-                if attempt == 0 {
+                if attempt + 1 < attempts {
                     retry_wait(&last_err).await;
                     continue;
                 }
@@ -925,6 +936,26 @@ pub async fn json_completion(
     post_chat(cfg, system, user, true).await
 }
 
+/// 可配置超时与重试次数的 JSON 模式调用，供需要严格控制单次耗时的场景使用。
+pub async fn json_completion_with_timeout(
+    cfg: &LlmConfig,
+    system: &str,
+    user: &str,
+    timeout_secs: u64,
+    max_retries: u32,
+) -> Result<String, String> {
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ],
+        "temperature": 0.2,
+        "response_format": { "type": "json_object" }
+    });
+    post_body_with(cfg, body, timeout_secs, max_retries).await
+}
+
 /// 解析任务配置；以 JSON 模式要求模型返回结构化结果。
 pub async fn parse_task(
     cfg: &LlmConfig,
@@ -1281,6 +1312,27 @@ fn normalize_with(draft: &mut TaskDraft, providers: &[ProviderOption], filter_so
         draft.sources.retain(|source| allowed.contains(&source.as_str()));
     }
 
+    // 主题缺失回填：优先取 angles 的简短主词（最多 3 个），其次任务名；
+    // 只有 topics / angles / name 全部为空时才把「主题」加入 missing。
+    if draft.topics.is_empty() {
+        let mut from_angles: Vec<String> = Vec::new();
+        for angle in &draft.angles {
+            if let Some(topic) = short_topic_from_angle(angle) {
+                if !from_angles.contains(&topic) {
+                    from_angles.push(topic);
+                }
+            }
+            if from_angles.len() >= 3 {
+                break;
+            }
+        }
+        if !from_angles.is_empty() {
+            draft.topics = from_angles;
+        } else if !draft.name.is_empty() {
+            draft.topics.push(draft.name.clone());
+        }
+    }
+
     if draft.name.is_empty() {
         draft.name = draft
             .topics
@@ -1326,6 +1378,21 @@ fn normalize_with(draft: &mut TaskDraft, providers: &[ProviderOption], filter_so
 
 pub(crate) fn normalize(draft: &mut TaskDraft, providers: &[ProviderOption]) {
     normalize_with(draft, providers, true);
+}
+
+/// 从关注维度标签中提取括号前的简短主词，用于主题回填。
+fn short_topic_from_angle(angle: &str) -> Option<String> {
+    let head = angle
+        .split(['(', '（'])
+        .next()
+        .unwrap_or(angle)
+        .trim();
+    let head = if head.is_empty() { angle.trim() } else { head };
+    if head.is_empty() {
+        None
+    } else {
+        Some(head.to_string())
+    }
 }
 
 /// 局部修改既有任务时使用：保留原任务信源，只做时间/频率等格式规范化
@@ -1650,5 +1717,48 @@ mod tests {
             vec!["产能", "价格", "技术", "供应链", "生态"],
             "空白项应剔除、重复项应去重、最多保留 5 项"
         );
+    }
+
+    #[test]
+    fn normalize_backfills_missing_topics_from_angles_or_name() {
+        let base = || TaskDraft {
+            name: "人形机器人行业动向".to_string(),
+            topics: Vec::new(),
+            keywords: vec!["人形机器人".to_string()],
+            blocks: Vec::new(),
+            goal: "跟踪整机量产与零部件供应链进展".to_string(),
+            angles: vec![
+                "整机厂商与量产（Optimus、宇树、Figure）".to_string(),
+                "核心零部件供应链".to_string(),
+            ],
+            sources: vec!["zhihu_global".to_string()],
+            freq: DraftFrequency {
+                freq_type: "daily".to_string(),
+                time: "17:00".to_string(),
+            },
+            time_window_days: 7,
+            max_per_source: 20,
+            freq_days: Vec::new(),
+            missing: Vec::new(),
+            question: String::new(),
+        };
+
+        let mut from_angles = base();
+        normalize(&mut from_angles, &[]);
+        assert_eq!(
+            from_angles.topics,
+            vec!["整机厂商与量产", "核心零部件供应链"],
+            "主题缺失时应从 angles 截取括号前主词回填"
+        );
+        assert!(
+            !from_angles.missing.iter().any(|item| item == "主题"),
+            "有 angles 时不应再提示缺主题"
+        );
+
+        let mut from_name = base();
+        from_name.angles.clear();
+        normalize(&mut from_name, &[]);
+        assert_eq!(from_name.topics, vec!["人形机器人行业动向"]);
+        assert!(!from_name.missing.iter().any(|item| item == "主题"));
     }
 }

@@ -291,6 +291,15 @@ pub fn available(conn: &Connection) -> Vec<ProviderOption> {
             if !cfg.enabled || !configured {
                 return None;
             }
+            // RSS 是聚合源：只有用户至少添加并启用了 1 个订阅源才算真正可用
+            if definition.id == "rss" {
+                let has_enabled_feed = rss::list_enabled(conn)
+                    .map(|feeds| !feeds.is_empty())
+                    .unwrap_or(false);
+                if !has_enabled_feed {
+                    return None;
+                }
+            }
 
             Some(ProviderOption {
                 id: definition.id.to_string(),
@@ -638,8 +647,17 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(ids(&conn), vec!["arxiv".to_string(), "rss".to_string()]);
+        assert_eq!(ids(&conn), vec!["arxiv".to_string()]);
+        assert!(!ids(&conn).contains(&"rss".to_string()), "没有订阅源时 RSS 不应算可用信源");
         assert!(!ids(&conn).contains(&"tavily".to_string()));
+
+        // 添加并启用一条订阅源后，RSS 才进入可用清单
+        conn.execute(
+            "INSERT INTO rss_feeds (name, url, enabled) VALUES ('测试订阅', 'https://example.com/feed.xml', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(ids(&conn).contains(&"rss".to_string()), "启用订阅源后 RSS 应可用");
 
         save_config(&conn, "tavily", true, Some("tvly-key"), None, None, None).unwrap();
         assert!(ids(&conn).contains(&"tavily".to_string()));

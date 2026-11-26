@@ -783,11 +783,11 @@ pub fn tools_schema() -> Value {
                         "action": { "type": "string", "enum": ["create", "update"], "description": "create=新建任务，update=修改已有任务" },
                         "task_id": { "type": "integer", "description": "update 时必填，取系统提示词任务清单里的精确 id" },
                         "name": { "type": "string", "description": "任务名称，不超过 30 字" },
-                        "topics": { "type": "array", "items": { "type": "string" }, "description": "主题数组，1-3 个" },
+                        "topics": { "type": "array", "items": { "type": "string" }, "description": "主题数组，1-3 个简短主题；新建任务时也要正常填写，供简报分组使用" },
                         "keywords": { "type": "array", "items": { "type": "string" }, "description": "检索词数组，5-8 个，含同义词与英文写法" },
                         "blocks": { "type": "array", "items": { "type": "string" }, "description": "屏蔽词数组" },
                         "goal": { "type": "string", "description": "可选：自然语言监控目标，说清核心关注信号与排除边界，不超过 300 字" },
-                        "angles": { "type": "array", "items": { "type": "string" }, "description": "可选：2-4 个互补的关注维度/子方向" },
+                        "angles": { "type": "array", "items": { "type": "string" }, "description": "可选：2-4 个互补的关注维度/子方向。每项必须是 4-12 字的精炼短标签（如「整机厂商与量产」「核心零部件供应链」「VLA 与具身智能」），严禁在标签里塞入括号举例；具体厂商名单与展开说明统一写进 goal" },
                         "sources": {
                             "type": "array",
                             "items": { "type": "string", "enum": ["zhihu_site", "zhihu_global", "arxiv", "rss", "tavily", "exa"] }

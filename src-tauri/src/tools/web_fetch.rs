@@ -23,7 +23,7 @@ pub async fn fetch_webpage(url: &str, max_chars: usize) -> Result<FetchedPage, S
 
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(8))
         .build()
         .map_err(|e| format!("创建请求客户端失败: {e}"))?;
 
