@@ -1,14 +1,14 @@
 import { useEffect, useState } from "react";
 import {
   getBriefSettings,
-  getLlmSettings,
   getSchedulerSettings,
+  listLlmProviders,
   listProviders,
   listRssFeeds,
   saveBriefSettings,
-  saveLlmSettings,
+  saveLlmProviders,
   saveSchedulerSettings,
-  testLlm,
+  testLlmProvider,
 } from "../api/tauri";
 import type { ProviderMeta, RssFeed } from "../types";
 import ProviderCard from "../components/ProviderCard";
@@ -24,21 +24,41 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: "background", label: "通知与后台" },
 ];
 
+/** 供应商编辑卡片：keyHint 只用于占位提示，apiKey 留空表示保持原密钥 */
+type ProviderForm = {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  keyHint: string;
+  supportsVision: boolean;
+};
+
+function emptyProviderForm(): ProviderForm {
+  return {
+    id: "",
+    name: "",
+    baseUrl: "",
+    model: "",
+    apiKey: "",
+    keyHint: "",
+    supportsVision: false,
+  };
+}
+
 type Props = {
   refreshSignal?: number;
   onProvidersChanged?: () => void;
 };
 
 export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: Props) {
-  const [baseUrl, setBaseUrl] = useState("");
-  const [model, setModel] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [keyHint, setKeyHint] = useState("");
-  const [supportsVision, setSupportsVision] = useState(false);
+  const [providerForms, setProviderForms] = useState<ProviderForm[]>([]);
   const [savingLlm, setSavingLlm] = useState(false);
-  const [testingLlm, setTestingLlm] = useState(false);
+  const [testingIndex, setTestingIndex] = useState<number | null>(null);
   const [llmMsg, setLlmMsg] = useState("");
   const [llmError, setLlmError] = useState("");
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
 
   const [quietEnabled, setQuietEnabled] = useState(true);
   const [quietStart, setQuietStart] = useState(22);
@@ -69,20 +89,42 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
     onProvidersChanged?.();
   }
 
+  async function reloadLlmProviders() {
+    const list = await listLlmProviders();
+    setProviderForms(
+      list.map((item) => ({
+        id: item.id,
+        name: item.name,
+        baseUrl: item.baseUrl,
+        model: item.model,
+        apiKey: "",
+        keyHint: item.keyHint,
+        supportsVision: item.supportsVision,
+      }))
+    );
+  }
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
         const [llm, scheduler, brief] = await Promise.all([
-          getLlmSettings(),
+          listLlmProviders(),
           getSchedulerSettings(),
           getBriefSettings(),
         ]);
         if (cancelled) return;
-        setBaseUrl(llm.baseUrl);
-        setModel(llm.model);
-        setKeyHint(llm.keyHint);
-        setSupportsVision(llm.supportsVision);
+        setProviderForms(
+          llm.map((item) => ({
+            id: item.id,
+            name: item.name,
+            baseUrl: item.baseUrl,
+            model: item.model,
+            apiKey: "",
+            keyHint: item.keyHint,
+            supportsVision: item.supportsVision,
+          }))
+        );
         setQuietEnabled(scheduler.quietEnabled);
         setQuietStart(scheduler.quietStart);
         setQuietEnd(scheduler.quietEnd);
@@ -107,16 +149,57 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshSignal]);
 
+  function updateProvider(index: number, patch: Partial<ProviderForm>) {
+    setProviderForms((prev) =>
+      prev.map((item, i) => (i === index ? { ...item, ...patch } : item))
+    );
+  }
+
+  function addProvider() {
+    setProviderForms((prev) => [...prev, emptyProviderForm()]);
+  }
+
+  function removeProvider(index: number) {
+    setProviderForms((prev) => prev.filter((_, i) => i !== index));
+  }
+
+  function moveProvider(index: number, delta: number) {
+    setProviderForms((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  }
+
+  function handleDrop(target: number) {
+    if (dragIndex === null || dragIndex === target) return;
+    setProviderForms((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(dragIndex, 1);
+      next.splice(target, 0, moved);
+      return next;
+    });
+    setDragIndex(null);
+  }
+
   async function saveLlm() {
     setSavingLlm(true);
     setLlmMsg("");
     setLlmError("");
     try {
-      await saveLlmSettings(baseUrl, model, apiKey, supportsVision);
-      const cfg = await getLlmSettings();
-      setKeyHint(cfg.keyHint);
-      setSupportsVision(cfg.supportsVision);
-      setApiKey("");
+      await saveLlmProviders(
+        providerForms.map((item) => ({
+          id: item.id,
+          name: item.name,
+          baseUrl: item.baseUrl,
+          model: item.model,
+          apiKey: item.apiKey,
+          supportsVision: item.supportsVision,
+        }))
+      );
+      await reloadLlmProviders();
       setLlmMsg("已保存");
     } catch (e) {
       setLlmError(String(e));
@@ -125,17 +208,26 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
     }
   }
 
-  async function runTestLlm() {
-    setTestingLlm(true);
+  async function runTestLlm(index: number) {
+    const target = providerForms[index];
+    if (!target) return;
+    setTestingIndex(index);
     setLlmMsg("");
     setLlmError("");
     try {
-      const result = await testLlm();
-      setLlmMsg(`连接成功 · ${result.model} · ${result.latencyMs}ms`);
+      const result = await testLlmProvider(
+        target.id,
+        target.baseUrl,
+        target.model,
+        target.apiKey
+      );
+      setLlmMsg(
+        `「${target.name || result.model}」连接成功 · ${result.model} · ${result.latencyMs}ms`
+      );
     } catch (e) {
-      setLlmError(String(e));
+      setLlmError(`「${target.name || target.model || "该供应商"}」${String(e)}`);
     } finally {
-      setTestingLlm(false);
+      setTestingIndex(null);
     }
   }
 
@@ -191,65 +283,147 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
 
         {tab === "model" ? (
           <section className="doc-section">
-            <div className="settings-form">
-              <label className="doc-field">
-                <span>接口地址（Base URL）</span>
-                <input
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.currentTarget.value)}
-                  placeholder="https://api.openai.com/v1"
-                />
-              </label>
+            <div className="doc-section-head">
+              <h2>模型服务</h2>
+              <span className="doc-section-sub">
+                列表顺序即优先级：靠前的优先使用，不可用时自动切换到下一位
+              </span>
+            </div>
 
-              <label className="doc-field">
-                <span>模型名称</span>
-                <input
-                  value={model}
-                  onChange={(e) => setModel(e.currentTarget.value)}
-                  placeholder="例如 gpt-4o / deepseek-chat"
-                />
-              </label>
-
-              <label className="doc-field">
-                <span>API Key</span>
-                <input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.currentTarget.value)}
-                  placeholder={keyHint ? `已保存 ${keyHint}，留空保持不变` : "输入 API Key"}
-                />
-              </label>
-
-              <label className="settings-check-row">
-                <input
-                  type="checkbox"
-                  checked={supportsVision}
-                  onChange={(e) => setSupportsVision(e.currentTarget.checked)}
-                />
-                <span>支持图片识别（用于解析上传的图片）</span>
-              </label>
-
-              {llmError ? <p className="err">{llmError}</p> : null}
-              {llmMsg ? <p className="status">{llmMsg}</p> : null}
-
-              <div className="settings-actions">
-                <button
-                  type="button"
-                  className="nb-btn nb-btn-primary"
-                  onClick={() => void saveLlm()}
-                  disabled={savingLlm}
+            <div className="llm-provider-list">
+              {providerForms.map((item, index) => (
+                <div
+                  key={item.id || `new-${index}`}
+                  className={`llm-provider-card${dragIndex === index ? " dragging" : ""}`}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={() => handleDrop(index)}
                 >
-                  {savingLlm ? "保存中…" : "保存"}
-                </button>
-                <button
-                  type="button"
-                  className="nb-btn nb-btn-outline"
-                  onClick={() => void runTestLlm()}
-                  disabled={testingLlm}
-                >
-                  {testingLlm ? "测试中…" : "测试连接"}
-                </button>
-              </div>
+                  <div className="llm-provider-head">
+                    <span
+                      className="llm-provider-drag"
+                      draggable
+                      title="拖动调整优先级"
+                      onDragStart={() => setDragIndex(index)}
+                      onDragEnd={() => setDragIndex(null)}
+                    >
+                      ⋮⋮
+                    </span>
+                    <span className="llm-provider-order">{index + 1}</span>
+                    <input
+                      className="llm-provider-name"
+                      value={item.name}
+                      onChange={(e) => updateProvider(index, { name: e.currentTarget.value })}
+                      placeholder="供应商名称（如 DeepSeek）"
+                    />
+                    <div className="llm-provider-ops">
+                      <button
+                        type="button"
+                        className="nb-btn nb-btn-ghost"
+                        disabled={index === 0}
+                        title="上移"
+                        onClick={() => moveProvider(index, -1)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="nb-btn nb-btn-ghost"
+                        disabled={index === providerForms.length - 1}
+                        title="下移"
+                        onClick={() => moveProvider(index, 1)}
+                      >
+                        ↓
+                      </button>
+                    </div>
+                  </div>
+
+                  <label className="doc-field">
+                    <span>接口地址（Base URL）</span>
+                    <input
+                      value={item.baseUrl}
+                      onChange={(e) =>
+                        updateProvider(index, { baseUrl: e.currentTarget.value })
+                      }
+                      placeholder="https://api.openai.com/v1"
+                    />
+                  </label>
+
+                  <label className="doc-field">
+                    <span>模型名称</span>
+                    <input
+                      value={item.model}
+                      onChange={(e) => updateProvider(index, { model: e.currentTarget.value })}
+                      placeholder="例如 gpt-4o / deepseek-chat"
+                    />
+                  </label>
+
+                  <label className="doc-field">
+                    <span>API Key</span>
+                    <input
+                      type="password"
+                      value={item.apiKey}
+                      onChange={(e) =>
+                        updateProvider(index, { apiKey: e.currentTarget.value })
+                      }
+                      placeholder={
+                        item.keyHint ? `已保存 ${item.keyHint}，留空保持不变` : "输入 API Key"
+                      }
+                    />
+                  </label>
+
+                  <label className="settings-check-row">
+                    <input
+                      type="checkbox"
+                      checked={item.supportsVision}
+                      onChange={(e) =>
+                        updateProvider(index, { supportsVision: e.currentTarget.checked })
+                      }
+                    />
+                    <span>支持图片识别（用于解析上传的图片）</span>
+                  </label>
+
+                  <div className="llm-provider-actions">
+                    <button
+                      type="button"
+                      className="nb-btn nb-btn-outline"
+                      onClick={() => void runTestLlm(index)}
+                      disabled={testingIndex === index}
+                    >
+                      {testingIndex === index ? "测试中…" : "测试连接"}
+                    </button>
+                    <button
+                      type="button"
+                      className="nb-btn nb-btn-ghost"
+                      onClick={() => removeProvider(index)}
+                    >
+                      删除
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {providerForms.length === 0 ? (
+              <p className="llm-provider-empty">
+                还没有模型服务，点击下方「添加供应商」开始配置。
+              </p>
+            ) : null}
+
+            {llmError ? <p className="err">{llmError}</p> : null}
+            {llmMsg ? <p className="status">{llmMsg}</p> : null}
+
+            <div className="settings-actions">
+              <button type="button" className="nb-btn nb-btn-outline" onClick={addProvider}>
+                添加供应商
+              </button>
+              <button
+                type="button"
+                className="nb-btn nb-btn-primary"
+                onClick={() => void saveLlm()}
+                disabled={savingLlm}
+              >
+                {savingLlm ? "保存中…" : "保存"}
+              </button>
             </div>
           </section>
         ) : null}

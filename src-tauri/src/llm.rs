@@ -355,20 +355,56 @@ async fn post_body(cfg: &LlmConfig, body: serde_json::Value) -> Result<String, S
     post_body_with(cfg, body, 120, 1).await
 }
 
-/// 可配置超时与重试次数的请求体发送实现，供需要严格控制单次耗时的调用方使用。
-async fn post_body_with(
+/// 单次供应商调用的失败类型：
+/// Switchable 表示网络 / 超时 / 限流 / 5xx 等可切换供应商的错误；
+/// Fatal 表示 4xx 业务错误（密钥错误、参数错误等），换供应商也不会好。
+#[derive(Debug)]
+enum CallFailure {
+    Switchable(String),
+    Fatal(String),
+}
+
+/// 按优先级展开供应商链：主配置 + fallbacks
+fn provider_chain(cfg: &LlmConfig) -> Vec<&LlmConfig> {
+    std::iter::once(cfg).chain(cfg.fallbacks.iter()).collect()
+}
+
+fn provider_label(cfg: &LlmConfig) -> String {
+    if cfg.model.trim().is_empty() {
+        cfg.base_url.clone()
+    } else {
+        cfg.model.clone()
+    }
+}
+
+fn no_key_error() -> String {
+    "未配置 API Key，请在设置中填写模型服务的密钥".to_string()
+}
+
+/// 汇总多供应商失败信息，保留每个供应商的具体原因
+fn all_providers_failed(failures: &[String]) -> String {
+    format!("所有模型供应商均不可用：{}", failures.join("；"))
+}
+
+/// 单供应商请求实现：请求体中的 model 以该供应商配置为准。
+async fn post_body_single(
     cfg: &LlmConfig,
-    body: serde_json::Value,
+    body: &serde_json::Value,
     timeout_secs: u64,
     max_retries: u32,
-) -> Result<String, String> {
+) -> Result<String, CallFailure> {
     if cfg.api_key.trim().is_empty() {
-        return Err("未配置 API Key，请在设置中填写模型服务的密钥".to_string());
+        return Err(CallFailure::Switchable("未配置 API Key".to_string()));
     }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs.max(1)))
         .build()
-        .map_err(|e| format!("创建请求客户端失败: {e}"))?;
+        .map_err(|e| CallFailure::Switchable(format!("创建请求客户端失败: {e}")))?;
+
+    let mut payload_body = body.clone();
+    if let Some(object) = payload_body.as_object_mut() {
+        object.insert("model".to_string(), serde_json::json!(cfg.model));
+    }
 
     let attempts = max_retries.saturating_add(1);
     let mut last_err = String::new();
@@ -376,7 +412,7 @@ async fn post_body_with(
         let res = client
             .post(endpoint(cfg))
             .bearer_auth(&cfg.api_key)
-            .json(&body)
+            .json(&payload_body)
             .send()
             .await;
 
@@ -391,17 +427,25 @@ async fn post_body_with(
                             retry_wait(&last_err).await;
                             continue;
                         }
-                        return Err(last_err);
+                        return Err(CallFailure::Switchable(last_err));
                     }
                 };
 
                 if status.is_success() {
-                    let json: serde_json::Value = serde_json::from_str(&payload)
-                        .map_err(|e| format!("响应不是合法 JSON: {e}"))?;
+                    let json: serde_json::Value = match serde_json::from_str(&payload) {
+                        Ok(json) => json,
+                        Err(e) => {
+                            return Err(CallFailure::Switchable(format!(
+                                "响应不是合法 JSON: {e}"
+                            )))
+                        }
+                    };
                     return json["choices"][0]["message"]["content"]
                         .as_str()
                         .map(|s| s.to_string())
-                        .ok_or_else(|| "响应中缺少模型输出".to_string());
+                        .ok_or_else(|| {
+                            CallFailure::Switchable("响应中缺少模型输出".to_string())
+                        });
                 }
 
                 last_err = format!(
@@ -409,13 +453,17 @@ async fn post_body_with(
                     status,
                     truncate(&payload, 240)
                 );
-                // 仅 429 与 5xx 视为瞬时错误可重试，4xx 业务错误直接返回
+                // 仅 429 与 5xx 视为瞬时错误可重试/可切换，其余 4xx 业务错误直接失败
                 let retriable = status.as_u16() == 429 || status.is_server_error();
                 if retriable && attempt + 1 < attempts {
                     retry_wait(&last_err).await;
                     continue;
                 }
-                return Err(last_err);
+                return Err(if retriable {
+                    CallFailure::Switchable(last_err)
+                } else {
+                    CallFailure::Fatal(last_err)
+                });
             }
             Err(e) => {
                 last_err = format_reqwest_error("请求模型服务", &e);
@@ -423,11 +471,52 @@ async fn post_body_with(
                     retry_wait(&last_err).await;
                     continue;
                 }
-                return Err(last_err);
+                return Err(CallFailure::Switchable(last_err));
             }
         }
     }
-    Err(last_err)
+    Err(CallFailure::Switchable(last_err))
+}
+
+/// 按优先级链发送请求：主供应商失败（网络/超时/限流/5xx）时自动切换下一个。
+async fn post_body_with(
+    cfg: &LlmConfig,
+    body: serde_json::Value,
+    timeout_secs: u64,
+    max_retries: u32,
+) -> Result<String, String> {
+    let chain = provider_chain(cfg);
+    if chain.iter().all(|p| p.api_key.trim().is_empty()) {
+        return Err(no_key_error());
+    }
+    let mut failures: Vec<String> = Vec::new();
+    for provider in chain {
+        match post_body_single(provider, &body, timeout_secs, max_retries).await {
+            Ok(text) => {
+                if !failures.is_empty() {
+                    crate::logging::info(&format!(
+                        "已切换到备用模型供应商 {} 并成功返回",
+                        provider_label(provider)
+                    ));
+                }
+                return Ok(text);
+            }
+            Err(CallFailure::Fatal(msg)) => {
+                if failures.is_empty() {
+                    return Err(msg);
+                }
+                return Err(format!("{msg}（此前已跳过 {} 个不可用供应商）", failures.len()));
+            }
+            Err(CallFailure::Switchable(msg)) => {
+                crate::logging::warn(&format!(
+                    "模型供应商 {} 调用失败，尝试下一顺位：{msg}",
+                    provider_label(provider)
+                ));
+                failures.push(format!("{}：{msg}", provider_label(provider)));
+            }
+        }
+    }
+    Err(all_providers_failed(&failures))
 }
 
 /// 把 reqwest 错误格式化为可诊断的中文信息：明确区分超时、连接失败与底层 source。
@@ -764,6 +853,7 @@ where
 /// tools 为 Some 且非空时在请求体附加 tools 与 tool_choice=auto，仍保持 stream=true；
 /// 正文增量实时回调 on_delta，tool_calls 分片按 index 聚合成完整调用。
 /// cancel 信号在等待响应头与读取流两个阶段都生效。
+/// 主供应商在开始吐字前失败时可自动切换到下一顺位；已吐字后不再切换，避免正文重复。
 pub async fn stream_chat_with_tools<F>(
     cfg: &LlmConfig,
     messages: &[serde_json::Value],
@@ -774,8 +864,61 @@ pub async fn stream_chat_with_tools<F>(
 where
     F: FnMut(&str) + Send,
 {
+    let chain = provider_chain(cfg);
+    if chain.iter().all(|p| p.api_key.trim().is_empty()) {
+        return Err(no_key_error());
+    }
+    let mut failures: Vec<String> = Vec::new();
+    for provider in chain {
+        let mut emitted = false;
+        match stream_tools_single(provider, messages, tools, &mut on_delta, cancel, &mut emitted)
+            .await
+        {
+            Ok(outcome) => {
+                if !failures.is_empty() {
+                    crate::logging::info(&format!(
+                        "已切换到备用模型供应商 {} 并成功返回",
+                        provider_label(provider)
+                    ));
+                }
+                return Ok(outcome);
+            }
+            Err(CallFailure::Fatal(msg)) => {
+                if failures.is_empty() {
+                    return Err(msg);
+                }
+                return Err(format!("{msg}（此前已跳过 {} 个不可用供应商）", failures.len()));
+            }
+            Err(CallFailure::Switchable(msg)) => {
+                if emitted {
+                    // 已经向界面输出过正文，重试会造成重复内容，直接失败
+                    return Err(msg);
+                }
+                crate::logging::warn(&format!(
+                    "模型供应商 {} 流式对话失败，尝试下一顺位：{msg}",
+                    provider_label(provider)
+                ));
+                failures.push(format!("{}：{msg}", provider_label(provider)));
+            }
+        }
+    }
+    Err(all_providers_failed(&failures))
+}
+
+/// 单供应商的流式工具调用实现（不做供应商切换）
+async fn stream_tools_single<F>(
+    cfg: &LlmConfig,
+    messages: &[serde_json::Value],
+    tools: Option<&serde_json::Value>,
+    on_delta: &mut F,
+    cancel: &mut tokio::sync::oneshot::Receiver<()>,
+    emitted: &mut bool,
+) -> Result<StreamToolOutcome, CallFailure>
+where
+    F: FnMut(&str) + Send,
+{
     if cfg.api_key.trim().is_empty() {
-        return Err("未配置 API Key，请在设置中填写模型服务的密钥".to_string());
+        return Err(CallFailure::Switchable("未配置 API Key".to_string()));
     }
 
     let with_tools = tools
@@ -798,7 +941,7 @@ where
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(300))
         .build()
-        .map_err(|e| format!("创建请求客户端失败: {e}"))?;
+        .map_err(|e| CallFailure::Switchable(format!("创建请求客户端失败: {e}")))?;
 
     crate::logging::info(&format!(
         "LLM 工具流式请求 model={} messages={}条 tools={}",
@@ -821,7 +964,12 @@ where
             .json(&body)
             .send() => match sent {
                 Ok(res) => res,
-                Err(e) => return Err(format!("请求模型服务失败: {e}")),
+                Err(e) => {
+                    return Err(CallFailure::Switchable(format_reqwest_error(
+                        "请求模型服务",
+                        &e,
+                    )))
+                }
             },
     };
 
@@ -834,12 +982,17 @@ where
                 "模型服务不支持 tools 参数：{} {}",
                 status, preview
             ));
-            return Err(format!(
+            return Err(CallFailure::Fatal(format!(
                 "{TOOLS_UNSUPPORTED_MARKER}模型服务不支持 tools 参数（HTTP {status}）：{preview}"
-            ));
+            )));
         }
         crate::logging::warn(&format!("LLM 工具流式响应非 200：{} {}", status, preview));
-        return Err(format!("模型服务返回 {status}：{preview}"));
+        let retriable = status.as_u16() == 429 || status.is_server_error();
+        return Err(if retriable {
+            CallFailure::Switchable(format!("模型服务返回 {status}：{preview}"))
+        } else {
+            CallFailure::Fatal(format!("模型服务返回 {status}：{preview}"))
+        });
     }
 
     let mut buffer = SseBuffer::default();
@@ -857,19 +1010,34 @@ where
                 match chunk {
                     Ok(Some(bytes)) => {
                         let events = buffer.feed(&bytes);
-                        if absorb_sse(events, &mut text, &mut tool_map, &mut on_delta) {
+                        let done = absorb_sse(events, &mut text, &mut tool_map, on_delta);
+                        if !text.is_empty() {
+                            *emitted = true;
+                        }
+                        if done {
                             return Ok(collect_tool_outcome(text, tool_map, false));
                         }
                     }
                     Ok(None) => {
                         // 流结束：冲刷最后一行不带换行的残留
                         let events = buffer.finish();
-                        if absorb_sse(events, &mut text, &mut tool_map, &mut on_delta) {
+                        let done = absorb_sse(events, &mut text, &mut tool_map, on_delta);
+                        if !text.is_empty() {
+                            *emitted = true;
+                        }
+                        if done {
                             return Ok(collect_tool_outcome(text, tool_map, false));
                         }
                         break;
                     }
-                    Err(e) => return Err(format!("读取流式响应失败: {e}")),
+                    Err(e) => {
+                        let msg = format!("读取流式响应失败: {e}");
+                        return Err(if *emitted {
+                            CallFailure::Fatal(msg)
+                        } else {
+                            CallFailure::Switchable(msg)
+                        });
+                    }
                 }
             }
         }
@@ -999,16 +1167,11 @@ pub async fn json_completion_with_timeout(
     post_body_with(cfg, body, timeout_secs, max_retries).await
 }
 
-enum StreamFailure {
-    /// 兼容服务不支持 stream + json_object 组合（HTTP 400/422），可回退非流式
-    Unsupported(String),
-    Failed(String),
-}
-
 /// 基于流式接收的 JSON 补全：适合生成长 JSON 的审校/反思场景。
 /// 连接与每次 chunk 读取施加空闲超时，整个请求再施加总超时；
 /// 模型持续吐字期间不会被误杀，真正卡死才在空闲超时后快速失败。
 /// 若兼容服务不支持 stream + json_object（400/422），自动回退一次非流式调用。
+/// 主供应商失败（网络/超时/限流/5xx）时自动切换到下一顺位供应商。
 pub async fn json_completion_stream(
     cfg: &LlmConfig,
     system: &str,
@@ -1016,19 +1179,63 @@ pub async fn json_completion_stream(
     idle_timeout_secs: u64,
     total_timeout_secs: u64,
 ) -> Result<String, String> {
-    if cfg.api_key.trim().is_empty() {
-        return Err("未配置 API Key，请在设置中填写模型服务的密钥".to_string());
+    let chain = provider_chain(cfg);
+    if chain.iter().all(|p| p.api_key.trim().is_empty()) {
+        return Err(no_key_error());
     }
-    let body = serde_json::json!({
-        "model": cfg.model,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user }
-        ],
-        "temperature": 0.2,
-        "stream": true,
-        "response_format": { "type": "json_object" }
-    });
+    let mut failures: Vec<String> = Vec::new();
+    for provider in chain {
+        let body = serde_json::json!({
+            "model": provider.model,
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user }
+            ],
+            "temperature": 0.2,
+            "stream": true,
+            "response_format": { "type": "json_object" }
+        });
+        match json_stream_single(provider, body, idle_timeout_secs, total_timeout_secs).await {
+            Ok(text) => {
+                if !failures.is_empty() {
+                    crate::logging::info(&format!(
+                        "已切换到备用模型供应商 {} 并成功返回",
+                        provider_label(provider)
+                    ));
+                }
+                return Ok(text);
+            }
+            Err(CallFailure::Fatal(msg)) => {
+                if failures.is_empty() {
+                    return Err(msg);
+                }
+                return Err(format!("{msg}（此前已跳过 {} 个不可用供应商）", failures.len()));
+            }
+            Err(CallFailure::Switchable(msg)) => {
+                crate::logging::warn(&format!(
+                    "模型供应商 {} 流式调用失败，尝试下一顺位：{msg}",
+                    provider_label(provider)
+                ));
+                failures.push(format!("{}：{msg}", provider_label(provider)));
+            }
+        }
+    }
+    Err(all_providers_failed(&failures))
+}
+
+enum StreamFailure {
+    /// 兼容服务不支持 stream + json_object 组合（HTTP 400/422），可回退非流式
+    Unsupported(String),
+    Failed(String),
+}
+
+/// 单供应商的流式 JSON 请求实现（不做供应商切换）
+async fn json_stream_single(
+    cfg: &LlmConfig,
+    body: serde_json::Value,
+    idle_timeout_secs: u64,
+    total_timeout_secs: u64,
+) -> Result<String, CallFailure> {
     let idle = std::time::Duration::from_secs(idle_timeout_secs.max(1));
     let total = std::time::Duration::from_secs(total_timeout_secs.max(1));
     let endpoint_url = endpoint(cfg);
@@ -1160,9 +1367,9 @@ pub async fn json_completion_stream(
                 chars,
                 bytes
             ));
-            Err(format!(
+            Err(CallFailure::Switchable(format!(
                 "流式请求总超时（{total_timeout_secs}s，已收正文 {chars} 字 / 原始流 {bytes} 字节）"
-            ))
+            )))
         }
         Ok(Ok(text)) => Ok(text),
         Ok(Err(StreamFailure::Unsupported(reason))) => {
@@ -1183,7 +1390,7 @@ pub async fn json_completion_stream(
             if let Some(object) = fallback_body.as_object_mut() {
                 object.remove("stream");
             }
-            post_body_with(cfg, fallback_body, total_timeout_secs, 0).await
+            post_body_single(cfg, &fallback_body, total_timeout_secs, 0).await
         }
         Ok(Err(StreamFailure::Failed(reason))) => {
             let chars = content_chars.load(std::sync::atomic::Ordering::Relaxed);
@@ -1194,7 +1401,7 @@ pub async fn json_completion_stream(
                 chars,
                 bytes
             ));
-            Err(reason)
+            Err(CallFailure::Switchable(reason))
         }
     }
 }

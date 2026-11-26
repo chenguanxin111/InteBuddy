@@ -3007,6 +3007,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             model: String::new(),
+            fallbacks: Vec::new(),
         };
         let _guard = try_acquire_task(task_id).expect("预占锁应成功");
 

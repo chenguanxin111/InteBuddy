@@ -38,6 +38,8 @@ import type {
   FetchedPage,
   FilteredItem,
   Item,
+  LlmProvider,
+  LlmProviderInput,
   LlmSettings,
   PreferenceRow,
   ProviderMeta,
@@ -178,20 +180,22 @@ export const updateChatMessageProposals = (messageId: number, proposalsJson: str
   invoke<boolean>("update_chat_message_proposals", { messageId, proposalsJson });
 
 export const getLlmSettings = () => invoke<LlmSettings>("get_llm_settings");
-export const saveLlmSettings = (
+export const listLlmProviders = () => invoke<LlmProvider[]>("list_llm_providers");
+/** 提交顺序即供应商优先级 */
+export const saveLlmProviders = (providers: LlmProviderInput[]) =>
+  invoke<void>("save_llm_providers", { providers });
+export const testLlmProvider = (
+  providerId: string,
   baseUrl: string,
   model: string,
-  apiKey: string,
-  supportsVision: boolean
+  apiKey: string
 ) =>
-  invoke<void>("save_llm_settings", {
+  invoke<{ model: string; latencyMs: number; reply: string }>("test_llm_provider", {
+    providerId,
     baseUrl,
     model,
     apiKey,
-    supportsVision,
   });
-export const testLlm = () =>
-  invoke<{ model: string; latencyMs: number; reply: string }>("test_llm");
 
 export const getZhihuSettings = () => invoke<ZhihuSettings>("get_zhihu_settings");
 export const saveZhihuSecret = (secret: string) =>

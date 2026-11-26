@@ -113,51 +113,78 @@ fn get_llm_settings(state: State<'_, AppState>) -> Result<serde_json::Value, Str
     }))
 }
 
+/// 列出全部模型服务供应商（按优先级排序，密钥只回传尾号提示）
 #[tauri::command]
-fn save_llm_settings(
+fn list_llm_providers(state: State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(settings::load_llm_providers(&conn)
+        .into_iter()
+        .map(|p| {
+            let key_hint = if p.api_key.is_empty() {
+                String::new()
+            } else {
+                format!("****{}", last4(&p.api_key))
+            };
+            serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "baseUrl": p.base_url,
+                "model": p.model,
+                "keyHint": key_hint,
+                "supportsVision": p.supports_vision,
+            })
+        })
+        .collect())
+}
+
+/// 保存全部供应商：提交顺序即优先级；apiKey 留空沿用同 id 的旧密钥
+#[tauri::command]
+fn save_llm_providers(
     state: State<'_, AppState>,
+    providers: Vec<settings::LlmProviderInput>,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let existing = settings::load_llm_providers(&conn);
+    let merged = settings::merge_provider_inputs(&existing, providers)?;
+    settings::save_llm_providers(&conn, &merged).map_err(|e| e.to_string())?;
+    logging::info(&format!("模型服务供应商已更新，共 {} 个", merged.len()));
+    Ok(())
+}
+
+/// 测试单个供应商连通性（不触发 fallback，便于定位具体哪一条不可用）
+#[tauri::command]
+async fn test_llm_provider(
+    state: State<'_, AppState>,
+    provider_id: Option<String>,
     base_url: String,
     model: String,
     api_key: Option<String>,
-    supports_vision: bool,
-) -> Result<(), String> {
+) -> Result<serde_json::Value, String> {
     if base_url.trim().is_empty() {
         return Err("Base URL 不能为空".to_string());
     }
     if model.trim().is_empty() {
         return Err("模型名称不能为空".to_string());
     }
-
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    settings::set(&conn, "llm.baseUrl", base_url.trim()).map_err(|e| e.to_string())?;
-    settings::set(&conn, "llm.model", model.trim()).map_err(|e| e.to_string())?;
-    settings::set(
-        &conn,
-        "llm.supportsVision",
-        if supports_vision { "true" } else { "false" },
-    )
-    .map_err(|e| e.to_string())?;
-    if let Some(key) = api_key {
-        let key = key.trim();
-        if !key.is_empty() {
-            settings::set(&conn, "llm.apiKey", key).map_err(|e| e.to_string())?;
+    let key = match api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        Some(key) => key.to_string(),
+        None => {
+            let stored = {
+                let conn = state.db.lock().map_err(|e| e.to_string())?;
+                settings::load_llm_providers(&conn)
+            };
+            provider_id
+                .as_deref()
+                .and_then(|id| stored.iter().find(|p| p.id == id))
+                .map(|p| p.api_key.clone())
+                .unwrap_or_default()
         }
-    }
-
-    logging::info(&format!(
-        "LLM 配置已更新: {} / {}",
-        model.trim(),
-        base_url.trim()
-    ));
-    Ok(())
-}
-
-#[tauri::command]
-async fn test_llm(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let cfg = {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
-        settings::load_llm(&conn)
     };
+    let cfg = settings::LlmConfig::single(base_url.trim(), model.trim(), key);
     llm::ping(&cfg).await
 }
 
@@ -2782,8 +2809,9 @@ pub fn run() {
             list_items,
             count_items,
             get_llm_settings,
-            save_llm_settings,
-            test_llm,
+            list_llm_providers,
+            save_llm_providers,
+            test_llm_provider,
             parse_task_intent,
             refine_draft,
             chat_turn,

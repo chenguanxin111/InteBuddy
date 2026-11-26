@@ -604,6 +604,26 @@ export type LlmSettings = {
   supportsVision: boolean;
 };
 
+/** 已保存的模型服务供应商（密钥只回传尾号提示） */
+export type LlmProvider = {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  keyHint: string;
+  supportsVision: boolean;
+};
+
+/** 提交给后端的供应商表单；apiKey 留空表示保持原密钥 */
+export type LlmProviderInput = {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  supportsVision: boolean;
+};
+
 export type ZhihuSettings = {
   keyHint: string;
   dailyUsed: number;

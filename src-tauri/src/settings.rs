@@ -117,11 +117,205 @@ pub fn profile_summary(profile: &UserProfile) -> String {
     lines.join("\n")
 }
 
+/// 一次实际请求用的模型服务配置。
+/// fallbacks 是按优先级排列的备用供应商：主供应商不可用时由 llm 层自动顺延。
 #[derive(Clone)]
 pub struct LlmConfig {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
+    pub fallbacks: Vec<LlmConfig>,
+}
+
+impl LlmConfig {
+    /// 仅当前这一个供应商，不走 fallback（连接测试等场景使用）
+    pub fn single(base_url: impl Into<String>, model: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            model: model.into(),
+            api_key: api_key.into(),
+            fallbacks: Vec::new(),
+        }
+    }
+}
+
+pub const LLM_PROVIDERS_KEY: &str = "llm.providers";
+
+/// 单个模型服务供应商（持久化结构，apiKey 只落在本地 settings 表）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmProvider {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub supports_vision: bool,
+}
+
+/// 前端提交的供应商表单（apiKey 留空表示保持原密钥不变）
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmProviderInput {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub supports_vision: bool,
+}
+
+impl LlmProvider {
+    pub fn is_usable(&self) -> bool {
+        !self.api_key.trim().is_empty()
+            && !self.base_url.trim().is_empty()
+            && !self.model.trim().is_empty()
+    }
+
+    fn to_config(&self) -> LlmConfig {
+        LlmConfig::single(self.base_url.clone(), self.model.clone(), self.api_key.clone())
+    }
+
+    fn normalize(mut self) -> Self {
+        self.id = self.id.trim().to_string();
+        self.name = self.name.trim().to_string();
+        self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
+        self.model = self.model.trim().to_string();
+        self.api_key = self.api_key.trim().to_string();
+        if self.base_url.is_empty() {
+            self.base_url = DEFAULT_BASE_URL.to_string();
+        }
+        if self.model.is_empty() {
+            self.model = DEFAULT_MODEL.to_string();
+        }
+        if self.name.is_empty() {
+            self.name = self.model.clone();
+        }
+        self
+    }
+}
+
+/// 旧版单供应商配置（兼容迁移来源）
+fn legacy_provider(conn: &Connection) -> LlmProvider {
+    let base_url = get(conn, "llm.baseUrl")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+    let model = get(conn, "llm.model")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+    let api_key = get(conn, "llm.apiKey")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| crate::config::secret("LLM_API_KEY"))
+        .or_else(|| crate::config::secret("DEEPSEEK_API_KEY"))
+        .unwrap_or_default();
+    LlmProvider {
+        id: "p1".to_string(),
+        name: model.clone(),
+        base_url,
+        model,
+        api_key,
+        supports_vision: get(conn, "llm.supportsVision")
+            .map(|value| value == "true" || value == "1")
+            .unwrap_or(false),
+    }
+    .normalize()
+}
+
+/// 读取全部供应商（按优先级排序）。
+/// 首次读取旧版本单配置时自动迁移成一条供应商并落盘。
+pub fn load_llm_providers(conn: &Connection) -> Vec<LlmProvider> {
+    if let Some(raw) = get(conn, LLM_PROVIDERS_KEY) {
+        if let Ok(list) = serde_json::from_str::<Vec<LlmProvider>>(&raw) {
+            // 用户删空后保持为空，不能回落到旧配置复活已删除的供应商
+            return list
+                .into_iter()
+                .filter(|p| !p.id.is_empty() || !p.base_url.is_empty() || !p.model.is_empty())
+                .map(LlmProvider::normalize)
+                .collect();
+        }
+    }
+    let migrated = vec![legacy_provider(conn)];
+    let _ = save_llm_providers(conn, &migrated);
+    migrated
+}
+
+pub fn save_llm_providers(conn: &Connection, providers: &[LlmProvider]) -> rusqlite::Result<()> {
+    let json = serde_json::to_string(providers).unwrap_or_else(|_| "[]".to_string());
+    set(conn, LLM_PROVIDERS_KEY, &json)
+}
+
+/// 把前端表单合并进现有供应商：空 apiKey 沿用同 id 的旧密钥，空 id 自动生成。
+/// 返回按提交顺序排列的新列表（顺序即优先级）。
+pub fn merge_provider_inputs(
+    existing: &[LlmProvider],
+    inputs: Vec<LlmProviderInput>,
+) -> Result<Vec<LlmProvider>, String> {
+    let stamp = chrono::Local::now().timestamp_millis();
+    let mut merged: Vec<LlmProvider> = Vec::new();
+    for (index, input) in inputs.into_iter().enumerate() {
+        let name = input.name.trim().to_string();
+        let base_url = input.base_url.trim().trim_end_matches('/').to_string();
+        let model = input.model.trim().to_string();
+        let input_key = input.api_key.trim().to_string();
+        let blank = name.is_empty()
+            && base_url.is_empty()
+            && model.is_empty()
+            && input_key.is_empty()
+            && !input.supports_vision;
+        if blank {
+            continue;
+        }
+        let position = merged.len() + 1;
+        if base_url.is_empty() {
+            return Err(format!("第 {position} 个供应商的接口地址不能为空"));
+        }
+        if model.is_empty() {
+            return Err(format!("第 {position} 个供应商的模型名称不能为空"));
+        }
+        let mut id = input.id.trim().to_string();
+        if id.is_empty() {
+            id = format!("p{stamp}{index}");
+        }
+        let api_key = if input_key.is_empty() {
+            existing
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.api_key.clone())
+                .unwrap_or_default()
+        } else {
+            input_key
+        };
+        if api_key.is_empty() {
+            return Err(format!(
+                "「{}」缺少 API Key",
+                if name.is_empty() { model.clone() } else { name.clone() }
+            ));
+        }
+        merged.push(
+            LlmProvider {
+                id,
+                name,
+                base_url,
+                model,
+                api_key,
+                supports_vision: input.supports_vision,
+            }
+            .normalize(),
+        );
+    }
+    Ok(merged)
 }
 
 pub fn get(conn: &Connection, key: &str) -> Option<String> {
@@ -144,31 +338,33 @@ pub fn set(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// 读取 LLM 配置：数据库优先，其次环境变量，最后用默认值。
+/// 读取实际生效的 LLM 配置：按供应商优先级取第一条可用项作为主配置，
+/// 其余可用项进入 fallbacks，由 llm 层在失败时自动顺延。
 pub fn load_llm(conn: &Connection) -> LlmConfig {
-    let base_url = get(conn, "llm.baseUrl")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-    let model = get(conn, "llm.model")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-    let api_key = get(conn, "llm.apiKey")
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| crate::config::secret("LLM_API_KEY"))
-        .or_else(|| crate::config::secret("DEEPSEEK_API_KEY"))
-        .unwrap_or_default();
-
+    let providers = load_llm_providers(conn);
+    let mut ordered: Vec<&LlmProvider> = providers.iter().filter(|p| p.is_usable()).collect();
+    if ordered.is_empty() {
+        // 一个可用供应商都没有：仍返回首条配置或默认值，让调用方给出明确报错
+        if let Some(first) = providers.first() {
+            return first.to_config();
+        }
+        let api_key = crate::config::secret("LLM_API_KEY")
+            .or_else(|| crate::config::secret("DEEPSEEK_API_KEY"))
+            .unwrap_or_default();
+        return LlmConfig::single(DEFAULT_BASE_URL, DEFAULT_MODEL, api_key);
+    }
+    let primary = ordered.remove(0).to_config();
     LlmConfig {
-        base_url,
-        model,
-        api_key,
+        fallbacks: ordered.into_iter().map(|p| p.to_config()).collect(),
+        ..primary
     }
 }
 
+/// 只要有任一供应商支持图片识别，就允许前端上传图片（实际调用会走 fallback 链）
 pub fn llm_supports_vision(conn: &Connection) -> bool {
-    get(conn, "llm.supportsVision")
-        .map(|value| value == "true" || value == "1")
-        .unwrap_or(false)
+    load_llm_providers(conn)
+        .iter()
+        .any(|p| p.supports_vision && p.is_usable())
 }
 
 /// 用户个人背景提示（供追踪清单预分级与后续画像使用）
@@ -522,5 +718,120 @@ mod tests {
             quiet_end: 8,
         };
         assert!(!is_quiet_hour(&settings, 23));
+    }
+
+    #[test]
+    fn legacy_single_config_migrates_to_provider_list() {
+        let conn = memory_db();
+        set(&conn, "llm.baseUrl", "https://api.deepseek.com/v1").unwrap();
+        set(&conn, "llm.model", "deepseek-chat").unwrap();
+        set(&conn, "llm.apiKey", "sk-legacy").unwrap();
+        set(&conn, "llm.supportsVision", "true").unwrap();
+
+        let providers = load_llm_providers(&conn);
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].api_key, "sk-legacy");
+        assert!(providers[0].supports_vision);
+        // 迁移结果应已落盘，后续不再依赖旧键
+        assert!(get(&conn, LLM_PROVIDERS_KEY).is_some());
+
+        let cfg = load_llm(&conn);
+        assert_eq!(cfg.model, "deepseek-chat");
+        assert!(cfg.fallbacks.is_empty());
+    }
+
+    #[test]
+    fn load_llm_builds_priority_fallback_chain() {
+        let conn = memory_db();
+        let providers = vec![
+            LlmProvider {
+                id: "p1".to_string(),
+                name: "主".to_string(),
+                base_url: "https://a.example/v1".to_string(),
+                model: "model-a".to_string(),
+                api_key: "sk-a".to_string(),
+                supports_vision: false,
+            },
+            LlmProvider {
+                id: "p2".to_string(),
+                name: "备".to_string(),
+                base_url: "https://b.example/v1".to_string(),
+                model: "model-b".to_string(),
+                api_key: "sk-b".to_string(),
+                supports_vision: true,
+            },
+            // 没填密钥的供应商不参与请求链
+            LlmProvider {
+                id: "p3".to_string(),
+                name: "未配置".to_string(),
+                base_url: "https://c.example/v1".to_string(),
+                model: "model-c".to_string(),
+                api_key: String::new(),
+                supports_vision: false,
+            },
+        ];
+        save_llm_providers(&conn, &providers).unwrap();
+
+        let cfg = load_llm(&conn);
+        assert_eq!(cfg.model, "model-a");
+        assert_eq!(cfg.fallbacks.len(), 1);
+        assert_eq!(cfg.fallbacks[0].model, "model-b");
+        assert!(llm_supports_vision(&conn));
+    }
+
+    #[test]
+    fn merge_provider_inputs_keeps_existing_key_and_submitted_order() {
+        let existing = vec![LlmProvider {
+            id: "p1".to_string(),
+            name: "旧名".to_string(),
+            base_url: "https://a.example/v1".to_string(),
+            model: "model-a".to_string(),
+            api_key: "sk-old".to_string(),
+            supports_vision: false,
+        }];
+        let merged = merge_provider_inputs(
+            &existing,
+            vec![
+                LlmProviderInput {
+                    id: "p2".to_string(),
+                    name: "新的主".to_string(),
+                    base_url: "https://b.example/v1".to_string(),
+                    model: "model-b".to_string(),
+                    api_key: "sk-b".to_string(),
+                    supports_vision: false,
+                },
+                LlmProviderInput {
+                    id: "p1".to_string(),
+                    name: "改名".to_string(),
+                    base_url: "https://a.example/v1".to_string(),
+                    model: "model-a".to_string(),
+                    api_key: String::new(),
+                    supports_vision: true,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "p2", "提交顺序即优先级");
+        assert_eq!(merged[1].api_key, "sk-old", "留空密钥应沿用旧值");
+        assert!(merged[1].supports_vision);
+    }
+
+    #[test]
+    fn merge_provider_inputs_skips_blank_card_and_rejects_missing_key() {
+        let merged = merge_provider_inputs(&[], vec![LlmProviderInput::default()]).unwrap();
+        assert!(merged.is_empty(), "空白卡片不应落盘");
+
+        let err = merge_provider_inputs(
+            &[],
+            vec![LlmProviderInput {
+                name: "无密钥".to_string(),
+                base_url: "https://a.example/v1".to_string(),
+                model: "model-a".to_string(),
+                ..Default::default()
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("缺少 API Key"), "{err}");
     }
 }

@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { TaskRow, Watchlist, Workspace } from "../types";
 import { SOURCE_LABEL, taskFreqText } from "../types";
 
@@ -16,6 +17,8 @@ type Props = {
   onAddTaskContext: (task: TaskRow) => void;
   onSelectWatchlist: (id: number) => void;
   onOpenWatchlistImport: () => void;
+  onNewTaskInChat: () => void;
+  onManualCreateTask: () => void;
 };
 
 export default function Sidebar({
@@ -33,7 +36,19 @@ export default function Sidebar({
   onAddTaskContext,
   onSelectWatchlist,
   onOpenWatchlistImport,
+  onNewTaskInChat,
+  onManualCreateTask,
 }: Props) {
+  const [taskMenuOpen, setTaskMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!taskMenuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setTaskMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [taskMenuOpen]);
   if (!taskbarOpen) {
     return (
       <button
@@ -64,7 +79,19 @@ export default function Sidebar({
       <header className="ns-head">
         <div className="ns-brand">
           <span className="ns-logo" aria-hidden="true">
-            IB
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={1.9}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M8.8 3.4h6.6a5.2 5.2 0 0 1 5.2 5.2v5.4a5.2 5.2 0 0 1-5.2 5.2H9.6c-.95 0-1.85-.25-2.6-.7l-2.5.95c-.6.23-1.1-.4-.85-.95l.7-1.75a5.3 5.3 0 0 1-.85-2.75V8.6a5.2 5.2 0 0 1 5.2-5.2Z" />
+              <path d="M8.4 8.2a7.7 7.7 0 0 1 7.7 7.7" />
+              <path d="M8.4 11.6a4.3 4.3 0 0 1 4.3 4.3" />
+              <circle cx="8.4" cy="15.9" r="1.2" fill="currentColor" stroke="none" />
+            </svg>
           </span>
           <span className="ns-brand-name">InteBuddy</span>
         </div>
@@ -160,6 +187,79 @@ export default function Sidebar({
         <div className="ns-section">
           <div className="ns-section-head">
             <span>关注任务</span>
+            <div className="ns-add-wrap">
+              <button
+                type="button"
+                className="ns-section-add"
+                title="新建监控任务"
+                aria-label="新建监控任务"
+                aria-expanded={taskMenuOpen}
+                onClick={() => setTaskMenuOpen((value) => !value)}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </button>
+              {taskMenuOpen ? (
+                <>
+                  <div
+                    className="ns-add-mask"
+                    role="presentation"
+                    onClick={() => setTaskMenuOpen(false)}
+                  />
+                  <div className="ns-add-menu" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setTaskMenuOpen(false);
+                        onNewTaskInChat();
+                      }}
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.7"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M21 11.5a8.4 8.4 0 0 1-8.5 8.5H4l2-3.6A8.5 8.5 0 1 1 21 11.5Z" />
+                      </svg>
+                      <span>在对话中展开</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setTaskMenuOpen(false);
+                        onManualCreateTask();
+                      }}
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.7"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M12 20h9" />
+                        <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                      </svg>
+                      <span>手动添加任务</span>
+                    </button>
+                  </div>
+                </>
+              ) : null}
+            </div>
           </div>
           {tasks.length === 0 ? (
             <p className="ns-empty">在右侧对话里告诉我你关注什么</p>

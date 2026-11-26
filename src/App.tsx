@@ -88,6 +88,7 @@ import ChatPanel from "./components/ChatPanel";
 import type { ProposalConfirmOverride } from "./components/ProposalCards";
 import CommentModal from "./components/CommentModal";
 import TaskEditorModal from "./components/TaskEditorModal";
+import TaskCreateModal from "./components/TaskCreateModal";
 import BriefWorkspace from "./views/BriefView";
 import ItemsView from "./views/ItemsView";
 import MemoryView from "./views/MemoryView";
@@ -237,6 +238,9 @@ export default function App() {
     quote: string;
   } | null>(null);
   const [editorTask, setEditorTask] = useState<TaskRow | null>(null);
+  const [createTaskOpen, setCreateTaskOpen] = useState(false);
+  // 从“关注任务 + → 在对话中展开”进入的新建任务视角：只服务本轮创建，不读取当前页面内容
+  const [newTaskChatView, setNewTaskChatView] = useState(false);
 
   const selectedTask =
     selection.kind === "task"
@@ -265,6 +269,7 @@ export default function App() {
   }
 
   async function selectWatchlist(id: number) {
+    setNewTaskChatView(false);
     setWorkspace("watchlist");
     setSelection({ kind: "watchlist", watchlistId: id });
     try {
@@ -325,6 +330,7 @@ export default function App() {
 
   async function loadSession(id: number) {
     abortActiveStream();
+    setNewTaskChatView(false);
     try {
       const rows = await getChatMessages(id);
       const restored = rows.map(messageFromRow);
@@ -377,6 +383,7 @@ export default function App() {
   }
 
   function selectToday() {
+    setNewTaskChatView(false);
     setWorkspace("brief");
     setSelection({ kind: "today" });
     void loadBrief({ kind: "today" });
@@ -384,6 +391,7 @@ export default function App() {
   }
 
   function selectTask(task: TaskRow) {
+    setNewTaskChatView(false);
     setWorkspace("brief");
     setSelection({ kind: "task", taskId: task.id });
     void loadBrief({ kind: "task", taskId: task.id });
@@ -746,6 +754,14 @@ export default function App() {
    * 没有可读内容时返回 null，底部也不再显示视角标签。
    */
   function buildActiveViewContext(): { label: string; content: string } | null {
+    // 新建任务专用视角：不携带当前简报/清单内容，避免污染创建上下文
+    if (newTaskChatView) {
+      return {
+        label: "创建新的监控任务",
+        content:
+          "用户正在新建一个监控任务。请通过 1-2 轮澄清提问帮助其明确：核心监控目标与想过滤的噪音、2-4 个关注维度、推送频率与信源倾向。不要引用或假设当前页面其他任务的内容。",
+      };
+    }
     if (workspace === "brief" && brief) {
       const items = brief.sections.flatMap((section) => section.items);
       const lines = [
@@ -1603,6 +1619,7 @@ export default function App() {
 
   function startNewConversation() {
     abortActiveStream();
+    setNewTaskChatView(false);
     setMessages([welcomeMessage()]);
     setSessionId(null);
     setExpandedId(null);
@@ -1612,6 +1629,12 @@ export default function App() {
     setChatContext([]);
     setChatOpen(true);
     requestAnimationFrame(() => composerRef.current?.focus());
+  }
+
+  /** 关注任务 + → 在对话中展开：开启新对话并切到“创建新的监控任务”视角 */
+  function startNewTaskChat() {
+    startNewConversation();
+    setNewTaskChatView(true);
   }
 
   async function runCurrentTask() {
@@ -1878,13 +1901,18 @@ export default function App() {
         tasks={tasks}
         watchlists={watchlists}
         taskbarOpen={taskbarOpen}
-        onWorkspaceChange={setWorkspace}
+        onWorkspaceChange={(next) => {
+          setNewTaskChatView(false);
+          setWorkspace(next);
+        }}
         onToggleTaskbar={() => setTaskbarOpen((current) => !current)}
         onSelectToday={selectToday}
         onSelectTask={selectTask}
         onAddTaskContext={addTaskContext}
         onSelectWatchlist={(id) => void selectWatchlist(id)}
         onOpenWatchlistImport={() => setImportOpen(true)}
+        onNewTaskInChat={startNewTaskChat}
+        onManualCreateTask={() => setCreateTaskOpen(true)}
       />
 
       <main className="main">
@@ -2074,6 +2102,22 @@ export default function App() {
           providers={providers}
           onClose={() => setEditorTask(null)}
           onSaved={(task) => void onEditorSaved(task)}
+        />
+      ) : null}
+
+      {createTaskOpen ? (
+        <TaskCreateModal
+          providers={providers}
+          onClose={() => setCreateTaskOpen(false)}
+          onCreated={(task) => {
+            setCreateTaskOpen(false);
+            setNewTaskChatView(false);
+            setToast("任务已创建");
+            setSelection({ kind: "task", taskId: task.id });
+            setWorkspace("brief");
+            void loadBrief({ kind: "task", taskId: task.id });
+            void refreshAll();
+          }}
         />
       ) : null}
 

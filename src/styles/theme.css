@@ -243,12 +243,13 @@ body {
   flex: 0 0 22px;
   display: grid;
   place-items: center;
-  border-radius: 5px;
-  background: var(--accent);
-  color: #ffffff;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.4px;
+  color: var(--text-primary);
+}
+
+.ns-logo svg {
+  width: 22px;
+  height: 22px;
+  display: block;
 }
 
 .ns-brand-name {
@@ -415,6 +416,60 @@ body {
 .ns-section-add svg {
   width: 13px;
   height: 13px;
+}
+
+.ns-add-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.ns-add-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: transparent;
+}
+
+.ns-add-menu {
+  position: absolute;
+  top: 24px;
+  right: 0;
+  z-index: 41;
+  min-width: 168px;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  box-shadow: var(--shadow-md);
+}
+
+.ns-add-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ns-add-menu button:hover {
+  background: var(--bg-hover);
+}
+
+.ns-add-menu svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  color: var(--text-muted);
 }
 
 .ns-empty {
@@ -2794,6 +2849,105 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+
+/* ---------- 模型服务多供应商 ---------- */
+.llm-provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 640px;
+}
+
+.llm-provider-card {
+  padding: 14px 16px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.llm-provider-card.dragging {
+  opacity: 0.55;
+  border-color: var(--border-strong, var(--border-subtle));
+}
+
+.llm-provider-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.llm-provider-drag {
+  cursor: grab;
+  color: var(--text-muted);
+  font-size: 12px;
+  letter-spacing: -2px;
+  user-select: none;
+}
+
+.llm-provider-order {
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.llm-provider-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 2px 0;
+}
+
+.llm-provider-name::placeholder {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.llm-provider-name:focus {
+  outline: none;
+}
+
+.llm-provider-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.llm-provider-ops .nb-btn {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.llm-provider-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.llm-provider-empty {
+  margin: 0;
+  padding: 18px 16px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
 }
 
 .provider-grid {
