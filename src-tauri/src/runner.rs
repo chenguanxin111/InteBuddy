@@ -123,6 +123,29 @@ pub struct RunSummary {
     pub filtered: usize,
 }
 
+/// Round 2 补搜触发判定（纯函数，便于单测）：
+/// - 首轮审校降级或无可用有额信源时不触发；
+/// - 满足以下任一条件则触发补搜：
+///   1) 入选不足 6 条；
+///   2) 缺失 >= 2 个关注维度（即使已凑满 10 条，也应补搜空白维度做优胜劣汰）；
+///   3) 缺失 1 个关注维度且未满 10 条（或入选里社区源超过 2 席，可被一手维度替换）；
+///   4) 需要对社区二手线索向上溯源一手新闻。
+fn should_trigger_round2(
+    rerank_degraded: bool,
+    no_available_source: bool,
+    selected_len: usize,
+    missing_angles_len: usize,
+    community_count: usize,
+    needs_primary_trace: bool,
+) -> bool {
+    if rerank_degraded || no_available_source {
+        return false;
+    }
+    let has_angle_gap = missing_angles_len >= 2
+        || (missing_angles_len > 0 && (selected_len < 10 || community_count > 2));
+    selected_len < 6 || has_angle_gap || needs_primary_trace
+}
+
 /// 汇总本轮子查询在各信源上的分配路数，例如 "brightdata(2) / tavily(2) / rss(1)"
 fn format_query_source_counts(queries: &[SubQuery]) -> String {
     let mut order: Vec<String> = Vec::new();
@@ -140,7 +163,16 @@ fn format_query_source_counts(queries: &[SubQuery]) -> String {
         .join(" / ")
 }
 
+/// 任务已启用 arXiv 时，给通用搜索引擎（Tavily / Exa）排除学术论文库，确保各司其职
+const ACADEMIC_EXCLUDE_DOMAINS: &[&str] = &[
+    "arxiv.org",
+    "researchgate.net",
+    "mdpi.com",
+    "semanticscholar.org",
+];
+
 /// 并发执行一组子查询（带三级配额二次核对与用量落库）；返回抓回条目与每个源的 (成功, 失败) 计数
+#[allow(clippy::too_many_arguments)]
 async fn fetch_queries(
     db: &Mutex<Connection>,
     today: &str,
@@ -150,6 +182,7 @@ async fn fetch_queries(
     rss_feeds: &[rss::RssFeed],
     since: i64,
     limit: u32,
+    exclude_academic_for_web: bool,
 ) -> (Vec<NewItem>, HashMap<String, (usize, usize)>) {
     let mut fetched: Vec<NewItem> = Vec::new();
     let mut source_results: HashMap<String, (usize, usize)> = HashMap::new();
@@ -191,11 +224,22 @@ async fn fetch_queries(
         } else {
             sub.domains.clone()
         };
+        let exclude_domains = if exclude_academic_for_web
+            && matches!(source.as_str(), "tavily" | "exa")
+        {
+            ACADEMIC_EXCLUDE_DOMAINS
+                .iter()
+                .map(|d| (*d).to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let request = SearchRequest {
             query: sub.query.clone(),
             limit,
             since_secs: Some(since),
             domains,
+            exclude_domains,
             search_db: if pcfg.search_db.is_empty() {
                 None
             } else {
@@ -832,6 +876,7 @@ pub async fn run_task(
     plan.queries.retain(|q| !missing.contains(&q.provider_id));
 
     // Step 2 · 多源并发抓取：每路子查询独立容错与配额守门，单源全部失败才记入 missing
+    let exclude_academic_for_web = task.sources.iter().any(|s| s == "arxiv");
     let mut task_used: HashMap<String, u32> = HashMap::new();
     emit_progress(app, task_id, step::SEARCH, status::RUNNING, &format!("并发抓取 {} 路子查询", plan.queries.len()));
     let first_queries: Vec<String> = plan.queries.iter().map(|q| q.query.clone()).collect();
@@ -844,6 +889,7 @@ pub async fn run_task(
         &rss_feeds,
         since,
         task.max_per_source,
+        exclude_academic_for_web,
     )
     .await;
     for (source, (ok, fail)) in &source_results {
@@ -878,8 +924,8 @@ pub async fn run_task(
         let conn = db.lock().map_err(|e| e.to_string())?;
         filtered_count += mark_merged_duplicates(&conn, run_id, &merged_away);
     }
-    // 多源均衡配额：先按信源轮询保底，再按全局分数补齐到 20 条
-    let batch = select_balanced_batch(clustered.clone(), 20);
+    // 多源均衡配额：先按信源轮询保底，再按全局分数补齐到 24 条（为 10 条精选留足新闻池）
+    let batch = select_balanced_batch(clustered.clone(), 24);
     emit_progress(app, task_id, step::DEDUPE, status::DONE,
         &format!(
             "近重复归并 {} 条，{} 条均衡候选进入语义审校（聚类后共 {} 条）",
@@ -997,17 +1043,21 @@ pub async fn run_task(
     let has_primary_news_provider = reflect_available
         .iter()
         .any(|p| matches!(p.id.as_str(), "brightdata" | "google_news" | "tavily" | "exa"));
-    // 首轮入选社区源占比 > 50% 或一手/新闻条数为 0，且有一手新闻源仍有剩余配额时，触发向上溯源
+    // 首轮入选社区源占比 >= 50%（或 >= 3 席）或一手/新闻条数为 0，且有一手新闻源仍有剩余配额时，触发向上溯源
     let needs_primary_trace = !selected.is_empty()
         && has_primary_news_provider
-        && (community_count * 2 > selected.len() || primary_or_news_count == 0);
+        && (community_count * 2 >= selected.len()
+            || community_count >= 3
+            || primary_or_news_count == 0);
 
-    let need_round2 = !rerank_degraded
-        && !all_sources_failed
-        && !available.is_empty()
-        && (selected.len() < 5
-            || (!outcome.missing_angles.is_empty() && selected.len() < 8)
-            || needs_primary_trace);
+    let need_round2 = should_trigger_round2(
+        rerank_degraded,
+        all_sources_failed || available.is_empty(),
+        selected.len(),
+        outcome.missing_angles.len(),
+        community_count,
+        needs_primary_trace,
+    );
     if need_round2 {
         // 主审校已减负，不再生成追搜词；补搜统一由轻量的独立反思调用生成
         let missing_label = if !outcome.missing_angles.is_empty() {
@@ -1015,7 +1065,7 @@ pub async fn run_task(
         } else if needs_primary_trace {
             "社区线索向上溯源一手报道".to_string()
         } else {
-            "入选不足 5 条".to_string()
+            "入选不足 6 条".to_string()
         };
         emit_progress(app, task_id, step::REFLECT, status::RUNNING,
             &format!("首轮存在缺口（{missing_label}），正在反思补搜"));
@@ -1085,6 +1135,7 @@ pub async fn run_task(
                 &rss_feeds,
                 reflect_since,
                 task.max_per_source,
+                exclude_academic_for_web,
             )
             .await;
             // 抓回条数累加，避免汇报里出现"抓回 < 入选"的穿帮
@@ -1139,8 +1190,8 @@ pub async fn run_task(
                 }
                 combined.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
-                // 定稿审校：首轮已入选条目全部保底进入 batch2，剩余名额从新候选中均衡补齐（上限 16）
-                let remaining = 16usize.saturating_sub(first_kept.len());
+                // 定稿审校：首轮已入选条目全部保底进入 batch2，剩余名额从新候选中均衡补齐（上限 18）
+                let remaining = 18usize.saturating_sub(first_kept.len());
                 let mut batch2: Vec<crate::agent::Candidate> = first_kept.clone();
                 batch2.extend(select_balanced_batch(scored2, remaining));
                 batch2.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -1199,12 +1250,26 @@ pub async fn run_task(
     } else if available.is_empty() || all_sources_failed {
         emit_progress(app, task_id, step::REFLECT, status::WARN,
             "可用信源异常（未配置或全部抓取失败），已跳过缺口补搜");
+    } else if outcome.missing_angles.is_empty() {
+        emit_progress(
+            app,
+            task_id,
+            step::REFLECT,
+            status::DONE,
+            &format!("首轮覆盖充分（入选 {} 条，无缺失维度），无需缺口补搜", selected.len()),
+        );
     } else {
-        emit_progress(app, task_id, step::REFLECT, status::DONE,
+        emit_progress(
+            app,
+            task_id,
+            step::REFLECT,
+            status::DONE,
             &format!(
-                "首轮覆盖充分（入选 {} 条，无缺失维度与追搜意图），无需缺口补搜",
-                selected.len()
-            ));
+                "首轮已入选 {} 条（略缺维度：{}），无需补搜",
+                selected.len(),
+                outcome.missing_angles.join("、")
+            ),
+        );
     }
 
     // Step 5 · 撰稿前精准原文精读（最多 5 篇，失败静默回退原摘要）
@@ -1974,12 +2039,13 @@ fn score_item(
     extended_terms: &[String],
     prefs: &[crate::preferences::ActivePreference],
 ) -> (f64, serde_json::Value) {
+    // 权威度排序：行业一手新闻/订阅源 > 深度搜索 > 学术论文（留 2 席精选，不压新闻） > 社区讨论
     let authority = match item.source.as_str() {
-        "arxiv" => 1.0,
-        "rss" => 0.92,
-        "brightdata" => 0.91,
-        "google_news" => 0.90,
-        "tavily" | "exa" => 0.88,
+        "rss" => 0.94,
+        "brightdata" => 0.93,
+        "google_news" => 0.92,
+        "tavily" | "exa" => 0.90,
+        "arxiv" => 0.80,
         "zhihu_site" => 0.72,
         "zhihu_global" => 0.68,
         _ => 0.70,
@@ -2212,13 +2278,29 @@ fn select_balanced_batch(
     let source_count = sources.len().max(1);
     let quota_rounds = 3.min((max_total / source_count).max(1));
 
+    // 当非论文候选充足（>= 10 条）时，限制 arXiv 最多占 4 个审校候选席位（供终审挑出 2 篇前沿论文），
+    // 把绝大多数审校名额留给行业新闻与一手消息。
+    let non_arxiv_total: usize = groups
+        .iter()
+        .filter(|(source, _)| source.as_str() != "arxiv")
+        .map(|(_, list)| list.len())
+        .sum();
+    let arxiv_batch_cap: usize = if non_arxiv_total >= 10 { 4 } else { max_total };
+    let mut arxiv_picked = 0usize;
+
     let mut selected: Vec<crate::agent::Candidate> = Vec::new();
     'quota: for round in 0..quota_rounds {
         for source in &sources {
             if selected.len() >= max_total {
                 break 'quota;
             }
+            if source == "arxiv" && arxiv_picked >= arxiv_batch_cap {
+                continue;
+            }
             if let Some(candidate) = groups.get(source).and_then(|list| list.get(round)) {
+                if source == "arxiv" {
+                    arxiv_picked += 1;
+                }
                 selected.push(candidate.clone());
             }
         }
@@ -2240,6 +2322,12 @@ fn select_balanced_batch(
         for candidate in rest {
             if selected.len() >= max_total {
                 break;
+            }
+            if candidate.item.source == "arxiv" {
+                if arxiv_picked >= arxiv_batch_cap {
+                    continue;
+                }
+                arxiv_picked += 1;
             }
             selected.push(candidate);
         }
@@ -2983,5 +3071,20 @@ mod tests {
             "24h 内新鲜度应显著高于 6 天前旧闻"
         );
         assert!(news_score > stale_score);
+    }
+
+    #[test]
+    fn should_trigger_round2_covers_multi_angle_gaps_even_when_full() {
+        // 选满 10 条但缺失 3 个维度 -> 必须触发补搜
+        assert!(should_trigger_round2(false, false, 10, 3, 0, false));
+        // 选满 10 条且仅缺 1 个维度，社区占比受控（<=2）且无需溯源 -> 不必浪费补搜
+        assert!(!should_trigger_round2(false, false, 10, 1, 1, false));
+        // 选满 10 条且缺 1 个维度，但社区占 3 席 -> 触发补搜以一手内容替换社区席位
+        assert!(should_trigger_round2(false, false, 10, 1, 3, false));
+        // 选满 10 条无缺失维度但需要向上溯源 -> 触发补搜
+        assert!(should_trigger_round2(false, false, 10, 0, 5, true));
+        // 审校已降级或无可用源 -> 绝不触发
+        assert!(!should_trigger_round2(true, false, 3, 3, 4, true));
+        assert!(!should_trigger_round2(false, true, 3, 3, 4, true));
     }
 }

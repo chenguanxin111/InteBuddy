@@ -117,6 +117,7 @@ pub async fn probe_item(
             // 必须清空域名白名单与时间窗，避免日报配置把官网全过滤掉
             since_secs: None,
             domains: Vec::new(),
+            exclude_domains: Vec::new(),
             // 知乎全网显式走全库，不用 realtime
             search_db: Some("all".to_string()),
         };

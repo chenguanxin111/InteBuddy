@@ -215,14 +215,14 @@ where
 
 // ---------- Prompt ----------
 
-const RERANK_BATCH_PROMPT: &str = r#"你是 InteBuddy 的情报初审编辑。输入是任务背景和本批 6-10 条候选条目（JSON，含 id/title/snippet/source/author/publishedAt）。
-本步只负责快速初审：淘汰明显噪音与红线条目，选出本批最有价值的最多 6 条晋级终审，并标出信源层级与事件归组。不要输出 missingAngles 或 deepReadIds。
+const RERANK_BATCH_PROMPT: &str = r#"你是 InteBuddy 的情报初审编辑。输入是任务背景和本批 6-12 条候选条目（JSON，含 id/title/snippet/source/author/publishedAt）。
+本步只负责快速初审：淘汰明显噪音与红线条目，选出本批最有价值的最多 7 条晋级终审，并标出信源层级与事件归组。不要输出 missingAngles 或 deepReadIds。
 只输出 JSON：
 {"rejected":[{"id":123,"reason":"精简淘汰原因"}],"selected":[{"id":456,"eventGroup":"事件归组名","mergedIds":[789],"recommendReason":"一句中文推荐理由","sourceTier":"news"}]}
 
 规则：
-1. selected 按价值与相关性从高到低排序，最多 6 条；id 必须来自输入候选，禁止编造。
-2. 【一手优先、二手降权】优先保留一手发布、官方公告、论文原文与一线媒体首发；无新增事实的二手整合、盘点搬运或情绪帖默认淘汰或降权。
+1. selected 按价值与相关性从高到低排序，最多 7 条；id 必须来自输入候选，禁止编造。
+2. 【新闻与一手消息优先】优先保留一手发布、官方公告与一线媒体行业新闻；学术论文（paper）本批最多留 2 条，无新增事实的二手整合、盘点搬运或情绪帖默认淘汰或降权。
 3. 【同事件合并一手为主】本批内若多条报道同一事件，必须选一手源/一线新闻作主条目 id，社区转述放入 mergedIds 或淘汰。
 4. sourceTier 只能取 primary（一手发布）/ paper（论文原文）/ news（一线报道）/ community（社区观点）之一。
 5. rejected 仅用于明显噪音、跑题、广告或命中红线/【少推/避开】主题的条目，原因不超过 12 字；弱负偏好重大突破可豁免。
@@ -234,8 +234,10 @@ const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入�
 {"rejected":[{"id":123,"reason":"精简淘汰原因"}],"selected":[{"id":456,"eventGroup":"事件归组名","mergedIds":[789],"recommendReason":"一句给用户看的中文推荐理由","isExploration":false,"sourceTier":"news"}],"missingAngles":["缺失的关注维度"],"deepReadIds":[456]}
 
 规则：
-1. selected 按价值与相关性从高到低排序，最多 8 条；id 必须来自输入候选，禁止编造。
-2. 【一手优先、二手降权】优先保留一手发布、官方公告、论文原文与一线权威媒体首发；无新增事实的二手整合、盘点搬运或情绪讨论帖默认淘汰或降权（仅当社区帖提供了一手未披露的独特技术拆解或实测洞察时才保留）。当候选里具备足够的一手/论文/新闻条目（primary / paper / news）时，8 条 selected 中 community（社区观点）最多占 2 席，避免单一社区源刷屏。
+1. selected 按价值与相关性从高到低排序，目标 10 条左右（最多 10 条）；id 必须来自输入候选，禁止编造。
+2. 【新闻一手为主、论文与社区限额】行业新闻、官方发布、商业化与产品动态（primary / news）为简报绝对主力（当候选充足时建议占 6-8 席）：
+   - 学术论文（paper / arXiv）仅精选最具代表性的新技术突破，最多占 2 席（除非非论文候选不足）；
+   - 社区观点（community / 知乎）仅在提供独特技术拆解或一线洞察时保留，最多占 2 席（当非社区候选充足时）；无新增事实的二手整合、盘点搬运或情绪帖默认淘汰。
 3. 【同事件跨源合并强制一手为主】若多条候选报道同一件事，当同时命中一手新闻/官方 RSS/论文与知乎等社区转述时，必须选择一手源或一线新闻作为主条目 id，社区转述条目归入 mergedIds 或直接淘汰，严禁以二手社区帖为主条目去合并一手报道。mergedIds 不能是主条目自己，也不能是其他 selected 主条目。
 4. sourceTier：为每条 selected 标注信源层级，只能取以下四个值之一：
    - primary：一手发布（官方博客、官方公告、开源仓库发布、一手 RSS）
@@ -249,7 +251,7 @@ const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入�
 9. 严禁为 preferences 中标注【少推/避开】的主题、以及 blocks 中的主题保留或推荐条目；语义审校时若候选主要讨论这些主题，必须放入 rejected 并说明依据（如“命中少推主题：政策”）。标注【多推/偏好】的主题可优先保留。但第 11 条的弱负偏好重大事件豁免优先。
 10. 偏好、readingStyle 与 redlines 只用于提升信息密度、过滤低质噪音，绝不能借此收窄话题范围。
 11. 【反茧房豁免】若某条是该领域真正重大的行业突破、关键发布或高价值反共识观点，即使触及 preferences 中的弱负偏好（权重绝对值小于 0.15），也应豁免保留，不得仅以“命中少推”为由淘汰。
-12. 【破茧探索位】当输入允许探索位时，8 条入选里尽量保留 1 条高质量、跨子领域或不同立场的破茧延伸阅读，把 isExploration 设为 true，并在 recommendReason 中说明它的拓展视角价值（如“补充了对立观点”“提供了跨领域迁移视角”）。
+12. 【破茧探索位】当输入允许探索位时，10 条入选里尽量保留 1 条高质量、跨子领域或不同立场的破茧延伸阅读，把 isExploration 设为 true，并在 recommendReason 中说明它的拓展视角价值（如“补充了对立观点”“提供了跨领域迁移视角”）。
 13. missingAngles：对照输入 angles，指出哪些关注维度在候选中 0 命中或只有二手泛泛信息、缺乏一手实质内容；没有缺失就给空数组。
 14. deepReadIds：从本次 selected 主条目里点名最多 5 条"标题重要或涉及核心数据，但当前摘要偏短 / 截断 / 缺关键细节"的条目 id，供后续撰稿前抓原文精读；不要点名 arxiv 条目。
 15. 严禁编造日期、数字、链接；只输出 JSON，不要解释或代码块标记。"#;
@@ -262,10 +264,11 @@ const REFLECT_PROMPT: &str = r#"你是 InteBuddy 的检索策略反思器。某�
 1. 最多 3 条，providerId 必须来自输入可用源 id，query 不得为空。
 2. 新 query 要与首轮已用查询明显不同（换说法、换子主题、放宽限定），不要原样重复。
 3. 优先对准 missingAngles（缺失的关注维度）换维度或换源补搜；若首轮重要事件只命中知乎社区讨论或二手快讯、缺乏一手报道，必须优先向可用的 brightdata、google_news、tavily、exa 或 arxiv 定向追查该事件的官方发布、论文原文或一线媒体首发。
-4. 中文源用中文词，arXiv 用英文词；给 brightdata 与 google_news 的检索词保持 2-4 个核心短语，不要用长串逗号或 AND。
-5. 严禁为 blocks（屏蔽词）与 preferences 中【少推/避开】的主题生成任何检索词；也不要因为 userProfile 把跨领域任务掰偏。
-6. 参考 today 的当前日期设计时效表达，避免过时年份。
-7. 只输出 JSON，不要解释或代码块标记。"#;
+4. 【信源专长分工】学术论文/预印本补搜只分配给 arxiv；给 brightdata、google_news、tavily、exa 的补搜必须聚焦行业新闻、厂商官方公告、产品发布或商业化进展，严禁把 "arXiv" / "paper" 学术论文查询分配给 tavily 或 exa。
+5. 中文源用中文词，arXiv 用英文词；给 brightdata 与 google_news 的检索词保持 2-4 个核心短语，不要用长串逗号或 AND。
+6. 严禁为 blocks（屏蔽词）与 preferences 中【少推/避开】的主题生成任何检索词；也不要因为 userProfile 把跨领域任务掰偏。
+7. 参考 today 的当前日期设计时效表达，避免过时年份。
+8. 只输出 JSON，不要解释或代码块标记。"#;
 
 // ---------- JSON 容错解析 ----------
 
@@ -315,6 +318,10 @@ pub fn parse_reflection(content: &str) -> Result<ReflectionPlan, String> {
 // ---------- 校验与组装 ----------
 
 const MERGED_REASON: &str = "已合并至同事件主条目";
+/// 每期简报目标入选上限（新闻一手为主，论文与社区各限 2 席）
+pub const MAX_SELECTED: usize = 10;
+const MAX_PAPER_SLOTS: usize = 2;
+const MAX_COMMUNITY_SLOTS: usize = 2;
 
 /// 按信源自动兜底映射 sourceTier，兼容规则降级与历史简报
 pub fn default_source_tier(source: &str) -> &'static str {
@@ -371,8 +378,8 @@ pub fn validate_decision(
         }
         selected_raw.push(item);
     }
-    // 代码层强制限制入选最多 8 条（在校验 mergedIds 前截断，避免被截掉的主条目带出合并项）
-    selected_raw.truncate(8);
+    // 代码层强制限制入选最多 10 条（在校验 mergedIds 前截断，避免被截掉的主条目带出合并项）
+    selected_raw.truncate(MAX_SELECTED);
     let selected_main_ids: HashSet<i64> = selected_raw.iter().map(|i| i.id).collect();
 
     // 2) 淘汰假 id 过滤 + 与入选互斥
@@ -524,10 +531,10 @@ pub fn validate_decision(
 }
 
 /// 规则降级排序：保留原有 score 排序 + 探索位逻辑，供模型故障时使用。
-/// 当非社区候选充足（>= 4 条）时，限制社区源（zhihu_site / zhihu_global）最多占 2 席，
-/// 避免降级时社区二手讨论占据简报主体。
+/// 每期目标最多 10 条；当新闻/一手候选充足时，学术论文（paper）与社区观点（community）各最多占 2 席，
+/// 避免降级时论文或社区二手讨论挤占行业新闻主体。
 pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool) -> Vec<Candidate> {
-    let total_keep = 8.min(candidates.len());
+    let total_keep = MAX_SELECTED.min(candidates.len());
     let keep_count = if exploration_enabled && candidates.len() > 3 {
         total_keep.saturating_sub(1)
     } else {
@@ -538,27 +545,38 @@ pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool)
         .iter()
         .filter(|c| default_source_tier(&c.item.source) != "community")
         .count();
+    let non_paper_total = candidates
+        .iter()
+        .filter(|c| default_source_tier(&c.item.source) != "paper")
+        .count();
     let cap_community = non_community_total >= 4;
+    let cap_paper = non_paper_total >= 4;
 
     let mut picked: Vec<Candidate> = Vec::with_capacity(total_keep);
     let mut picked_ids: HashSet<i64> = HashSet::new();
     let mut community_count = 0usize;
+    let mut paper_count = 0usize;
 
     for c in candidates {
         if picked.len() >= keep_count {
             break;
         }
-        let is_comm = default_source_tier(&c.item.source) == "community";
-        if cap_community && is_comm && community_count >= 2 {
+        let tier = default_source_tier(&c.item.source);
+        if cap_community && tier == "community" && community_count >= MAX_COMMUNITY_SLOTS {
             continue;
         }
-        if is_comm {
+        if cap_paper && tier == "paper" && paper_count >= MAX_PAPER_SLOTS {
+            continue;
+        }
+        if tier == "community" {
             community_count += 1;
+        } else if tier == "paper" {
+            paper_count += 1;
         }
         picked_ids.insert(c.id);
         picked.push(c.clone());
     }
-    // 兜底：若受社区限制后仍未填满 keep_count，再补回剩余高分项
+    // 兜底：若受论文/社区限额后仍未填满 keep_count，再补回剩余高分项
     if picked.len() < keep_count {
         for c in candidates {
             if picked.len() >= keep_count {
@@ -572,12 +590,18 @@ pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool)
 
     if exploration_enabled && candidates.len() > picked.len() && picked.len() < total_keep {
         let mut explore: Option<Candidate> = None;
-        for c in candidates {
-            if picked_ids.contains(&c.id) {
-                continue;
+        let can_pick_explore = |c: &Candidate, comm_cnt: usize, pap_cnt: usize| -> bool {
+            let tier = default_source_tier(&c.item.source);
+            if cap_community && tier == "community" && comm_cnt >= MAX_COMMUNITY_SLOTS {
+                return false;
             }
-            let is_comm = default_source_tier(&c.item.source) == "community";
-            if cap_community && is_comm && community_count >= 2 {
+            if cap_paper && tier == "paper" && pap_cnt >= MAX_PAPER_SLOTS {
+                return false;
+            }
+            true
+        };
+        for c in candidates {
+            if picked_ids.contains(&c.id) || !can_pick_explore(c, community_count, paper_count) {
                 continue;
             }
             let title_hits = c.detail.get("titleHits").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -591,11 +615,7 @@ pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool)
         }
         if explore.is_none() {
             for c in candidates {
-                if picked_ids.contains(&c.id) {
-                    continue;
-                }
-                let is_comm = default_source_tier(&c.item.source) == "community";
-                if cap_community && is_comm && community_count >= 2 {
+                if picked_ids.contains(&c.id) || !can_pick_explore(c, community_count, paper_count) {
                     continue;
                 }
                 let mut e = c.clone();
@@ -739,7 +759,7 @@ fn build_stage_a_fallback_outcome(
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let mut selected = sorted.into_iter().take(8).collect::<Vec<_>>();
+    let mut selected = rule_based_selection(&sorted, exploration_enabled);
     for c in &mut selected {
         if c.detail
             .get("sourceTier")
@@ -748,19 +768,6 @@ fn build_stage_a_fallback_outcome(
             .unwrap_or(true)
         {
             c.detail["sourceTier"] = json!(default_source_tier(&c.item.source));
-        }
-    }
-    if exploration_enabled && selected.len() > 3 {
-        if let Some(last) = selected.last_mut() {
-            let title_hits = last
-                .detail
-                .get("titleHits")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            if title_hits == 0 {
-                last.detail["exploration"] = json!(true);
-                last.detail["isExploration"] = json!(true);
-            }
         }
     }
     let selected_ids: HashSet<i64> = selected.iter().map(|c| c.id).collect();
@@ -874,20 +881,20 @@ pub async fn rerank_candidates(
                             "语义初审{label}校验未通过，该批局部回退规则前 5：{reason}"
                         ));
                         batch_errors.push(format!("{label}:{reason}"));
-                        finalists.extend(rule_based_selection(batch, false).into_iter().take(5));
+                        finalists.extend(rule_based_selection(batch, false).into_iter().take(6));
                     } else {
                         ok_batches += 1;
-                        out.selected.truncate(6);
+                        out.selected.truncate(7);
                         finalists.extend(out.selected);
                         stage_a_filtered.extend(out.filtered);
                     }
                 }
                 Err(e) => {
                     crate::logging::warn(&format!(
-                        "语义初审{label}失败，该批局部回退规则前 5：{e}"
+                        "语义初审{label}失败，该批局部回退规则前 6：{e}"
                     ));
                     batch_errors.push(format!("{label}:{e}"));
-                    finalists.extend(rule_based_selection(batch, false).into_iter().take(5));
+                    finalists.extend(rule_based_selection(batch, false).into_iter().take(6));
                 }
             }
         }
@@ -1477,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_caps_selected_at_eight_and_exploration_at_one() {
+    fn validate_caps_selected_at_ten_and_exploration_at_one() {
         let candidates: Vec<Candidate> = (1..=12).map(sample_candidate).collect();
         // 12 条全部入选且全部标探索位
         let sel: Vec<String> = (1..=12)
@@ -1486,7 +1493,7 @@ mod tests {
         let raw = format!(r#"{{"rejected":[],"selected":[{}]}}"#, sel.join(","));
         let d = parse_decision(&raw).unwrap();
         let out = validate_decision(d, &candidates, true, &[]);
-        assert_eq!(out.selected.len(), 8, "selected 最多 8 条");
+        assert_eq!(out.selected.len(), 10, "selected 最多 10 条");
         let exploration_count = out
             .selected
             .iter()
@@ -1580,21 +1587,28 @@ mod tests {
     }
 
     #[test]
-    fn default_source_tier_maps_brightdata_to_news_and_rule_selection_caps_community() {
+    fn default_source_tier_maps_brightdata_to_news_and_rule_selection_caps_community_and_paper() {
         assert_eq!(default_source_tier("brightdata"), "news");
 
-        // 构造 5 条高分知乎社区 + 5 条一手/新闻候选，验证降级规则排序将社区控制在 <= 2 席
+        // 构造 4 条高分知乎社区 + 4 条高分 arXiv 论文 + 6 条一手/新闻候选，
+        // 验证降级规则排序将社区与论文各自控制在 <= 2 席，共选出 10 条
         let mut candidates = Vec::new();
-        for i in 1..=5 {
+        for i in 1..=4 {
             let mut c = sample_candidate(i);
             c.item.source = "zhihu_global".to_string();
-            c.score = 0.95 - (i as f64) * 0.01;
+            c.score = 0.96 - (i as f64) * 0.01;
             candidates.push(c);
         }
-        for i in 6..=10 {
+        for i in 5..=8 {
+            let mut c = sample_candidate(i);
+            c.item.source = "arxiv".to_string();
+            c.score = 0.91 - ((i - 4) as f64) * 0.01;
+            candidates.push(c);
+        }
+        for i in 9..=14 {
             let mut c = sample_candidate(i);
             c.item.source = if i % 2 == 0 { "brightdata" } else { "rss" }.to_string();
-            c.score = 0.80 - ((i - 5) as f64) * 0.01;
+            c.score = 0.85 - ((i - 8) as f64) * 0.01;
             candidates.push(c);
         }
 
@@ -1603,10 +1617,12 @@ mod tests {
             .iter()
             .filter(|c| default_source_tier(&c.item.source) == "community")
             .count();
-        assert!(
-            comm_count <= 2,
-            "非社区候选 >= 4 时，降级规则排序社区占比不得超过 2 席，实际为 {comm_count}"
-        );
-        assert_eq!(picked.len(), 7.min(candidates.len()).max(7));
+        let paper_count = picked
+            .iter()
+            .filter(|c| default_source_tier(&c.item.source) == "paper")
+            .count();
+        assert!(comm_count <= 2, "社区占比不得超过 2 席，实际为 {comm_count}");
+        assert!(paper_count <= 2, "论文占比不得超过 2 席，实际为 {paper_count}");
+        assert_eq!(picked.len(), 10, "候选充足时应选满 10 条");
     }
 }

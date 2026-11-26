@@ -1166,9 +1166,19 @@ pub async fn json_completion_stream(
         }
         Ok(Ok(text)) => Ok(text),
         Ok(Err(StreamFailure::Unsupported(reason))) => {
-            crate::logging::warn(&format!(
-                "流式 JSON 请求不被支持（{reason}），回退非流式调用"
-            ));
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("security_audit")
+                || lower.contains("security_error")
+                || reason.contains("违规")
+            {
+                crate::logging::warn(&format!(
+                    "流式 JSON 请求触发网关安全审核拦截（{reason}），自动回退非流式重试"
+                ));
+            } else {
+                crate::logging::warn(&format!(
+                    "流式 JSON 请求不被支持（{reason}），回退非流式调用"
+                ));
+            }
             let mut fallback_body = body.clone();
             if let Some(object) = fallback_body.as_object_mut() {
                 object.remove("stream");

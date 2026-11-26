@@ -105,6 +105,8 @@ pub struct SearchRequest {
     pub limit: u32,
     pub since_secs: Option<i64>,
     pub domains: Vec<String>,
+    /// 排除域名列表（如任务已勾选 arXiv 时，避免 Tavily/Exa 越界搜回大量论文页）
+    pub exclude_domains: Vec<String>,
     pub search_db: Option<String>,
 }
 
@@ -578,13 +580,22 @@ pub async fn search(
                 req.limit,
                 req.since_secs,
                 &req.domains,
+                &req.exclude_domains,
                 &cfg.api_key,
                 &cfg.search_depth,
             )
             .await
         }
         "exa" => {
-            exa::search(&req.query, req.limit, req.since_secs, &req.domains, &cfg.api_key).await
+            exa::search(
+                &req.query,
+                req.limit,
+                req.since_secs,
+                &req.domains,
+                &req.exclude_domains,
+                &cfg.api_key,
+            )
+            .await
         }
         other => Err(format!("未知情报源 {other}")),
     }

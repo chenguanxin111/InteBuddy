@@ -114,7 +114,13 @@ const PLANNER_PROMPT: &str = r#"你是 InteBuddy 的情报检索规划器。输�
 5. providerId 必须来自输入 providers 的 id，禁止编造未提供的情报源，且尽量覆盖所有可用源。
 6. 给 arxiv 的 query 只能使用英文检索词或英文短语（arXiv 是英文学术库），中文词不会被命中；可用逗号或 OR 分隔多个英文短语。
 7. 中文源（zhihu_site / zhihu_global）用中文检索词；brightdata、google_news、tavily、exa 均支持中英文，但给 brightdata 与 google_news 的检索词必须保持 2 到 4 个核心短语（空格分隔，不要用冗长逗号串、长串 AND/OR 或复杂语法）；rss 用简短关键词。
-8. 严格参考输入中的 providerBudgets（各源建议路数 targetQueries、硬上限 maxQueries 与角色 role）：主力搜索源（brightdata / tavily / exa / google_news）之间应均衡分工、跨源互补（一手快讯源追最新事实、深度搜索与 RSS 追原文分析、社区源仅做观点补充），不要把全部路数堆到单一信源上，也不要超出任何源的 maxQueries。
+8. 【信源专长各司其职】严格参考输入中的 providerBudgets（各源建议路数 targetQueries、硬上限 maxQueries 与角色 role），按各源专长分工互补，绝不越界乱配：
+   - arxiv：唯一专攻英文学术论文与预印本（算法架构、端到端模型、学术基准）；
+   - brightdata / google_news：专攻一手实时行业新闻、商业化落地、车展/发布会、财报与融资动态；
+   - tavily / exa：专攻行业深度报道、厂商官网公告、工程架构分析与供应链调研——严禁把学术论文/预印本检索词（如 arXiv、paper）或 arxiv.org 等论文库域名分配给 tavily / exa / brightdata / google_news；
+   - rss：一手垂直媒体与官方工程博客；
+   - zhihu_site / zhihu_global：中文社区实战拆解与行业观点补充（严控占席）。
+   不要把全部路数堆到单一信源上，也不要超出任何源的 maxQueries。
 9. domains 只有在 provider 的 supportsDomainFilter 为 true 时才有意义，否则留空数组；不要编造域名。
 10. 每组 query 都不能为空字符串。
 11. rationale 和每条 reason 用简短中文说明，方便用户看懂 Agent 为什么这么搜。
@@ -257,14 +263,18 @@ pub fn normalize_plan(
             }
         }
 
-        // 域名护栏：避免模型编造域名把搜索结果打成 0 条。
+        // 域名护栏：避免模型编造域名把搜索结果打成 0 条，并阻止通用新闻/搜索源越界去搜学术论文库。
         // zhihu_global 一律清空，执行时只用用户在设置里配置的 domains。
+        let has_arxiv_available = allowed.contains("arxiv");
         if query.provider_id == "zhihu_global" {
             query.domains.clear();
         } else if matches!(query.provider_id.as_str(), "tavily" | "exa" | "brightdata") {
             let mut cleaned: Vec<String> = Vec::new();
             for domain in query.domains.drain(..) {
                 let domain = domain.trim().to_lowercase();
+                if has_arxiv_available && is_academic_repo_domain(&domain) {
+                    continue;
+                }
                 if is_valid_domain(&domain) && !cleaned.contains(&domain) {
                     cleaned.push(domain);
                 }
@@ -336,6 +346,22 @@ pub fn normalize_plan(
         rationale: plan.rationale,
         queries,
     }
+}
+
+/// 学术论文预印本/文献库域名：当任务启用了 arXiv 时，禁止通用搜索引擎越界限定这些域名
+fn is_academic_repo_domain(domain: &str) -> bool {
+    const ACADEMIC_REPOS: &[&str] = &[
+        "arxiv.org",
+        "researchgate.net",
+        "mdpi.com",
+        "semanticscholar.org",
+        "springer.com",
+        "ieeexplore.ieee.org",
+        "sciencedirect.com",
+    ];
+    ACADEMIC_REPOS
+        .iter()
+        .any(|repo| domain == *repo || domain.ends_with(&format!(".{repo}")))
 }
 
 /// 基本域名格式校验：非空、不含空白、不含协议头、不含路径与查询串、
@@ -694,6 +720,10 @@ pub fn rebalance_plan_queries(
     for mut q in overflow {
         if kept.len() >= 6 || candidate_order.is_empty() {
             break;
+        }
+        // 信源专长隔离：超出配额的 arXiv 学术论文查询不重分配给通用新闻/搜索源，避免 Tavily 越界搜论文
+        if q.provider_id == "arxiv" {
+            continue;
         }
         let n = candidate_order.len();
         let mut reassigned = false;
@@ -1335,5 +1365,36 @@ mod tests {
         assert_eq!(count_of("arxiv"), 0, "绝不把纯中文查询重分配给 arxiv");
         let zhihu_q = balanced.iter().find(|q| q.provider_id == "zhihu_global").unwrap();
         assert!(zhihu_q.domains.is_empty(), "重分配到 zhihu_global 时必须清空 domains");
+    }
+
+    #[test]
+    fn specialty_guard_strips_arxiv_domains_from_tavily_and_drops_arxiv_overflow() {
+        let available = vec![
+            make_provider("tavily", &["zh", "en"], true),
+            make_provider("arxiv", &["en"], false),
+        ];
+        let raw = r#"{"rationale":"测试专长隔离","queries":[
+            {"providerId":"tavily","query":"Robotaxi 商业化","domains":["arxiv.org","researchgate.net","reuters.com"]},
+            {"providerId":"arxiv","query":"end-to-end autonomous driving"},
+            {"providerId":"arxiv","query":"world model autonomous driving"}
+        ]}"#;
+        let normalized = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &available);
+        assert_eq!(
+            normalized.queries[0].domains,
+            vec!["reuters.com"],
+            "启用 arXiv 时应从 tavily 的 domains 中剔除学术论文库域名"
+        );
+
+        let budgets = compute_provider_budgets(&available, &HashMap::new(), 6);
+        let balanced = rebalance_plan_queries(normalized.queries, &available, &budgets);
+        assert_eq!(
+            balanced.iter().filter(|q| q.provider_id == "arxiv").count(),
+            1
+        );
+        assert_eq!(
+            balanced.iter().filter(|q| q.provider_id == "tavily").count(),
+            1,
+            "溢出的 arXiv 论文查询不得被重分配给 tavily"
+        );
     }
 }

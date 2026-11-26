@@ -1221,6 +1221,7 @@ async fn tool_search_intel(db: &Arc<Mutex<Connection>>, args: &Value) -> Result<
             since_secs,
             // 清空日报专用域名白名单，避免即时检索被任务配置的域名限制
             domains: Vec::new(),
+            exclude_domains: Vec::new(),
             // 知乎全网默认全库检索
             search_db: if source == "zhihu_global" {
                 Some("all".to_string())

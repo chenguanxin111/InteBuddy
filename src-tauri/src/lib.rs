@@ -2612,6 +2612,7 @@ async fn test_provider(
         limit: 3,
         since_secs: None,
         domains: cfg.domains.clone(),
+        exclude_domains: Vec::new(),
         search_db: if cfg.search_db.is_empty() {
             None
         } else {

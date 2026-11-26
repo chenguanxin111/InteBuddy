@@ -9,11 +9,20 @@ use crate::tools::web_fetch::strip_html;
 
 const ENDPOINT: &str = "https://api.tavily.com/search";
 
+/// 默认排除的低质聚合页与招聘站域名，避免污染行业情报结果
+const DEFAULT_EXCLUDE_DOMAINS: &[&str] = &[
+    "tavily.com",
+    "jobleads.com",
+    "indeed.com",
+    "glassdoor.com",
+];
+
 pub async fn search(
     query: &str,
     limit: u32,
     since_secs: Option<i64>,
     domains: &[String],
+    exclude_domains: &[String],
     api_key: &str,
     search_depth: &str,
 ) -> Result<Vec<NewItem>, String> {
@@ -24,7 +33,7 @@ pub async fn search(
         return Err("Tavily 检索词为空".to_string());
     }
 
-    let body = build_body(query, limit, since_secs, domains, search_depth);
+    let body = build_body(query, limit, since_secs, domains, exclude_domains, search_depth);
 
     let client = reqwest::Client::builder()
         .user_agent("InteBuddy/0.1 (local personal agent)")
@@ -71,6 +80,7 @@ fn build_body(
     limit: u32,
     since_secs: Option<i64>,
     domains: &[String],
+    exclude_domains: &[String],
     search_depth: &str,
 ) -> Value {
     build_body_at(
@@ -78,6 +88,7 @@ fn build_body(
         limit,
         since_secs,
         domains,
+        exclude_domains,
         search_depth,
         chrono::Utc::now().timestamp(),
     )
@@ -88,6 +99,7 @@ fn build_body_at(
     limit: u32,
     since_secs: Option<i64>,
     domains: &[String],
+    exclude_domains: &[String],
     search_depth: &str,
     now_secs: i64,
 ) -> Value {
@@ -99,11 +111,11 @@ fn build_body_at(
     });
 
     if let Some(since) = since_secs {
-        // 短时间窗（<= 7 天）自动启用 Tavily news 模式 + days，提升一线新闻时效与发布时间稳定度；
-        // 超过 7 天沿用普通检索 + start_date 覆盖长周期资料。
+        // 14 天以内启用 Tavily news 模式 + days（兼容 Round 2 放宽 2 倍时间窗），
+        // 保证返回一线行业新闻而非招聘页/PDF；超过 14 天沿用普通检索 + start_date。
         let diff_secs = (now_secs - since).max(0);
         let window_days = ((diff_secs + 86_399) / 86_400).max(1);
-        if window_days <= 7 {
+        if window_days <= 14 {
             body["topic"] = serde_json::json!("news");
             body["days"] = serde_json::json!(window_days);
         } else if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(since, 0) {
@@ -112,6 +124,28 @@ fn build_body_at(
     }
     if !domains.is_empty() {
         body["include_domains"] = serde_json::json!(domains);
+    }
+
+    // 合并默认噪音排除域名与调用方排除域名（若用户显式放进 domains 白名单则不排除）
+    let mut merged_exclude: Vec<String> = Vec::new();
+    for raw in DEFAULT_EXCLUDE_DOMAINS
+        .iter()
+        .copied()
+        .chain(exclude_domains.iter().map(String::as_str))
+    {
+        let d = raw.trim().to_ascii_lowercase();
+        if d.is_empty() {
+            continue;
+        }
+        let in_whitelist = domains
+            .iter()
+            .any(|w| w.trim().eq_ignore_ascii_case(&d));
+        if !in_whitelist && !merged_exclude.contains(&d) {
+            merged_exclude.push(d);
+        }
+    }
+    if !merged_exclude.is_empty() {
+        body["exclude_domains"] = serde_json::json!(merged_exclude);
     }
     body
 }
@@ -130,6 +164,10 @@ fn to_item(raw: &Value) -> Option<NewItem> {
         .trim()
         .to_string();
     if title.is_empty() || url.is_empty() {
+        return None;
+    }
+    // 防御性过滤 Tavily 自身知识卡片页
+    if url.to_ascii_lowercase().contains("tavily.com/knowledge/") {
         return None;
     }
 
@@ -190,16 +228,25 @@ mod tests {
         let body = build_body_at(
             "AI",
             10,
-            Some(now - 3 * 86_400),
+            Some(now - 10 * 86_400),
             &["example.com".to_string()],
+            &["arxiv.org".to_string()],
             "advanced",
             now,
         );
         assert_eq!(body["topic"], "news");
-        assert_eq!(body["days"], 3);
+        assert_eq!(body["days"], 10);
         assert!(body.get("start_date").is_none(), "短窗 news 模式使用 days，不混用 start_date");
         assert_eq!(body["include_domains"][0], "example.com");
         assert_eq!(body["search_depth"], "advanced");
+        let excludes: Vec<&str> = body["exclude_domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(excludes.contains(&"tavily.com"));
+        assert!(excludes.contains(&"arxiv.org"));
     }
 
     #[test]
@@ -210,6 +257,7 @@ mod tests {
             10,
             Some(1_700_000_000),
             &["example.com".to_string()],
+            &[],
             "advanced",
             now,
         );

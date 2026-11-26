@@ -14,6 +14,7 @@ pub async fn search(
     limit: u32,
     since_secs: Option<i64>,
     domains: &[String],
+    exclude_domains: &[String],
     api_key: &str,
 ) -> Result<Vec<NewItem>, String> {
     if api_key.trim().is_empty() {
@@ -37,6 +38,14 @@ pub async fn search(
     }
     if !domains.is_empty() {
         body["includeDomains"] = serde_json::json!(domains);
+    }
+    let clean_exclude: Vec<String> = exclude_domains
+        .iter()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty() && !domains.iter().any(|w| w.trim().eq_ignore_ascii_case(d)))
+        .collect();
+    if !clean_exclude.is_empty() {
+        body["excludeDomains"] = serde_json::json!(clean_exclude);
     }
 
     let client = reqwest::Client::builder()

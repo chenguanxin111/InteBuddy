@@ -1,42 +1,22 @@
-// arXiv 适配器：检索、解析 Atom、规范化字段
+// arXiv 适配器：检索、事件流解析 Atom、规范化字段
 // 内置零密钥源；只接受英文检索词。
 
-use serde::Deserialize;
+use quick_xml::events::Event;
+use quick_xml::Reader;
 
 use super::{fingerprint, is_recent, normalize_url};
 use crate::items::NewItem;
 
 const API: &str = "https://export.arxiv.org/api/query";
 
-#[derive(Debug, Deserialize)]
-struct Feed {
-    #[serde(rename = "entry", default)]
-    entries: Vec<Entry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Entry {
+#[derive(Debug, Default)]
+struct RawEntry {
     id: String,
     title: String,
     summary: String,
     published: String,
-    #[serde(default)]
-    author: Vec<Author>,
-    #[serde(default)]
-    link: Vec<Link>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Author {
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct Link {
-    #[serde(rename = "@href")]
-    href: String,
-    #[serde(rename = "@rel", default)]
-    rel: String,
+    authors: Vec<String>,
+    links: Vec<(String, String)>, // (rel, href)
 }
 
 /// 组装 arXiv 的 search_query：已经是字段语法（all:/ti:/abs: 等）就直接用，
@@ -76,6 +56,135 @@ pub fn build_query(keywords: &[String]) -> Option<String> {
     }
 }
 
+/// 使用事件流解析 arXiv Atom XML：
+/// 避免 quick-xml serde 反序列化在 `<link>` 被 `<arxiv:doi>` / `<arxiv:comment>` 隔开时报 `duplicate field 'link'`。
+pub fn parse_atom_entries(xml: &str) -> Result<Vec<NewItem>, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut entries: Vec<RawEntry> = Vec::new();
+    let mut current: Option<RawEntry> = None;
+    let mut in_author = false;
+    let mut active_tag = String::new();
+    let mut text_buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = local_name(e.name().as_ref());
+                if local == "entry" {
+                    current = Some(RawEntry::default());
+                    in_author = false;
+                    active_tag.clear();
+                    text_buf.clear();
+                } else if let Some(entry) = current.as_mut() {
+                    if local == "author" {
+                        in_author = true;
+                    } else if local == "link" {
+                        if let Some(pair) = extract_link_attrs(&e) {
+                            entry.links.push(pair);
+                        }
+                    } else if matches!(
+                        local.as_str(),
+                        "id" | "title" | "summary" | "published" | "name"
+                    ) {
+                        active_tag = local;
+                        text_buf.clear();
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if let Some(entry) = current.as_mut() {
+                    if local_name(e.name().as_ref()) == "link" {
+                        if let Some(pair) = extract_link_attrs(&e) {
+                            entry.links.push(pair);
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if current.is_some() && !active_tag.is_empty() {
+                    if let Ok(decoded) = e.unescape() {
+                        text_buf.push_str(&decoded);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if current.is_some() && !active_tag.is_empty() {
+                    text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = local_name(e.name().as_ref());
+                if local == "entry" {
+                    if let Some(entry) = current.take() {
+                        entries.push(entry);
+                    }
+                    in_author = false;
+                    active_tag.clear();
+                    text_buf.clear();
+                } else if let Some(entry) = current.as_mut() {
+                    if local == "author" {
+                        in_author = false;
+                    } else if local == active_tag {
+                        let value = std::mem::take(&mut text_buf);
+                        match local.as_str() {
+                            "id" if !in_author => entry.id = value,
+                            "title" if !in_author => entry.title = value,
+                            "summary" if !in_author => entry.summary = value,
+                            "published" if !in_author => entry.published = value,
+                            "name" if in_author => {
+                                let name = collapse(&value);
+                                if !name.is_empty() {
+                                    entry.authors.push(name);
+                                }
+                            }
+                            _ => {}
+                        }
+                        active_tag.clear();
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("解析 Atom 失败: {e}")),
+            _ => {}
+        }
+    }
+
+    Ok(entries
+        .into_iter()
+        .filter(|e| !e.title.trim().is_empty())
+        .map(to_item)
+        .collect())
+}
+
+fn local_name(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    text.rsplit(':').next().unwrap_or(&text).to_ascii_lowercase()
+}
+
+fn extract_link_attrs(e: &quick_xml::events::BytesStart<'_>) -> Option<(String, String)> {
+    let mut href = String::new();
+    let mut rel = String::new();
+    for attr in e.attributes().flatten() {
+        let key = local_name(attr.key.as_ref());
+        let val = attr
+            .unescape_value()
+            .map(|v| v.into_owned())
+            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+        match key.as_str() {
+            "href" => href = val.trim().to_string(),
+            "rel" => rel = val.trim().to_ascii_lowercase(),
+            _ => {}
+        }
+    }
+    if href.is_empty() {
+        None
+    } else {
+        Some((rel, href))
+    }
+}
+
 pub async fn search(
     query: &str,
     limit: u32,
@@ -110,29 +219,28 @@ pub async fn search(
     }
 
     let xml = res.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
-    let feed: Feed = quick_xml::de::from_str(&xml).map_err(|e| format!("解析 Atom 失败: {e}"))?;
-
-    let mut items: Vec<NewItem> = feed.entries.into_iter().map(to_item).collect();
+    let mut items = parse_atom_entries(&xml)?;
     if let Some(since) = since_secs {
         items.retain(|item| is_recent(&item.published_at, since));
     }
     Ok(items)
 }
 
-fn to_item(entry: Entry) -> NewItem {
+fn to_item(entry: RawEntry) -> NewItem {
     let title = collapse(&entry.title);
     let url = entry
-        .link
+        .links
         .iter()
-        .find(|l| l.rel == "alternate")
-        .map(|l| l.href.clone())
-        .unwrap_or_else(|| entry.id.clone());
+        .find(|(rel, _)| rel == "alternate")
+        .or_else(|| entry.links.first())
+        .map(|(_, href)| href.clone())
+        .unwrap_or_else(|| entry.id.trim().to_string());
 
-    let author = if entry.author.is_empty() {
+    let author = if entry.authors.is_empty() {
         String::new()
     } else {
-        let names: Vec<String> = entry.author.iter().take(3).map(|a| collapse(&a.name)).collect();
-        if entry.author.len() > 3 {
+        let names: Vec<String> = entry.authors.iter().take(3).cloned().collect();
+        if entry.authors.len() > 3 {
             format!("{} 等", names.join("、"))
         } else {
             names.join("、")
@@ -144,13 +252,13 @@ fn to_item(entry: Entry) -> NewItem {
 
     NewItem {
         source: "arxiv".to_string(),
-        external_id: extract_id(&entry.id),
+        external_id: extract_id(entry.id.trim()),
         title_fp: fingerprint(&title),
         url_norm: normalize_url(&url),
         title,
         url,
         author,
-        published_at: entry.published,
+        published_at: entry.published.trim().to_string(),
         snippet,
     }
 }
@@ -223,6 +331,34 @@ mod tests {
         let keywords: Vec<String> = (1..=7).map(|index| format!("term{index}")).collect();
         let query = build_query(&keywords).unwrap();
         assert_eq!(query.matches("all:").count(), 5);
+    }
+
+    #[test]
+    fn parse_atom_handles_interleaved_links_without_duplicate_field_error() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <link href="http://arxiv.org/api/query" rel="self" type="application/atom+xml"/>
+  <entry>
+    <id>http://arxiv.org/abs/2611.30438v1</id>
+    <published>2026-11-25T10:00:00Z</published>
+    <title>ROSE-Drive: Runtime Orchestration
+      for Autonomous Driving</title>
+    <summary>We propose a runtime orchestration framework for end-to-end autonomous driving.</summary>
+    <author><name>Alice Zhang</name></author>
+    <arxiv:comment>12 pages, 6 figures</arxiv:comment>
+    <link href="http://arxiv.org/abs/2611.30438v1" rel="alternate" type="text/html"/>
+    <arxiv:doi>10.1000/test</arxiv:doi>
+    <link title="pdf" href="http://arxiv.org/pdf/2611.30438v1" rel="related" type="application/pdf"/>
+    <author><name>Bob Li</name></author>
+  </entry>
+</feed>"#;
+
+        let items = parse_atom_entries(xml).expect("非连续 link/author 不应触发 duplicate field 错误");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "ROSE-Drive: Runtime Orchestration for Autonomous Driving");
+        assert_eq!(items[0].url, "http://arxiv.org/abs/2611.30438v1");
+        assert_eq!(items[0].author, "Alice Zhang、Bob Li");
+        assert_eq!(items[0].external_id, "2611.30438v1");
     }
 
     #[tokio::test]
