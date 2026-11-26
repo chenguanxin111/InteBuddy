@@ -41,6 +41,13 @@ pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
     );
     let _ = conn.execute("ALTER TABLE tasks ADD COLUMN angles TEXT", []);
 
+    // 首次启动且订阅列表为空时，预置一批高价值公开 RSS 源供开箱使用与 Agent 选择（仅执行一次，删除后不复活）
+    if let Ok(seeded) = crate::providers::rss::seed_preset_feeds_once(&conn) {
+        if seeded > 0 {
+            crate::logging::info(&format!("已预置 {seeded} 个默认 RSS 情报源"));
+        }
+    }
+
     crate::logging::info(&format!("数据库就绪: {}", path.display()));
     Ok(conn)
 }

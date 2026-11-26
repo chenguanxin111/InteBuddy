@@ -12,6 +12,48 @@ use crate::tools::web_fetch::strip_html;
 
 const USER_AGENT: &str = "InteBuddy/0.1 (RSS reader; local personal agent)";
 
+const PRESET_SEEDED_KEY: &str = "rss.preset_seeded_v1";
+
+/// 开箱预置的精选公开 RSS/Atom 订阅源（仅首次且 rss_feeds 为空时写入一次，用户删除后不复活）
+const PRESET_FEEDS: &[(&str, &str, &[&str])] = &[
+    ("美团技术团队", "https://tech.meituan.com/feed/", &["工程博客", "架构", "算法"]),
+    ("IT之家", "https://www.ithome.com/rss/", &["科技快讯", "硬件", "半导体"]),
+    ("少数派", "https://sspai.com/feed", &["数码", "效率", "软件"]),
+    ("阮一峰的网络日志", "https://www.ruanyifeng.com/blog/atom.xml", &["工程", "开源", "科技周刊"]),
+    ("Hugging Face Blog", "https://huggingface.co/blog/feed.xml", &["AI", "开源模型", "LLM"]),
+    ("OpenAI News", "https://openai.com/news/rss.xml", &["AI", "大模型", "一手官方"]),
+    ("NVIDIA Blog", "https://blogs.nvidia.com/feed/", &["GPU", "算力", "AI", "自动驾驶"]),
+    ("Hacker News Frontpage", "https://hnrss.org/frontpage", &["科技", "开源", "极客"]),
+    ("arXiv cs.AI", "https://rss.arxiv.org/rss/cs.AI", &["AI", "学术论文", "arXiv"]),
+    ("arXiv cs.RO", "https://rss.arxiv.org/rss/cs.RO", &["机器人", "具身智能", "自动驾驶", "arXiv"]),
+];
+
+/// 首次初始化且订阅表为空时写入预置 RSS 源；通过 settings 标记保证只执行一次，用户删除后不会复活。
+pub fn seed_preset_feeds_once(conn: &Connection) -> rusqlite::Result<usize> {
+    if crate::settings::get(conn, PRESET_SEEDED_KEY).as_deref() == Some("1") {
+        return Ok(0);
+    }
+
+    let existing_count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM rss_feeds", [], |row| row.get(0))?;
+    if existing_count > 0 {
+        crate::settings::set(conn, PRESET_SEEDED_KEY, "1")?;
+        return Ok(0);
+    }
+
+    let mut inserted = 0usize;
+    for (name, url, tags) in PRESET_FEEDS {
+        let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".to_string());
+        let affected = conn.execute(
+            "INSERT OR IGNORE INTO rss_feeds (name, url, tags, enabled) VALUES (?1, ?2, ?3, 1)",
+            params![name, url, tags_json],
+        )?;
+        inserted += affected;
+    }
+    crate::settings::set(conn, PRESET_SEEDED_KEY, "1")?;
+    Ok(inserted)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RssFeed {
@@ -808,5 +850,28 @@ mod tests {
         )
         .unwrap();
         assert!(save(&conn, None, "坏源", "ftp://example.com/rss", &[], true).is_err());
+    }
+
+    #[test]
+    fn seed_preset_feeds_once_seeds_once_and_respects_user_deletions() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../schema.sql")).unwrap();
+
+        let seeded = seed_preset_feeds_once(&conn).unwrap();
+        assert_eq!(seeded, PRESET_FEEDS.len());
+        assert_eq!(list(&conn).unwrap().len(), PRESET_FEEDS.len());
+
+        // 用户清空后再次启动，不应复活预置源
+        conn.execute("DELETE FROM rss_feeds", []).unwrap();
+        let second = seed_preset_feeds_once(&conn).unwrap();
+        assert_eq!(second, 0);
+        assert!(list(&conn).unwrap().is_empty());
+
+        // 若数据库原本已有用户自定义源，同样跳过预置
+        let conn2 = Connection::open_in_memory().unwrap();
+        conn2.execute_batch(include_str!("../schema.sql")).unwrap();
+        save(&conn2, None, "自定义源", "https://example.com/feed.xml", &[], true).unwrap();
+        assert_eq!(seed_preset_feeds_once(&conn2).unwrap(), 0);
+        assert_eq!(list(&conn2).unwrap().len(), 1);
     }
 }

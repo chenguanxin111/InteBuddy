@@ -768,7 +768,17 @@ pub async fn run_task(
         ));
 
     // Step 3 · Round 1 语义审校 + 缺口诊断（selected / filtered / missingAngles / followUpQueries / deepReadIds）
-    emit_progress(app, task_id, step::RERANK, status::RUNNING, "正在语义审校与缺口诊断");
+    emit_progress(
+        app,
+        task_id,
+        step::RERANK,
+        status::RUNNING,
+        if batch.len() > 10 {
+            "正在分批语义审校与缺口诊断（2 批初审 → 全局终审）"
+        } else {
+            "正在语义审校与缺口诊断"
+        },
+    );
     let redlines_text = profile.redlines.join("、");
     // focused 模式把兴趣方向交给重排参考；balanced 传空，与 Step 1 的行为语义保持一致
     let interests_text = if profile.is_focused() {
@@ -1094,7 +1104,17 @@ pub async fn run_task(
             false,
         )
     } else {
-        emit_progress(app, task_id, step::BRIEF, status::RUNNING, "正在生成决策级简报");
+        emit_progress(
+            app,
+            task_id,
+            step::BRIEF,
+            status::RUNNING,
+            if selected.len() > 4 {
+                "正在流式分批撰写深度简报（2 批撰稿 → 总编汇总）"
+            } else {
+                "正在流式生成决策级简报"
+            },
+        );
         let payload = serde_json::json!(
             selected
                 .iter()

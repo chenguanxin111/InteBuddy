@@ -215,6 +215,19 @@ where
 
 // ---------- Prompt ----------
 
+const RERANK_BATCH_PROMPT: &str = r#"你是 InteBuddy 的情报初审编辑。输入是任务背景和本批 6-10 条候选条目（JSON，含 id/title/snippet/source/author/publishedAt）。
+本步只负责快速初审：淘汰明显噪音与红线条目，选出本批最有价值的最多 6 条晋级终审，并标出信源层级与事件归组。不要输出 missingAngles 或 deepReadIds。
+只输出 JSON：
+{"rejected":[{"id":123,"reason":"精简淘汰原因"}],"selected":[{"id":456,"eventGroup":"事件归组名","mergedIds":[789],"recommendReason":"一句中文推荐理由","sourceTier":"news"}]}
+
+规则：
+1. selected 按价值与相关性从高到低排序，最多 6 条；id 必须来自输入候选，禁止编造。
+2. 【一手优先、二手降权】优先保留一手发布、官方公告、论文原文与一线媒体首发；无新增事实的二手整合、盘点搬运或情绪帖默认淘汰或降权。
+3. 【同事件合并一手为主】本批内若多条报道同一事件，必须选一手源/一线新闻作主条目 id，社区转述放入 mergedIds 或淘汰。
+4. sourceTier 只能取 primary（一手发布）/ paper（论文原文）/ news（一线报道）/ community（社区观点）之一。
+5. rejected 仅用于明显噪音、跑题、广告或命中红线/【少推/避开】主题的条目，原因不超过 12 字；弱负偏好重大突破可豁免。
+6. recommendReason 不超过 30 字；只输出 JSON，不要解释或代码块标记。"#;
+
 const RERANK_PROMPT: &str = r#"你是 InteBuddy 的情报审校编辑。输入是一个情报任务、生效偏好和一批候选条目（JSON，含 id/title/snippet/source/author/publishedAt，部分条目带 webFetched=true 表示已抓取原文核验）。
 本步只负责四件事：精选、精简 rejected、标出缺失维度、点名精读条目。补搜查询由后续独立步骤生成，本步不要输出任何补搜查询。
 只输出 JSON：
@@ -567,7 +580,7 @@ fn rerank_snippet(candidate: &Candidate, summary_limit: usize) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn request_decision(
+async fn request_decision_with_timeout(
     cfg: &LlmConfig,
     system: &str,
     task: &TaskConfig,
@@ -578,19 +591,38 @@ async fn request_decision(
     candidates: &[Candidate],
     today: &str,
     summary_limit: usize,
+    idle_timeout_secs: u64,
+    total_timeout_secs: u64,
+    include_stage_a_hints: bool,
 ) -> Result<RerankDecision, String> {
     let payload = serde_json::json!(
         candidates
             .iter()
-            .map(|c| serde_json::json!({
-                "id": c.id,
-                "title": c.item.title,
-                "snippet": rerank_snippet(c, summary_limit),
-                "source": c.item.source,
-                "author": c.item.author,
-                "publishedAt": c.item.published_at,
-                "webFetched": c.detail.get("webFetched").cloned().unwrap_or(json!(false)),
-            }))
+            .map(|c| {
+                let mut item = serde_json::json!({
+                    "id": c.id,
+                    "title": c.item.title,
+                    "snippet": rerank_snippet(c, summary_limit),
+                    "source": c.item.source,
+                    "author": c.item.author,
+                    "publishedAt": c.item.published_at,
+                    "webFetched": c.detail.get("webFetched").cloned().unwrap_or(json!(false)),
+                });
+                if include_stage_a_hints {
+                    if let Some(obj) = item.as_object_mut() {
+                        if let Some(v) = c.detail.get("eventGroup").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            obj.insert("eventGroup".to_string(), json!(v));
+                        }
+                        if let Some(v) = c.detail.get("sourceTier").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            obj.insert("sourceTier".to_string(), json!(v));
+                        }
+                        if let Some(v) = c.detail.get("recommendReason").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            obj.insert("recommendReason".to_string(), json!(v));
+                        }
+                    }
+                }
+                item
+            })
             .collect::<Vec<_>>()
     );
     let user = serde_json::json!({
@@ -609,12 +641,88 @@ async fn request_decision(
     .to_string();
 
     // 流式接收 + 空闲/总超时：长 JSON 或推理模型持续吐字期间不会被硬超时提前掐断
-    let content = llm::json_completion_stream(cfg, system, &user, 35, 150).await?;
+    let content = llm::json_completion_stream(
+        cfg,
+        system,
+        &user,
+        idle_timeout_secs,
+        total_timeout_secs,
+    )
+    .await?;
     parse_decision(&content)
 }
 
-/// 一次调用做批量审校重排；返回 (Outcome, 是否降级)。
-/// 首次网络/解析失败时，自动缩减为最多 10 条 + 摘要 100 字重试 1 次。
+/// 交错切分候选为 2 批，保证两批在分数排序与信源构成上都保持均衡
+pub fn interleave_split(candidates: &[Candidate]) -> (Vec<Candidate>, Vec<Candidate>) {
+    let mut a = Vec::with_capacity(candidates.len().div_ceil(2));
+    let mut b = Vec::with_capacity(candidates.len() / 2);
+    for (idx, item) in candidates.iter().enumerate() {
+        if idx % 2 == 0 {
+            a.push(item.clone());
+        } else {
+            b.push(item.clone());
+        }
+    }
+    (a, b)
+}
+
+/// 当 Stage B 全局终审失败但 Stage A 分批初审已有结果时，保留初审的语义精选结果而非全盘退回原始规则排序
+fn build_stage_a_fallback_outcome(
+    finalists: Vec<Candidate>,
+    filtered: Vec<(i64, String)>,
+    exploration_enabled: bool,
+) -> RerankOutcome {
+    let mut sorted = finalists;
+    sorted.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut selected = sorted.into_iter().take(8).collect::<Vec<_>>();
+    for c in &mut selected {
+        if c.detail
+            .get("sourceTier")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            c.detail["sourceTier"] = json!(default_source_tier(&c.item.source));
+        }
+    }
+    if exploration_enabled && selected.len() > 3 {
+        if let Some(last) = selected.last_mut() {
+            let title_hits = last
+                .detail
+                .get("titleHits")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if title_hits == 0 {
+                last.detail["exploration"] = json!(true);
+                last.detail["isExploration"] = json!(true);
+            }
+        }
+    }
+    let selected_ids: HashSet<i64> = selected.iter().map(|c| c.id).collect();
+    let mut clean_filtered = Vec::new();
+    let mut seen_filtered = HashSet::new();
+    for (id, reason) in filtered {
+        if !selected_ids.contains(&id) && seen_filtered.insert(id) {
+            clean_filtered.push((id, reason));
+        }
+    }
+    RerankOutcome {
+        selected,
+        filtered: clean_filtered,
+        degraded: false,
+        degrade_reason: None,
+        ..Default::default()
+    }
+}
+
+/// 批量审校重排：返回 (Outcome, 是否降级)。
+/// - 候选 <= 10 条：单次流式审校（失败降载重试 1 次）；
+/// - 候选 > 10 条（常规 16-20 条）：自动走「2 批并发初审（每批 ≤10 条）→ 轻量全局终审」Map-Reduce 架构，
+///   大幅压缩单次思考量，并具备批次级局部容错。
 #[allow(clippy::too_many_arguments)]
 pub async fn rerank_candidates(
     cfg: &LlmConfig,
@@ -651,14 +759,179 @@ pub async fn rerank_candidates(
         )
     };
 
-    // 首次失败后统一用更短的摘要重试一次：超过 10 条时缩减为前 10 条，否则保留全部候选
-    let retry_batch: Vec<Candidate> = if candidates.len() > 10 {
-        candidates[..10].to_vec()
-    } else {
-        candidates.to_vec()
-    };
+    // 候选 > 10 条：采用 2 批并发初审（Map）→ 轻量全局终审（Reduce）
+    if candidates.len() > 10 {
+        let (batch_a, batch_b) = interleave_split(candidates);
+        let stage_a_started = std::time::Instant::now();
+        let (res_a, res_b) = tokio::join!(
+            request_decision_with_timeout(
+                cfg,
+                RERANK_BATCH_PROMPT,
+                task,
+                prefs_summary,
+                reading_style,
+                redlines,
+                interests,
+                &batch_a,
+                today,
+                110,
+                35,
+                100,
+                false,
+            ),
+            request_decision_with_timeout(
+                cfg,
+                RERANK_BATCH_PROMPT,
+                task,
+                prefs_summary,
+                reading_style,
+                redlines,
+                interests,
+                &batch_b,
+                today,
+                110,
+                35,
+                100,
+                false,
+            ),
+        );
 
-    let mut decision_result = request_decision(
+        let mut finalists: Vec<Candidate> = Vec::new();
+        let mut stage_a_filtered: Vec<(i64, String)> = Vec::new();
+        let mut ok_batches = 0usize;
+        let mut batch_errors: Vec<String> = Vec::new();
+
+        for (label, batch, res) in [("批1", &batch_a, res_a), ("批2", &batch_b, res_b)] {
+            match res {
+                Ok(decision) => {
+                    let mut out = validate_decision(decision, batch, false, &[]);
+                    if out.degraded {
+                        let reason = out
+                            .degrade_reason
+                            .unwrap_or_else(|| "校验未通过".to_string());
+                        crate::logging::warn(&format!(
+                            "语义初审{label}校验未通过，该批局部回退规则前 5：{reason}"
+                        ));
+                        batch_errors.push(format!("{label}:{reason}"));
+                        finalists.extend(rule_based_selection(batch, false).into_iter().take(5));
+                    } else {
+                        ok_batches += 1;
+                        out.selected.truncate(6);
+                        finalists.extend(out.selected);
+                        stage_a_filtered.extend(out.filtered);
+                    }
+                }
+                Err(e) => {
+                    crate::logging::warn(&format!(
+                        "语义初审{label}失败，该批局部回退规则前 5：{e}"
+                    ));
+                    batch_errors.push(format!("{label}:{e}"));
+                    finalists.extend(rule_based_selection(batch, false).into_iter().take(5));
+                }
+            }
+        }
+
+        crate::logging::info(&format!(
+            "[耗时] 语义分批初审 {:.2}s（成功 {ok_batches}/2 批，晋级终审 {} 条，初审淘汰/合并 {} 条）",
+            stage_a_started.elapsed().as_secs_f64(),
+            finalists.len(),
+            stage_a_filtered.len()
+        ));
+
+        if ok_batches == 0 {
+            return fallback(format!("分批语义初审均失败：{}", batch_errors.join("；")));
+        }
+
+        // 若两批初审全部判定为噪音（合法空入选），直接返回无需再调终审
+        if finalists.is_empty() {
+            return (
+                RerankOutcome {
+                    selected: Vec::new(),
+                    filtered: stage_a_filtered,
+                    degraded: false,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+
+        // Stage B · 轻量全局终审（仅 ~10-12 条干净候选 + 80 字精简摘要 + 初审线索）
+        let stage_b_started = std::time::Instant::now();
+        let reduce_res = request_decision_with_timeout(
+            cfg,
+            &system,
+            task,
+            prefs_summary,
+            reading_style,
+            redlines,
+            interests,
+            &finalists,
+            today,
+            80,
+            35,
+            110,
+            true,
+        )
+        .await;
+
+        match reduce_res {
+            Ok(decision) => {
+                let mut outcome =
+                    validate_decision(decision, &finalists, exploration_enabled, available);
+                if outcome.degraded {
+                    crate::logging::warn(&format!(
+                        "语义全局终审校验未通过，保留分批初审精选结果：{}",
+                        outcome.degrade_reason.as_deref().unwrap_or("未知")
+                    ));
+                    return (
+                        build_stage_a_fallback_outcome(
+                            finalists,
+                            stage_a_filtered,
+                            exploration_enabled,
+                        ),
+                        false,
+                    );
+                }
+                // 合并 Stage A 淘汰/合并记录，确保与最终 selected 互斥且不重复
+                let selected_ids: HashSet<i64> = outcome.selected.iter().map(|c| c.id).collect();
+                let mut existing_filtered: HashSet<i64> =
+                    outcome.filtered.iter().map(|(id, _)| *id).collect();
+                for (id, reason) in stage_a_filtered {
+                    if !selected_ids.contains(&id) && existing_filtered.insert(id) {
+                        outcome.filtered.push((id, reason));
+                    }
+                }
+                crate::logging::info(&format!(
+                    "[耗时] 语义全局终审 {:.2}s（输入 {} 条，最终入选 {} 条，淘汰/合并 {} 条，缺失维度 {}，精读 {} 篇）",
+                    stage_b_started.elapsed().as_secs_f64(),
+                    finalists.len(),
+                    outcome.selected.len(),
+                    outcome.filtered.len(),
+                    outcome.missing_angles.len(),
+                    outcome.deep_read_ids.len()
+                ));
+                outcome.degrade_reason = None;
+                return (outcome, false);
+            }
+            Err(e) => {
+                crate::logging::warn(&format!(
+                    "语义全局终审失败（{:.2}s），保留分批初审精选结果：{e}",
+                    stage_b_started.elapsed().as_secs_f64()
+                ));
+                return (
+                    build_stage_a_fallback_outcome(
+                        finalists,
+                        stage_a_filtered,
+                        exploration_enabled,
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+
+    // 候选 <= 10 条：直接单次流式审校，失败后缩减摘要重试 1 次
+    let mut decision_result = request_decision_with_timeout(
         cfg,
         &system,
         task,
@@ -668,16 +941,18 @@ pub async fn rerank_candidates(
         interests,
         candidates,
         today,
-        140,
+        120,
+        35,
+        120,
+        false,
     )
     .await;
-    let mut used: &[Candidate] = candidates;
 
     if let Err(first_err) = &decision_result {
         crate::logging::warn(&format!(
-            "语义重排首次失败，降载为最多 10 条候选 + 100 字摘要后重试 1 次：{first_err}"
+            "语义重排首次失败，压缩摘要至 90 字后重试 1 次：{first_err}"
         ));
-        match request_decision(
+        match request_decision_with_timeout(
             cfg,
             &system,
             task,
@@ -685,16 +960,16 @@ pub async fn rerank_candidates(
             reading_style,
             redlines,
             interests,
-            &retry_batch,
+            candidates,
             today,
-            100,
+            90,
+            35,
+            120,
+            false,
         )
         .await
         {
-            Ok(decision) => {
-                decision_result = Ok(decision);
-                used = &retry_batch;
-            }
+            Ok(decision) => decision_result = Ok(decision),
             Err(retry_err) => {
                 decision_result = Err(format!("首次失败：{first_err}；重试失败：{retry_err}"));
             }
@@ -709,7 +984,7 @@ pub async fn rerank_candidates(
         }
     };
 
-    let mut outcome = validate_decision(decision, used, exploration_enabled, available);
+    let mut outcome = validate_decision(decision, candidates, exploration_enabled, available);
     if outcome.degraded {
         let reason = outcome
             .degrade_reason
@@ -719,7 +994,7 @@ pub async fn rerank_candidates(
     } else {
         crate::logging::info(&format!(
             "语义重排成功：输入 {} 条候选，入选 {} 条，淘汰/合并 {} 条，缺失维度 {}，追搜 {} 路，精读 {} 篇",
-            used.len(),
+            candidates.len(),
             outcome.selected.len(),
             outcome.filtered.len(),
             outcome.missing_angles.len(),
@@ -1229,5 +1504,17 @@ mod tests {
         assert_eq!(fallback[0].detail["sourceTier"], json!("news"));
         assert_eq!(fallback[1].detail["sourceTier"], json!("paper"));
         assert_eq!(fallback[2].detail["sourceTier"], json!("community"));
+    }
+
+    #[test]
+    fn interleave_split_balances_batches_and_preserves_all_items() {
+        let candidates: Vec<Candidate> = (1..=15).map(sample_candidate).collect();
+        let (a, b) = interleave_split(&candidates);
+        assert_eq!(a.len(), 8);
+        assert_eq!(b.len(), 7);
+        assert_eq!(a[0].id, 1);
+        assert_eq!(b[0].id, 2);
+        assert_eq!(a[1].id, 3);
+        assert_eq!(b[1].id, 4);
     }
 }

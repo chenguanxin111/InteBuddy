@@ -16,8 +16,8 @@ use crate::settings::LlmConfig;
 use crate::watchlist::store::{list_all_active_items, list_watchlists, WatchlistItemRow};
 use crate::{logging, providers, settings, tasks, tools};
 
-/// 单轮对话最多执行 4 轮工具调用；第 5 次调用强制不带 tools，直接基于证据总结
-pub const MAX_TOOL_ROUNDS: usize = 4;
+/// 单轮对话最多执行 6 轮工具调用；第 7 次调用强制不带 tools，直接基于证据总结
+pub const MAX_TOOL_ROUNDS: usize = 6;
 
 const DEFAULT_DIVE_QUESTION: &str =
     "这条内容讲了什么？关键结论、影响与值得继续追踪的线索分别是什么？";
@@ -160,12 +160,14 @@ pub async fn run(
     cancel: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<CopilotOutcome, String> {
     let (profile, sources) = load_profile_and_sources(&db);
+    let rss_catalog = load_rss_catalog(&db);
     let system = build_system_prompt(
         active_view_context,
         context,
         &load_task_catalog(&db),
         &profile,
         &sources,
+        &rss_catalog,
     );
     let mut messages = Vec::new();
     messages.push(json!({ "role": "system", "content": system }));
@@ -203,8 +205,8 @@ pub async fn run(
             });
         }
         let allow_tools = !tools_disabled && round < MAX_TOOL_ROUNDS;
-        if !allow_tools && !tools_disabled && !forced_notified {
-            // 连续 4 轮后仍想调工具：第 5 次强制纯文本总结
+        // 仅在尚未生成任何确认卡时，触及轮次上限才提示用户；已生成确认卡后进入纯文本收尾属于正常收敛
+        if !allow_tools && !tools_disabled && !forced_notified && proposals.is_empty() {
             forced_notified = true;
             emit_step(
                 app,
@@ -422,6 +424,7 @@ fn build_system_prompt(
     task_catalog: &str,
     profile: &str,
     sources: &str,
+    rss_catalog: &str,
 ) -> String {
     let today = chrono::Local::now().format("%Y年%m月%d日 %A").to_string();
     let context_text = if context.is_empty() {
@@ -457,7 +460,7 @@ fn build_system_prompt(
          3. deep_dive_with_zhihu：需要知乎社区深度解析、且已知条目 id 时调用；\n\
          4. query_watchlist：查竞赛清单、最近截止或参赛优先级；\n\
          5. get_brief_detail：查简报全文或指定简报详情；\n\
-         6. discover_rss：当用户想为某个主题或监控任务寻找、推荐、添加 RSS 情报源时，先调用 discover_rss(topic=...) 从内置目录实测筛选；若主题较细分或返回不足 3 个源，可先用 search_intel 搜索该领域权威媒体、官网博客或行业站点的网址，再把主页网址传给 discover_rss(urls=[...]) 自动嗅探并实测验证。\n\n\
+         6. discover_rss：当用户想为某个主题或监控任务寻找、推荐、添加 RSS 情报源时，先调用 discover_rss(topic=...) 从内置目录实测筛选；如果返回的 newVerifiedCount（未订阅的新可用源）已经 >= 3，直接进入 propose_rss_feeds 生成确认卡，不要再额外调用 search_intel；仅当 newVerifiedCount < 3 且主题较细分时，才用 search_intel 搜索该领域独立垂直媒体或官方博客的主页域名并传给 discover_rss(urls=[...])（严禁把知乎问答、腾讯/网易/新浪/搜狐等无 RSS 聚合文章页传给 discover_rss）。\n\n\
          状态变更工具（一律只生成确认卡片，绝不直接写库）：\n\
          7. propose_task_change：新建或修改监控任务（改时间、频率、关键词、屏蔽词、信源）；update 时必须传 task_id，只传要改的字段；\n\
          8. propose_preference_update：用户表达以后想多看 / 少看某类内容；\n\
@@ -481,8 +484,14 @@ fn build_system_prompt(
          4. 出现以下任一情况时不再追问，立即调用 propose_task_change 生成完整任务确认卡：用户在首轮已清晰给出关注维度与筛选偏好；用户已经回答了澄清问题；用户明确要求按默认直接创建；本次是修改已有任务。\n\
          5. 修改类请求（改时间、频率、增删关键词或屏蔽词）一律直接生成 update 确认卡，严禁插入任何澄清追问。\n\
          6. 澄清阶段只做正常提问，严禁声称已生成确认卡；只有真实调用 propose_task_change 之后，才能提示用户点击确认卡生效。\n\n\
+         【监控任务探讨中的 RSS 主动发现】\n\
+         1. 当用户提出新建监控任务或与你探讨某个细分领域（如「无人驾驶」「具身智能」「固态电池」）时，先对照下方「当前已订阅的 RSS 情报源」检查该领域是否已有覆盖。\n\
+         2. 若该领域在当前已订阅 RSS 中覆盖不足，你可以在探讨/澄清阶段或生成任务确认卡的同一轮，主动调用 discover_rss(topic=...) 从预置目录实测筛选；若返回的 newVerifiedCount（未订阅的新可用源）已 >= 3，直接使用这些结果调用 propose_rss_feeds 即可，不必再多跑一轮 search_intel；仅当 newVerifiedCount < 3 时，再配合 search_intel 寻找独立媒体或官网博客主页传给 discover_rss(urls=[...])（不要传知乎/腾讯/网易等聚合新闻页）。\n\
+         3. 只要探测到实测可用的新 RSS 源，立即调用 propose_rss_feeds 弹出订阅确认卡供用户勾选（可与 propose_task_change 同轮生成双卡；若已有或将启用 RSS，任务 sources 可纳入 rss）。若探测无结果，如实说明并推荐使用 google_news / tavily / exa / arxiv 等实时源。\n\
+         4. 严禁编造未经实测验证的 RSS 链接，严禁静默写入订阅列表。\n\n\
          当前个人画像（更新画像时必须在此基础上增补，严禁整体清空原内容）：\n{profile}\n\n\
          当前系统已启用可用的情报源（propose_task_change 的 sources 只能从这些里选）：\n{sources}\n\n\
+         当前已订阅的 RSS 情报源（用于判断新任务领域是否已有 RSS 覆盖，缺失时主动调用 discover_rss 探测补充）：\n{rss_catalog}\n\n\
          现有监控任务清单（用户提到任务时按这里的精确 id 取 task_id，不要猜）：\n{task_catalog}\n\n\
          用户当前屏幕正在查看的内容（仅在用户问及“当前/今天/第几条/这个清单”等指代问题时参考）：\n{view}\n\n\
          用户挂载上下文：\n{context_text}"
@@ -581,6 +590,31 @@ fn load_profile_and_sources(db: &Arc<Mutex<Connection>>) -> (String, String) {
             .join("、")
     };
     (profile, sources)
+}
+
+/// 当前已启用的 RSS 订阅源摘要，供 Copilot 在任务探讨时判断是否需要主动发现垂类 RSS
+fn load_rss_catalog(db: &Arc<Mutex<Connection>>) -> String {
+    let Ok(conn) = db.lock() else {
+        return "（读取 RSS 列表失败）".to_string();
+    };
+    let Ok(feeds) = providers::rss::list_enabled(&conn) else {
+        return "（读取 RSS 列表失败）".to_string();
+    };
+    if feeds.is_empty() {
+        return "（暂无已启用的 RSS 订阅源，探讨新任务时可主动调用 discover_rss 为用户推荐）".to_string();
+    }
+    feeds
+        .iter()
+        .take(25)
+        .map(|feed| {
+            if feed.tags.is_empty() {
+                format!("- {}", feed.name)
+            } else {
+                format!("- {}（标签: {}）", feed.name, feed.tags.join("、"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn emit_step(
@@ -1858,7 +1892,19 @@ async fn tool_discover_rss(
         verified_rss.insert(norm, feed.clone());
     }
 
-    Ok(serde_json::to_value(result).unwrap_or_else(|_| json!({})))
+    let new_verified_count = result
+        .feeds
+        .iter()
+        .filter(|feed| !feed.already_subscribed)
+        .count();
+
+    Ok(json!({
+        "probedCount": result.probed_count,
+        "verifiedCount": result.verified_count,
+        "newVerifiedCount": new_verified_count,
+        "failedCount": result.failed_count,
+        "feeds": result.feeds,
+    }))
 }
 
 /// 状态变更工具：生成 RSS 订阅确认卡，绝不静默写 rss_feeds 表，且强制校验每条链接的真实可达性
@@ -2213,8 +2259,8 @@ mod tests {
     }
 
     #[test]
-    fn tool_round_cap_is_four() {
-        assert_eq!(MAX_TOOL_ROUNDS, 4);
+    fn tool_round_cap_is_six() {
+        assert_eq!(MAX_TOOL_ROUNDS, 6);
     }
 
     #[test]
@@ -2248,6 +2294,7 @@ mod tests {
             "- id=1 | 存储芯片动向 | status=active",
             "计算机专业，关注大模型",
             "zhihu_global（知乎全网）",
+            "- 36氪（标签: 科技商业、AI）",
         );
         assert!(prompt.contains("严禁编造事实"));
         assert!(prompt.contains("标准 Markdown 表格"));
@@ -2266,6 +2313,8 @@ mod tests {
         assert!(prompt.contains("严禁插入任何澄清追问"));
         assert!(prompt.contains("discover_rss"));
         assert!(prompt.contains("propose_rss_feeds"));
+        assert!(prompt.contains("监控任务探讨中的 RSS 主动发现"));
+        assert!(prompt.contains("36氪（标签: 科技商业、AI）"));
     }
 
     #[test]

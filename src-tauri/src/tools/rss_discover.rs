@@ -66,13 +66,6 @@ pub struct CatalogEntry {
 /// 内置精选且长期活跃的公开 RSS / Atom 订阅源目录（均在返回前实测验证）
 const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
-        name: "36氪",
-        site_url: "https://36kr.com",
-        feed_url: "https://36kr.com/feed",
-        tags: &["科技商业", "创投", "AI"],
-        keywords: &["36kr", "36氪", "科技", "商业", "创业", "融资", "大模型", "ai", "芯片", "新能源", "互联网"],
-    },
-    CatalogEntry {
         name: "少数派",
         site_url: "https://sspai.com",
         feed_url: "https://sspai.com/feed",
@@ -232,6 +225,76 @@ const CATALOG: &[CatalogEntry] = &[
         feed_url: "https://blog.cloudflare.com/rss/",
         tags: &["工程架构", "基础设施", "安全"],
         keywords: &["cloudflare", "工程", "网络", "安全", "架构", "云原生", "基础设施", "ai", "系统"],
+    },
+    CatalogEntry {
+        name: "NVIDIA Blog",
+        site_url: "https://blogs.nvidia.com",
+        feed_url: "https://blogs.nvidia.com/feed/",
+        tags: &["GPU", "算力", "AI", "自动驾驶"],
+        keywords: &["nvidia", "英伟达", "gpu", "算力", "芯片", "半导体", "自动驾驶", "无人驾驶", "智驾", "机器人", "具身智能", "ai"],
+    },
+    CatalogEntry {
+        name: "Electrek",
+        site_url: "https://electrek.co",
+        feed_url: "https://electrek.co/feed/",
+        tags: &["新能源车", "自动驾驶", "电池"],
+        keywords: &["electrek", "ev", "新能源车", "电动车", "特斯拉", "tesla", "fsd", "自动驾驶", "无人驾驶", "智驾", "电池", "固态电池"],
+    },
+    CatalogEntry {
+        name: "InsideEVs",
+        site_url: "https://insideevs.com",
+        feed_url: "https://insideevs.com/rss/news/all/",
+        tags: &["电动汽车", "自动驾驶", "车企"],
+        keywords: &["insideevs", "ev", "电动汽车", "新能源车", "自动驾驶", "无人驾驶", "智驾", "车企", "电池", "充电"],
+    },
+    CatalogEntry {
+        name: "arXiv cs.CV",
+        site_url: "https://arxiv.org/list/cs.CV/recent",
+        feed_url: "https://rss.arxiv.org/rss/cs.CV",
+        tags: &["计算机视觉", "多模态", "自动驾驶", "arXiv"],
+        keywords: &["arxiv", "cs.cv", "cv", "计算机视觉", "视觉", "感知", "自动驾驶", "无人驾驶", "激光雷达", "多模态", "论文", "学术"],
+    },
+    CatalogEntry {
+        name: "TechCrunch",
+        site_url: "https://techcrunch.com",
+        feed_url: "https://techcrunch.com/feed/",
+        tags: &["科技商业", "创投", "AI", "自动驾驶"],
+        keywords: &["techcrunch", "科技", "商业", "创投", "融资", "ai", "llm", "自动驾驶", "无人驾驶", "robotaxi", "机器人", "创业"],
+    },
+    CatalogEntry {
+        name: "The Verge",
+        site_url: "https://www.theverge.com",
+        feed_url: "https://www.theverge.com/rss/index.xml",
+        tags: &["科技", "消费电子", "AI", "汽车"],
+        keywords: &["verge", "科技", "消费电子", "硬件", "ai", "汽车", "电动车", "自动驾驶", "苹果", "手机"],
+    },
+    CatalogEntry {
+        name: "Ars Technica",
+        site_url: "https://arstechnica.com",
+        feed_url: "https://feeds.arstechnica.com/arstechnica/index",
+        tags: &["深度科技", "硬件", "航天", "AI"],
+        keywords: &["ars technica", "科技", "硬件", "芯片", "半导体", "ai", "安全", "航天", "汽车", "自动驾驶", "科学"],
+    },
+    CatalogEntry {
+        name: "Nature News",
+        site_url: "https://www.nature.com/news",
+        feed_url: "https://www.nature.com/nature.rss",
+        tags: &["前沿科学", "生物医疗", "科研"],
+        keywords: &["nature", "科学", "科研", "生物", "医疗", "医药", "生命科学", "ai", "物理", "材料", "前沿科技"],
+    },
+    CatalogEntry {
+        name: "Kubernetes Blog",
+        site_url: "https://kubernetes.io/blog/",
+        feed_url: "https://kubernetes.io/feed.xml",
+        tags: &["云原生", "工程架构", "开源"],
+        keywords: &["kubernetes", "k8s", "云原生", "devops", "开源", "工程", "架构", "基础设施", "容器"],
+    },
+    CatalogEntry {
+        name: "BleepingComputer",
+        site_url: "https://www.bleepingcomputer.com",
+        feed_url: "https://www.bleepingcomputer.com/feed/",
+        tags: &["网络安全", "漏洞", "安全"],
+        keywords: &["bleepingcomputer", "security", "cyber", "安全", "网络安全", "漏洞", "攻防", "勒索", "系统"],
     },
 ];
 
@@ -859,6 +922,22 @@ fn expand_topic_tokens(topic: &str) -> (Vec<String>, Vec<String>) {
             &["科技", "商业", "创投", "创业", "数码", "互联网", "产品"],
             &["科技", "商业", "创业", "数码", "产品"],
         ),
+        (
+            &["无人驾驶", "自动驾驶", "智驾", "智能驾驶", "智能汽车", "新能源车", "电动车", "车企", "robotaxi", "fsd", "autonomous", "ev"],
+            &["自动驾驶", "无人驾驶", "新能源车", "电动车", "ev", "cs.ro", "cs.cv", "nvidia", "机器人"],
+        ),
+        (
+            &["计算机视觉", "视觉", "感知", "激光雷达", "雷达", "多模态", "cv", "lidar", "vision"],
+            &["cs.cv", "视觉", "多模态", "自动驾驶", "机器人"],
+        ),
+        (
+            &["安全", "网络安全", "漏洞", "攻防", "黑客", "security", "cyber"],
+            &["安全", "security", "cloudflare", "github"],
+        ),
+        (
+            &["生物", "医疗", "医药", "生命科学", "科学", "材料", "物理", "nature", "bio", "med"],
+            &["生物", "科学", "nature", "科研", "前沿科技"],
+        ),
     ];
 
     let mut expanded: Vec<String> = Vec::new();
@@ -1159,7 +1238,7 @@ mod tests {
 
     #[test]
     fn catalog_contains_over_twenty_unique_feeds() {
-        assert!(CATALOG.len() >= 20 && CATALOG.len() <= 28);
+        assert!(CATALOG.len() >= 20 && CATALOG.len() <= 50);
         let mut seen = HashSet::new();
         for entry in CATALOG {
             assert!(entry.feed_url.starts_with("https://"));

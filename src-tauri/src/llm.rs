@@ -1032,6 +1032,11 @@ pub async fn json_completion_stream(
     let idle = std::time::Duration::from_secs(idle_timeout_secs.max(1));
     let total = std::time::Duration::from_secs(total_timeout_secs.max(1));
     let endpoint_url = endpoint(cfg);
+    let started = std::time::Instant::now();
+    let raw_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let content_chars = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let raw_bytes_inner = raw_bytes.clone();
+    let content_chars_inner = content_chars.clone();
 
     let stream_attempt = async {
         let client = reqwest::Client::builder()
@@ -1096,17 +1101,29 @@ pub async fn json_completion_stream(
                 Ok(Ok(None)) => {
                     for event in buffer.finish() {
                         if let SseEvent::Delta(delta) = event {
+                            content_chars_inner.fetch_add(
+                                delta.chars().count(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             text.push_str(&delta);
                         }
                     }
                     break;
                 }
                 Ok(Ok(Some(bytes))) => {
+                    raw_bytes_inner
+                        .fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
                     raw.push_str(&String::from_utf8_lossy(&bytes));
                     let mut done = false;
                     for event in buffer.feed(&bytes) {
                         match event {
-                            SseEvent::Delta(delta) => text.push_str(&delta),
+                            SseEvent::Delta(delta) => {
+                                content_chars_inner.fetch_add(
+                                    delta.chars().count(),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                text.push_str(&delta);
+                            }
                             SseEvent::Done => done = true,
                             _ => {}
                         }
@@ -1133,7 +1150,20 @@ pub async fn json_completion_stream(
     };
 
     match tokio::time::timeout(total, stream_attempt).await {
-        Err(_) => Err(format!("流式请求总超时（{total_timeout_secs}s）")),
+        Err(_) => {
+            let chars = content_chars.load(std::sync::atomic::Ordering::Relaxed);
+            let bytes = raw_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            crate::logging::warn(&format!(
+                "流式 JSON 总超时（{:.1}s / 上限 {}s）：已收正文 {} 字，原始流 {} 字节",
+                started.elapsed().as_secs_f64(),
+                total_timeout_secs,
+                chars,
+                bytes
+            ));
+            Err(format!(
+                "流式请求总超时（{total_timeout_secs}s，已收正文 {chars} 字 / 原始流 {bytes} 字节）"
+            ))
+        }
         Ok(Ok(text)) => Ok(text),
         Ok(Err(StreamFailure::Unsupported(reason))) => {
             crate::logging::warn(&format!(
@@ -1145,7 +1175,17 @@ pub async fn json_completion_stream(
             }
             post_body_with(cfg, fallback_body, total_timeout_secs, 0).await
         }
-        Ok(Err(StreamFailure::Failed(reason))) => Err(reason),
+        Ok(Err(StreamFailure::Failed(reason))) => {
+            let chars = content_chars.load(std::sync::atomic::Ordering::Relaxed);
+            let bytes = raw_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            crate::logging::warn(&format!(
+                "流式 JSON 调用失败（{:.1}s，已收正文 {} 字 / 原始流 {} 字节）：{reason}",
+                started.elapsed().as_secs_f64(),
+                chars,
+                bytes
+            ));
+            Err(reason)
+        }
     }
 }
 
@@ -1275,7 +1315,262 @@ const BRIEF_PROMPT: &str = r#"你是 InteBuddy 的情报简报编辑。输入包
 6. 输入可能包含用户身份背景与期望阅读风格：它们只用于调节表达深度、术语解释程度和 relation 的写法（可更贴合其专业视角），严禁据此隐藏、删减或弱化任何已入选条目的关键事实。
 7. 只输出 JSON，不要解释或代码块标记。"#;
 
-/// 根据入选条目生成简报结构。
+const BRIEF_BATCH_PROMPT: &str = r#"你是 InteBuddy 的情报简报分批撰稿编辑。输入包含任务背景和本批 3-4 条已筛选条目（JSON，含 id、title、snippet、source、publishedAt、eventGroup、recommendReason、webFetched）。
+你只需为本批每一条写出高质量中文摘要、与关注点的关系和建议栏目名，无需写全局要点。
+只输出 JSON：
+{"items":[{"id":123,"topic":"建议栏目名","summary":"中文事实摘要","relation":"与用户关注点的关系"}]}
+
+规则：
+1. 只能使用输入条目中的信息，严禁编造输入中未出现过的任何日期、数字、指标或链接。
+2. summary 用中文陈述事实：常规快讯 60-90 字；webFetched=true 或重要技术/行业突破可扩展到 100-160 字，优先提炼关键数字、指标、版本或机构进展。
+3. relation 参考 recommendReason，一句话不超过 30 字。
+4. topic 优先贴合任务的 angles 或 eventGroup（4-12 字短栏目名）。
+5. 输入中的每一条 id 都必须且仅出现一次，不得遗漏或编造 id。
+6. 只输出 JSON，不要解释或代码块标记。"#;
+
+const BRIEF_REDUCE_PROMPT: &str = r#"你是 InteBuddy 的简报总编。输入包含任务背景与已经撰写好的全部条目摘要（每条含 id、title、suggestedTopic、summary）。
+请完成两件事：（1）将所有条目归并整理为最多 4 个清晰栏目；（2）跨全部条目提炼 3-5 条核心趋势要点（keyPoints）。
+只输出 JSON：
+{"keyPoints":["3-5 条跨条目核心洞察"],"sections":[{"topic":"栏目名","itemIds":[123,456]}]}
+
+规则：
+1. 输入中的每个 id 都必须且仅归入一个栏目，严禁编造不存在的 id。
+2. 栏目数最多 4 个，优先贴合任务的 angles，名称精炼（4-12 字）。
+3. keyPoints 3-5 条：做跨条目的核心洞察与变化综合，明确对应具体事件或关键数据，禁止机械复述单条标题。
+4. 只输出 JSON，不要解释或代码块标记。"#;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BriefBatchItem {
+    #[serde(default, deserialize_with = "de_i64")]
+    id: i64,
+    #[serde(default, deserialize_with = "de_string")]
+    topic: String,
+    #[serde(default, deserialize_with = "de_string")]
+    summary: String,
+    #[serde(default, deserialize_with = "de_string")]
+    relation: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BriefBatchOutput {
+    #[serde(default)]
+    items: Vec<BriefBatchItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BriefReduceSection {
+    #[serde(default, deserialize_with = "de_string")]
+    topic: String,
+    #[serde(default, deserialize_with = "de_vec_i64")]
+    item_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BriefReduceOutput {
+    #[serde(default, deserialize_with = "de_vec_string")]
+    key_points: Vec<String>,
+    #[serde(default)]
+    sections: Vec<BriefReduceSection>,
+}
+
+fn extract_json_slice(content: &str) -> Result<&str, String> {
+    let text = strip_fences(content);
+    let start = text
+        .find('{')
+        .ok_or_else(|| "解析简报失败: 结果中未找到 JSON 对象".to_string())?;
+    let end = text
+        .rfind('}')
+        .ok_or_else(|| "解析简报失败: 结果中未找到 JSON 结束括号".to_string())?;
+    if end <= start {
+        return Err("解析简报失败: JSON 结构异常".to_string());
+    }
+    Ok(&text[start..=end])
+}
+
+fn parse_brief_digest(content: &str) -> Result<BriefDigest, String> {
+    let text = strip_fences(content);
+    if let Ok(digest) = serde_json::from_str::<BriefDigest>(text) {
+        return Ok(digest);
+    }
+    let slice = extract_json_slice(content)?;
+    serde_json::from_str::<BriefDigest>(slice).map_err(|e| format!("解析简报失败: {e}"))
+}
+
+fn parse_brief_batch(content: &str) -> Result<Vec<BriefBatchItem>, String> {
+    let text = strip_fences(content);
+    if let Ok(parsed) = serde_json::from_str::<BriefBatchOutput>(text) {
+        return Ok(parsed.items);
+    }
+    let slice = extract_json_slice(content)?;
+    serde_json::from_str::<BriefBatchOutput>(slice)
+        .map(|parsed| parsed.items)
+        .map_err(|e| format!("解析分批简报失败: {e}"))
+}
+
+fn parse_brief_reduce(content: &str) -> Result<BriefReduceOutput, String> {
+    let text = strip_fences(content);
+    if let Ok(parsed) = serde_json::from_str::<BriefReduceOutput>(text) {
+        return Ok(parsed);
+    }
+    let slice = extract_json_slice(content)?;
+    serde_json::from_str::<BriefReduceOutput>(slice).map_err(|e| format!("解析总编汇总失败: {e}"))
+}
+
+fn fallback_batch_item(raw: &serde_json::Value, default_topic: &str) -> BriefBatchItem {
+    let id = raw.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let topic = raw
+        .get("eventGroup")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_topic)
+        .to_string();
+    let snippet = raw
+        .get("snippet")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let title = raw
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let summary = if snippet.is_empty() {
+        title.to_string()
+    } else {
+        truncate(snippet, 160)
+    };
+    let relation = raw
+        .get("recommendReason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("命中你的关注方向")
+        .to_string();
+    BriefBatchItem {
+        id,
+        topic,
+        summary,
+        relation,
+    }
+}
+
+/// 将分批撰写的条目与总编汇总结果组装为完整 BriefDigest；
+/// 若总编汇总失败（reduced=None），自动按分批建议主题归组并保留全部已写好的深度摘要，绝不丢稿。
+fn assemble_reduced_brief(
+    reduced: Option<BriefReduceOutput>,
+    ordered_ids: &[i64],
+    written: &std::collections::HashMap<i64, BriefBatchItem>,
+    fallback_topic: &str,
+) -> BriefDigest {
+    let mut used = std::collections::HashSet::new();
+    let mut sections: Vec<BriefSection> = Vec::new();
+    let mut key_points: Vec<String> = Vec::new();
+
+    if let Some(red) = reduced {
+        key_points = red
+            .key_points
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .take(5)
+            .collect();
+        for sec in red.sections {
+            let topic = if sec.topic.trim().is_empty() {
+                fallback_topic.to_string()
+            } else {
+                sec.topic.trim().to_string()
+            };
+            let mut items = Vec::new();
+            for id in sec.item_ids {
+                if !used.insert(id) {
+                    continue;
+                }
+                if let Some(w) = written.get(&id) {
+                    items.push(BriefItemRef {
+                        id,
+                        summary: w.summary.clone(),
+                        relation: w.relation.clone(),
+                    });
+                }
+            }
+            if !items.is_empty() {
+                sections.push(BriefSection { topic, items });
+            }
+        }
+    }
+
+    // 把总编遗漏或降级时的条目按分批建议 topic 归组补齐，确保 100% 保留已写摘要
+    let mut grouped_order: Vec<String> = Vec::new();
+    let mut grouped_map: std::collections::HashMap<String, Vec<BriefItemRef>> =
+        std::collections::HashMap::new();
+    for &id in ordered_ids {
+        if !used.insert(id) {
+            continue;
+        }
+        if let Some(w) = written.get(&id) {
+            let topic = if w.topic.trim().is_empty() {
+                fallback_topic.to_string()
+            } else {
+                w.topic.trim().to_string()
+            };
+            if !grouped_map.contains_key(&topic) {
+                grouped_order.push(topic.clone());
+            }
+            grouped_map.entry(topic).or_default().push(BriefItemRef {
+                id,
+                summary: w.summary.clone(),
+                relation: w.relation.clone(),
+            });
+        }
+    }
+    for topic in grouped_order {
+        if let Some(items) = grouped_map.remove(&topic) {
+            if let Some(existing) = sections.iter_mut().find(|s| s.topic == topic) {
+                existing.items.extend(items);
+            } else {
+                sections.push(BriefSection { topic, items });
+            }
+        }
+    }
+
+    if key_points.is_empty() {
+        for &id in ordered_ids.iter().take(4) {
+            if let Some(w) = written.get(&id) {
+                if !w.summary.trim().is_empty() {
+                    key_points.push(truncate(w.summary.trim(), 60));
+                }
+            }
+        }
+    }
+
+    BriefDigest {
+        key_points,
+        sections,
+    }
+}
+
+async fn request_brief_batch(
+    cfg: &LlmConfig,
+    header: &str,
+    batch_items: &[serde_json::Value],
+) -> Result<Vec<BriefBatchItem>, String> {
+    let payload =
+        serde_json::to_string(batch_items).map_err(|e| format!("序列化分批条目失败: {e}"))?;
+    let user = format!("{header}本批精选条目：{payload}");
+    let content = json_completion_stream(cfg, BRIEF_BATCH_PROMPT, &user, 35, 100).await?;
+    let items = parse_brief_batch(&content)?;
+    if items.is_empty() {
+        return Err("分批简报返回空 items".to_string());
+    }
+    Ok(items)
+}
+
+/// 根据入选条目生成简报结构（全流式接收；>4 条时自动走 2 批并发撰稿 → 轻量总编汇总，局部容错不丢稿）。
 /// today / goal / angles 用于让模型对齐时效、监控目标与关注维度；
 /// identity 与 reading_style 只影响表达深度、术语解释与 relation 写法，绝不删减事实。
 pub async fn generate_brief(
@@ -1288,39 +1583,129 @@ pub async fn generate_brief(
     identity: &str,
     reading_style: &str,
 ) -> Result<BriefDigest, String> {
-    let payload = serde_json::to_string(items).map_err(|e| format!("序列化条目失败: {e}"))?;
-    let mut user = format!("任务名称：{task_name}\n当前日期：{today}\n");
+    let mut header = format!("任务名称：{task_name}\n当前日期：{today}\n");
     if !goal.trim().is_empty() {
-        user.push_str(&format!("监控目标：{}\n", goal.trim()));
+        header.push_str(&format!("监控目标：{}\n", goal.trim()));
     }
     if !angles.is_empty() {
-        user.push_str(&format!("关注维度：{}\n", angles.join("、")));
+        header.push_str(&format!("关注维度：{}\n", angles.join("、")));
     }
     if !identity.trim().is_empty() {
-        user.push_str(&format!("用户身份与专业背景：{}\n", identity.trim()));
+        header.push_str(&format!("用户身份与专业背景：{}\n", identity.trim()));
     }
     if !reading_style.trim().is_empty() {
-        user.push_str(&format!("期望阅读风格：{}\n", reading_style.trim()));
+        header.push_str(&format!("期望阅读风格：{}\n", reading_style.trim()));
     }
-    user.push_str(&format!("精选候选条目：{payload}"));
 
-    let content = post_chat(cfg, BRIEF_PROMPT, &user, true).await?;
-    let text = strip_fences(&content);
-    if let Ok(digest) = serde_json::from_str::<BriefDigest>(text) {
-        return Ok(digest);
+    let arr = items.as_array();
+    // 条目 <= 4 时单次流式生成即可，避免多余开销
+    if arr.map(|list| list.len() <= 4).unwrap_or(true) {
+        let payload =
+            serde_json::to_string(items).map_err(|e| format!("序列化条目失败: {e}"))?;
+        let user = format!("{header}精选候选条目：{payload}");
+        let content = json_completion_stream(cfg, BRIEF_PROMPT, &user, 35, 120).await?;
+        return parse_brief_digest(&content);
     }
-    // 容忍模型在 JSON 前后附带说明文字：截取首个 { 到最后一个 } 再试一次
-    let start = text
-        .find('{')
-        .ok_or_else(|| "解析简报失败: 结果中未找到 JSON 对象".to_string())?;
-    let end = text
-        .rfind('}')
-        .ok_or_else(|| "解析简报失败: 结果中未找到 JSON 结束括号".to_string())?;
-    if end <= start {
-        return Err("解析简报失败: JSON 结构异常".to_string());
+
+    let list = arr.unwrap();
+    let mid = list.len().div_ceil(2);
+    let (batch_a, batch_b) = list.split_at(mid);
+    let default_topic = angles
+        .first()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(task_name);
+
+    // Stage A · 2 路并发流式撰稿（每批 3-4 条），单批失败仅该批回退摘要，不拖垮另一批
+    let (res_a, res_b) = tokio::join!(
+        request_brief_batch(cfg, &header, batch_a),
+        request_brief_batch(cfg, &header, batch_b),
+    );
+
+    if let (Err(err_a), Err(err_b)) = (&res_a, &res_b) {
+        return Err(format!("分批简报撰稿均失败：批1({err_a})；批2({err_b})"));
     }
-    serde_json::from_str::<BriefDigest>(&text[start..=end])
-        .map_err(|e| format!("解析简报失败: {e}"))
+
+    let mut written: std::collections::HashMap<i64, BriefBatchItem> =
+        std::collections::HashMap::new();
+    match res_a {
+        Ok(items_a) => {
+            for item in items_a {
+                if !item.summary.trim().is_empty() {
+                    written.insert(item.id, item);
+                }
+            }
+        }
+        Err(e) => crate::logging::warn(&format!("简报第 1 批撰稿失败，该批回退原摘要: {e}")),
+    }
+    match res_b {
+        Ok(items_b) => {
+            for item in items_b {
+                if !item.summary.trim().is_empty() {
+                    written.insert(item.id, item);
+                }
+            }
+        }
+        Err(e) => crate::logging::warn(&format!("简报第 2 批撰稿失败，该批回退原摘要: {e}")),
+    }
+
+    let mut ordered_ids: Vec<i64> = Vec::with_capacity(list.len());
+    let mut reduce_entries: Vec<serde_json::Value> = Vec::with_capacity(list.len());
+    for raw in list {
+        let id = raw.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        if id == 0 {
+            continue;
+        }
+        ordered_ids.push(id);
+        let entry = written
+            .entry(id)
+            .or_insert_with(|| fallback_batch_item(raw, default_topic));
+        let title = raw.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        reduce_entries.push(serde_json::json!({
+            "id": id,
+            "title": title,
+            "suggestedTopic": entry.topic,
+            "summary": entry.summary,
+        }));
+    }
+
+    // Stage B · 轻量总编汇总（只传已写好的紧凑摘要，不传精读长原文）
+    let reduce_payload = serde_json::to_string(&reduce_entries)
+        .map_err(|e| format!("序列化总编汇总输入失败: {e}"))?;
+    let reduce_user = format!(
+        "任务名称：{task_name}\n当前日期：{today}\n关注维度：{}\n已撰写条目摘要：{reduce_payload}",
+        if angles.is_empty() {
+            "无".to_string()
+        } else {
+            angles.join("、")
+        }
+    );
+
+    let reduced = match json_completion_stream(cfg, BRIEF_REDUCE_PROMPT, &reduce_user, 35, 80).await
+    {
+        Ok(content) => match parse_brief_reduce(&content) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                crate::logging::warn(&format!(
+                    "简报总编汇总解析失败，按分批建议主题自动归组并保留全部摘要: {e}"
+                ));
+                None
+            }
+        },
+        Err(e) => {
+            crate::logging::warn(&format!(
+                "简报总编汇总超时或失败，按分批建议主题自动归组并保留全部摘要: {e}"
+            ));
+            None
+        }
+    };
+
+    Ok(assemble_reduced_brief(
+        reduced,
+        &ordered_ids,
+        &written,
+        default_topic,
+    ))
 }
 
 const DISTILL_PROMPT: &str = r#"你是 InteBuddy 的任务级品味提炼器。输入：任务名称、该任务最近几条未聚合的用户反馈（每条含标题、摘要前150字、动作 up/down/comment、用户短评），以及该任务已有生效规则。
@@ -1953,5 +2338,66 @@ mod tests {
         normalize(&mut from_name, &[]);
         assert_eq!(from_name.topics, vec!["人形机器人行业动向"]);
         assert!(!from_name.missing.iter().any(|item| item == "主题"));
+    }
+
+    #[test]
+    fn assemble_reduced_brief_preserves_batch_summaries_and_handles_reduce_fallback() {
+        let mut written = std::collections::HashMap::new();
+        written.insert(
+            1,
+            BriefBatchItem {
+                id: 1,
+                topic: "Robotaxi 落地".to_string(),
+                summary: "Waymo 扩大旧金山无人车队规模至 2000 辆。".to_string(),
+                relation: "核心商业化节点".to_string(),
+            },
+        );
+        written.insert(
+            2,
+            BriefBatchItem {
+                id: 2,
+                topic: "端到端架构".to_string(),
+                summary: "特斯拉发布 FSD v15 端到端架构更新。".to_string(),
+                relation: "关键技术演进".to_string(),
+            },
+        );
+        written.insert(
+            3,
+            BriefBatchItem {
+                id: 3,
+                topic: "Robotaxi 落地".to_string(),
+                summary: "百度萝卜快跑在武汉实现单车盈亏平衡。".to_string(),
+                relation: "国内商业化进展".to_string(),
+            },
+        );
+
+        // 正常总编汇总（哪怕遗漏 id=3 也应自动补齐）
+        let reduced = BriefReduceOutput {
+            key_points: vec!["中美 Robotaxi 均迎来规模化临界点".to_string()],
+            sections: vec![
+                BriefReduceSection {
+                    topic: "商业化落地".to_string(),
+                    item_ids: vec![1, 999],
+                },
+                BriefReduceSection {
+                    topic: "端到端技术".to_string(),
+                    item_ids: vec![2],
+                },
+            ],
+        };
+        let digest = assemble_reduced_brief(Some(reduced), &[1, 2, 3], &written, "默认栏目");
+        assert_eq!(digest.key_points.len(), 1);
+        let total_items: usize = digest.sections.iter().map(|s| s.items.len()).sum();
+        assert_eq!(total_items, 3, "假 id 应过滤，遗漏条目应自动补回");
+
+        // 总编汇总失败时（None）应保留全部深度摘要并按建议主题分组
+        let fallback = assemble_reduced_brief(None, &[1, 2, 3], &written, "默认栏目");
+        assert_eq!(fallback.sections.len(), 2);
+        assert!(!fallback.key_points.is_empty());
+        assert_eq!(fallback.sections[0].items.len(), 2);
+        assert_eq!(
+            fallback.sections[0].items[0].summary,
+            "Waymo 扩大旧金山无人车队规模至 2000 辆。"
+        );
     }
 }
