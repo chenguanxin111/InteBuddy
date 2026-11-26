@@ -1041,35 +1041,62 @@ const BRIEF_PROMPT: &str = r#"你是 InteBuddy 的情报简报编辑。输入包
 {"keyPoints":["3-5 条要点"],"sections":[{"topic":"主题","items":[{"id":123,"summary":"一句话摘要","relation":"与用户关注点的关系"}]}]}
 
 规则：
-1. 只能使用输入条目中的信息，不得编造日期、数字、报名入口或链接。
-2. 每条 summary 不超过 60 字，用中文陈述事实；有 eventGroup 时优先以事件为单位归纳，避免同一事件在多个 section 重复。
-3. relation 参考该条的 recommendReason，用一句话说清"与用户关注点的关系"。
-4. 按主题分组，主题不超过 4 个；每条至少归入一个主题。
-5. keyPoints 用 3-5 条概括本期最重要的信息。
+1. 只能使用输入条目中的信息，严禁编造输入中未出现过的任何日期、数字、指标、报名入口或链接。
+2. 每条 summary 用中文陈述事实，并按信息密度分层：
+   - 常规快讯：60-90 字讲清核心事实；
+   - webFetched=true（已精读原文）或涉及重要技术/行业突破的重点条目：可扩展到 100-160 字，优先提炼原文中的关键数字、基准指标、版本节点、机构/产品进展或核心论据。
+3. relation 参考该条的 recommendReason，用一句话说清"与用户关注点的关系"，不超过 30 字。
+4. 按主题分组，优先贴合任务的 angles 与 topics，并参考 eventGroup 归组，主题最多 4 个；输入的每一条 selected 条目都必须且仅归入一个分组，不得遗漏、重复或编造不存在的条目 id。
+5. keyPoints 3-5 条：做跨条目的核心洞察与趋势综合，概括本期最重要的变化或结论，并明确对应具体事件或关键事实；禁止对单条标题做机械复述。
 6. 输入可能包含用户身份背景与期望阅读风格：它们只用于调节表达深度、术语解释程度和 relation 的写法（可更贴合其专业视角），严禁据此隐藏、删减或弱化任何已入选条目的关键事实。
 7. 只输出 JSON，不要解释或代码块标记。"#;
 
 /// 根据入选条目生成简报结构。
+/// today / goal / angles 用于让模型对齐时效、监控目标与关注维度；
 /// identity 与 reading_style 只影响表达深度、术语解释与 relation 写法，绝不删减事实。
 pub async fn generate_brief(
     cfg: &LlmConfig,
     task_name: &str,
+    today: &str,
+    goal: &str,
+    angles: &[String],
     items: &serde_json::Value,
     identity: &str,
     reading_style: &str,
 ) -> Result<BriefDigest, String> {
     let payload = serde_json::to_string(items).map_err(|e| format!("序列化条目失败: {e}"))?;
-    let mut user = format!("任务：{task_name}\n");
+    let mut user = format!("任务名称：{task_name}\n当前日期：{today}\n");
+    if !goal.trim().is_empty() {
+        user.push_str(&format!("监控目标：{}\n", goal.trim()));
+    }
+    if !angles.is_empty() {
+        user.push_str(&format!("关注维度：{}\n", angles.join("、")));
+    }
     if !identity.trim().is_empty() {
         user.push_str(&format!("用户身份与专业背景：{}\n", identity.trim()));
     }
     if !reading_style.trim().is_empty() {
         user.push_str(&format!("期望阅读风格：{}\n", reading_style.trim()));
     }
-    user.push_str(&format!("候选条目：{payload}"));
+    user.push_str(&format!("精选候选条目：{payload}"));
 
     let content = post_chat(cfg, BRIEF_PROMPT, &user, true).await?;
-    serde_json::from_str(strip_fences(&content)).map_err(|e| format!("解析简报失败: {e}"))
+    let text = strip_fences(&content);
+    if let Ok(digest) = serde_json::from_str::<BriefDigest>(text) {
+        return Ok(digest);
+    }
+    // 容忍模型在 JSON 前后附带说明文字：截取首个 { 到最后一个 } 再试一次
+    let start = text
+        .find('{')
+        .ok_or_else(|| "解析简报失败: 结果中未找到 JSON 对象".to_string())?;
+    let end = text
+        .rfind('}')
+        .ok_or_else(|| "解析简报失败: 结果中未找到 JSON 结束括号".to_string())?;
+    if end <= start {
+        return Err("解析简报失败: JSON 结构异常".to_string());
+    }
+    serde_json::from_str::<BriefDigest>(&text[start..=end])
+        .map_err(|e| format!("解析简报失败: {e}"))
 }
 
 const DISTILL_PROMPT: &str = r#"你是 InteBuddy 的任务级品味提炼器。输入：任务名称、该任务最近几条未聚合的用户反馈（每条含标题、摘要前150字、动作 up/down/comment、用户短评），以及该任务已有生效规则。
@@ -1561,6 +1588,27 @@ mod tests {
         let draft: TaskDraft = serde_json::from_str(raw).unwrap();
         assert_eq!(draft.goal, "");
         assert!(draft.angles.is_empty());
+    }
+
+    #[test]
+    fn brief_prompt_enforces_layered_density_and_synthesis() {
+        assert!(BRIEF_PROMPT.contains("60-90 字"), "缺少常规快讯的 60-90 字分层");
+        assert!(
+            BRIEF_PROMPT.contains("100-160 字"),
+            "缺少重点条目 100-160 字的扩展分层"
+        );
+        assert!(
+            BRIEF_PROMPT.contains("跨条目的核心洞察与趋势综合"),
+            "缺少 keyPoints 跨条目综合要求"
+        );
+        assert!(
+            BRIEF_PROMPT.contains("严禁编造输入中未出现过的任何日期、数字、指标"),
+            "缺少严禁编造事实约束"
+        );
+        assert!(
+            BRIEF_PROMPT.contains("必须且仅归入一个分组"),
+            "缺少每条精选条目必须且仅归入一个分组的要求"
+        );
     }
 
     #[test]

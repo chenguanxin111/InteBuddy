@@ -653,7 +653,7 @@ pub async fn run_task(
             seen
         };
         emit_progress(app, task_id, step::PLAN, status::DONE,
-            &format!("规划 {} 路检索（{}）：{}", plan.queries.len(), sources.join("、"), plan.rationale));
+            &format!("规划 {} 路检索，覆盖信源：{}；规划思路：{}", plan.queries.len(), sources.join("、"), plan.rationale));
     }
 
     // 若规划产出了针对已记入 missing 的源的查询，移除该查询避免无效抓取
@@ -698,8 +698,15 @@ pub async fn run_task(
         let conn = db.lock().map_err(|e| e.to_string())?;
         filtered_count += mark_merged_duplicates(&conn, run_id, &merged_away);
     }
+    // 多源均衡配额：先按信源轮询保底，再按全局分数补齐到 20 条
+    let batch = select_balanced_batch(clustered.clone(), 20);
     emit_progress(app, task_id, step::DEDUPE, status::DONE,
-        &format!("去重与基础过滤后剩 {} 条候选，同事件聚类后 {} 条", clustered.len() + merged_away.len(), clustered.len()));
+        &format!(
+            "近重复归并 {} 条，{} 条均衡候选进入语义审校（聚类后共 {} 条）",
+            merged_away.len(),
+            batch.len(),
+            clustered.len()
+        ));
 
     // Step 3 · Round 1 语义审校 + 缺口诊断（selected / filtered / missingAngles / followUpQueries / deepReadIds）
     emit_progress(app, task_id, step::RERANK, status::RUNNING, "正在语义审校与缺口诊断");
@@ -710,8 +717,6 @@ pub async fn run_task(
     } else {
         String::new()
     };
-    // 多源均衡配额：先按信源轮询保底，再按全局分数补齐到 20 条
-    let batch = select_balanced_batch(clustered.clone(), 20);
     let (outcome, rerank_degraded) = if batch.is_empty() {
         (crate::agent::rerank::RerankOutcome::default(), false)
     } else {
@@ -808,6 +813,7 @@ pub async fn run_task(
         if supplementary.is_empty() {
             emit_progress(app, task_id, step::REFLECT, status::DONE, "未产出有效的补搜查询，沿用首轮结果");
         } else {
+            let reflect_route_count = supplementary.len();
             // 时间窗按需放宽到 2 倍，最长 30 天
             let reflect_days = (task.window_days.max(1) * 2).min(30);
             let reflect_since = chrono::Utc::now().timestamp() - reflect_days * 86400;
@@ -855,7 +861,11 @@ pub async fn run_task(
             if scored2.is_empty() {
                 // 补搜没有带回任何新候选：不再对同一批首轮结果重复调用模型
                 emit_progress(app, task_id, step::REFLECT, status::DONE,
-                    "Round 2 补搜未发现新候选，沿用首轮筛选结果");
+                    &format!(
+                        "Round 2 补搜（{} 路）新抓回 {} 条，未发现新候选，沿用首轮筛选结果",
+                        reflect_route_count,
+                        fetched2.len()
+                    ));
             } else {
                 // 合并候选：第一轮已入选条目 + 第二轮新候选（seen_ids 已排除第一轮出现过的 id）
                 let first_kept: Vec<crate::agent::Candidate> = selected.clone();
@@ -907,10 +917,24 @@ pub async fn run_task(
                             outcome2.deep_read_ids.len()
                         ));
                 }
+                emit_progress(app, task_id, step::REFLECT, status::DONE,
+                    &format!(
+                        "Round 2 补搜完成：{} 路补搜、新抓回 {} 条，最终入选 {} 条",
+                        reflect_route_count,
+                        fetched2.len(),
+                        selected.len()
+                    ));
             }
-            emit_progress(app, task_id, step::REFLECT, status::DONE,
-                &format!("Round 2 补搜完成：最终入选 {} 条", selected.len()));
         }
+    } else if available.is_empty() || all_sources_failed {
+        emit_progress(app, task_id, step::REFLECT, status::WARN,
+            "可用信源异常（未配置或全部抓取失败），已跳过缺口补搜");
+    } else {
+        emit_progress(app, task_id, step::REFLECT, status::DONE,
+            &format!(
+                "首轮覆盖充分（入选 {} 条，无缺失维度与追搜意图），无需缺口补搜",
+                selected.len()
+            ));
     }
 
     // Step 5 · 撰稿前精准原文精读（最多 5 篇，失败静默回退原摘要）
@@ -964,9 +988,12 @@ pub async fn run_task(
                 .collect::<Vec<_>>()
         );
 
-        let result = match llm::generate_brief(
+        let (raw_digest, degraded) = match llm::generate_brief(
             cfg,
             &task.name,
+            &today,
+            &task.goal,
+            &task.angles,
             &payload,
             &profile.identity,
             &profile.reading_style,
@@ -979,12 +1006,15 @@ pub async fn run_task(
                 (fallback_digest(&task.name, &selected), true)
             }
         };
-        if result.1 {
+        // 代码级防漏条：假 id/重复剔除 + 遗漏条目自动补回，确保 100% 覆盖
+        let digest = reconcile_brief_digest(raw_digest, &selected, "其他动态");
+        if degraded {
             emit_progress(app, task_id, step::BRIEF, status::WARN, "简报生成失败，已降级为原始列表");
         } else {
-            emit_progress(app, task_id, step::BRIEF, status::DONE, "决策级简报生成完成");
+            emit_progress(app, task_id, step::BRIEF, status::DONE,
+                &format!("深度简报综编完成：{} 条精选条目已全部纳入", selected.len()));
         }
-        result
+        (digest, degraded)
     };
 
     let view = {
@@ -1915,6 +1945,118 @@ fn mark_merged_duplicates(
     merged.len()
 }
 
+/// 代码级防漏条校验：剔除模型编造的假 id 与跨分组重复 id（保留首次出现），
+/// 补回所有被遗漏的真实 selected 条目（优先放入同 eventGroup 分组，否则「其他动态」），
+/// 移除清理后变空的分组，确保精选条目 100% 呈现在简报中。
+fn reconcile_brief_digest(
+    mut digest: BriefDigest,
+    selected: &[crate::agent::Candidate],
+    fallback_topic: &str,
+) -> BriefDigest {
+    let valid: HashMap<i64, &crate::agent::Candidate> = selected
+        .iter()
+        .map(|candidate| (candidate.id, candidate))
+        .collect();
+    let catch_all_topic = {
+        let topic = fallback_topic.trim();
+        if topic.is_empty() {
+            "其他动态".to_string()
+        } else {
+            topic.to_string()
+        }
+    };
+
+    let mut seen: HashSet<i64> = HashSet::new();
+    for section in &mut digest.sections {
+        // 假 id 与跨分组重复 id 一并剔除，保留首次出现
+        section
+            .items
+            .retain(|item| valid.contains_key(&item.id) && seen.insert(item.id));
+        for item in &mut section.items {
+            if let Some(candidate) = valid.get(&item.id).copied() {
+                if item.summary.trim().is_empty() {
+                    item.summary = brief_fallback_summary(candidate);
+                }
+                if item.relation.trim().is_empty() {
+                    item.relation = brief_fallback_relation(candidate);
+                }
+            }
+        }
+    }
+    digest.sections.retain(|section| !section.items.is_empty());
+    // 非空但标题为空的保留分组统一回退为兜底标题，避免前端出现空分组名
+    for section in &mut digest.sections {
+        if section.topic.trim().is_empty() {
+            section.topic = catch_all_topic.clone();
+        }
+    }
+
+    for candidate in selected {
+        if seen.contains(&candidate.id) {
+            continue;
+        }
+        let event_group = candidate
+            .detail
+            .get("eventGroup")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|group| !group.is_empty())
+            .map(str::to_string);
+        let item = llm::BriefItemRef {
+            id: candidate.id,
+            summary: brief_fallback_summary(candidate),
+            relation: brief_fallback_relation(candidate),
+        };
+        let target = event_group
+            .and_then(|group| digest.sections.iter().position(|section| section.topic == group));
+        match target {
+            Some(index) => digest.sections[index].items.push(item),
+            None => {
+                if let Some(section) = digest
+                    .sections
+                    .iter_mut()
+                    .find(|section| section.topic == catch_all_topic)
+                {
+                    section.items.push(item);
+                } else {
+                    digest.sections.push(llm::BriefSection {
+                        topic: catch_all_topic.clone(),
+                        items: vec![item],
+                    });
+                }
+            }
+        }
+        seen.insert(candidate.id);
+    }
+
+    digest
+}
+
+fn brief_fallback_summary(candidate: &crate::agent::Candidate) -> String {
+    let text = candidate.item.snippet.trim();
+    if text.is_empty() {
+        let chars: Vec<char> = candidate.item.title.chars().collect();
+        return chars.iter().take(40).collect();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() > 80 {
+        format!("{}…", chars[..80].iter().collect::<String>())
+    } else {
+        text.to_string()
+    }
+}
+
+fn brief_fallback_relation(candidate: &crate::agent::Candidate) -> String {
+    candidate
+        .detail
+        .get("recommendReason")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "与本期关注重点相关".to_string())
+}
+
 fn fallback_digest(task_name: &str, selected: &[crate::agent::Candidate]) -> BriefDigest {
     let items = selected
         .iter()
@@ -2129,6 +2271,95 @@ mod tests {
             batch.windows(2).all(|w| w[0].score >= w[1].score),
             "返回批次必须按分数降序排列"
         );
+    }
+
+    #[test]
+    fn reconcile_brief_digest_filters_fake_and_backfills_selected() {
+        let mut c1 = candidate(1, "tavily", "条目一", 0.9);
+        c1.detail["recommendReason"] = serde_json::json!("覆盖核心扩产信号");
+        let mut c3 = candidate(3, "exa", "条目三", 0.7);
+        c3.detail["recommendReason"] = serde_json::json!("补充价格趋势");
+        let selected = vec![
+            c1,
+            candidate(2, "rss", "条目二", 0.8),
+            c3,
+            candidate(4, "arxiv", "条目四", 0.6),
+        ];
+
+        let digest = BriefDigest {
+            key_points: Vec::new(),
+            sections: vec![
+                llm::BriefSection {
+                    topic: "半导体".to_string(),
+                    items: vec![
+                        llm::BriefItemRef {
+                            id: 1,
+                            summary: String::new(),
+                            relation: String::new(),
+                        },
+                        llm::BriefItemRef {
+                            id: 2,
+                            summary: "模型摘要".to_string(),
+                            relation: "模型关系".to_string(),
+                        },
+                    ],
+                },
+                llm::BriefSection {
+                    topic: "重复分区".to_string(),
+                    items: vec![
+                        llm::BriefItemRef {
+                            id: 2,
+                            summary: "重复".to_string(),
+                            relation: "重复".to_string(),
+                        },
+                        llm::BriefItemRef {
+                            id: 999,
+                            summary: "编造条目".to_string(),
+                            relation: "假".to_string(),
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let out = reconcile_brief_digest(digest, &selected, "其他动态");
+        assert_eq!(out.sections.len(), 2, "空分组应被移除");
+        assert_eq!(out.sections[0].topic, "半导体");
+        assert_eq!(
+            out.sections[0]
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "假 id 与跨分组重复 id 应被剔除"
+        );
+        assert!(
+            !out.sections[0].items[0].summary.trim().is_empty(),
+            "被遗漏条目的空摘要应回退为精简原摘要"
+        );
+        assert_eq!(out.sections[0].items[0].relation, "覆盖核心扩产信号");
+
+        let catch_all = out
+            .sections
+            .iter()
+            .find(|section| section.topic == "其他动态")
+            .expect("应创建其他动态分组");
+        assert_eq!(
+            catch_all.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![3, 4],
+            "模型遗漏的真实 selected 条目应自动补回"
+        );
+        assert_eq!(catch_all.items[0].relation, "补充价格趋势");
+        assert_eq!(catch_all.items[1].relation, "与本期关注重点相关");
+
+        let mut ids: Vec<i64> = out
+            .sections
+            .iter()
+            .flat_map(|section| section.items.iter().map(|item| item.id))
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3, 4], "精选条目必须 100% 覆盖且不重复");
     }
 
     #[test]

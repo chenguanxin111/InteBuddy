@@ -10,21 +10,21 @@ const STEP_ORDER: RunStep[] = [
   "plan",
   "search",
   "dedupe",
-  "fetch",
   "rerank",
   "reflect",
+  "fetch",
   "brief",
   "done",
 ];
 
 const STEP_LABELS: Record<RunStep, string> = {
-  plan: "规划检索策略",
-  search: "多源并发抓取",
-  dedupe: "去重与基础过滤",
-  fetch: "自主抓取原文",
-  rerank: "语义审校重排",
-  reflect: "反思补搜",
-  brief: "生成简报",
+  plan: "规划多视角策略",
+  search: "首轮并发检索",
+  dedupe: "去重聚类与均衡初筛",
+  rerank: "语义审校与缺口诊断",
+  reflect: "缺口补搜与复核",
+  fetch: "精读重点原文",
+  brief: "深度简报综编",
   done: "执行完成",
 };
 

@@ -488,9 +488,9 @@ export type RunStep =
   | "plan"
   | "search"
   | "dedupe"
-  | "fetch"
   | "rerank"
   | "reflect"
+  | "fetch"
   | "brief"
   | "done";
 
