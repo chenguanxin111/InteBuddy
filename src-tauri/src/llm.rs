@@ -1935,7 +1935,7 @@ const DISTILL_PROMPT: &str = r#"你是 InteBuddy 的任务级品味提炼器。�
 2. 不要把某一篇新闻里的单个公司名或人名当成永久封杀规则，否则会形成信息茧房。
 3. 如果反馈彼此无关、没有共同规律，或用户短评只是随意感叹（如「不错」「看看」）没有明确取舍，或与已有规则重复，直接返回 shouldPropose 为 false，宁缺毋滥。
 4. 严禁编造反馈里没有出现过的原因。
-5. direction 只能是 prefer 或 avoid；shouldPropose 为 false 时 ruleText 与 reason 可为空。
+5. direction 只能是 prefer 或 avoid：若规则核心诉求是排除、剔除、过滤、减少或不要推送某类内容（如「剔除无关主题」「减少宣传通稿」），direction 必须为 avoid；若核心诉求是优先保留、多看某类内容，才用 prefer；shouldPropose 为 false 时 ruleText 与 reason 可为空。
 6. 只输出 JSON，不要解释或代码块标记。"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

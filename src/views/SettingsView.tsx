@@ -16,11 +16,12 @@ import RssManager from "../components/RssManager";
 
 const HOURS = Array.from({ length: 24 }, (_, index) => index);
 
-type SettingsTab = "model" | "providers" | "background";
+type SettingsTab = "model" | "providers" | "rss" | "background";
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: "model", label: "模型服务" },
   { id: "providers", label: "情报源" },
+  { id: "rss", label: "RSS 订阅" },
   { id: "background", label: "通知与后台" },
 ];
 
@@ -429,29 +430,34 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
         ) : null}
 
         {tab === "providers" ? (
-          <>
-            <section className="doc-section">
-              <div className="doc-section-head">
-                <h2>检索信源</h2>
-                <span className="doc-section-sub">启用并配置后可在监控任务中使用</span>
-              </div>
-              {providerError ? <p className="err">{providerError}</p> : null}
+          <section className="doc-section">
+            <div className="doc-section-head">
+              <h2>检索信源</h2>
+              <span className="doc-section-sub">
+                启用并配置后可在监控任务中使用；RSS 具体订阅列表请在「RSS 订阅」分页管理
+              </span>
+            </div>
+            {providerError ? <p className="err">{providerError}</p> : null}
 
-              <div className="provider-grid">
-                {providers.map((meta) => (
-                  <ProviderCard key={meta.id} meta={meta} onChanged={handleProvidersChanged} />
-                ))}
-              </div>
-            </section>
+            <div className="provider-grid">
+              {providers.map((meta) => (
+                <ProviderCard key={meta.id} meta={meta} onChanged={handleProvidersChanged} />
+              ))}
+            </div>
+          </section>
+        ) : null}
 
-            <section className="doc-section">
-              <div className="doc-section-head">
-                <h2>RSS 订阅源</h2>
-                <span className="doc-section-sub">支持 RSS 与 Atom 订阅链接</span>
-              </div>
-              <RssManager feeds={feeds} onChanged={handleProvidersChanged} />
-            </section>
-          </>
+        {tab === "rss" ? (
+          <section className="doc-section">
+            <div className="doc-section-head">
+              <h2>RSS 订阅源</h2>
+              <span className="doc-section-sub">
+                共 {feeds.length} 个订阅源（已启用 {feeds.filter((f) => f.enabled).length} 个）· 支持 RSS 与 Atom
+              </span>
+            </div>
+            {providerError ? <p className="err">{providerError}</p> : null}
+            <RssManager feeds={feeds} onChanged={handleProvidersChanged} />
+          </section>
         ) : null}
 
         {tab === "background" ? (

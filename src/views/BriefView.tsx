@@ -334,7 +334,13 @@ export default function BriefView({
                     : "全局品味建议"}
                 </span>
                 <span className={`taste-pill ${pendingBanner.delta >= 0 ? "prefer" : "avoid"}`}>
-                  {pendingBanner.delta >= 0 ? "优先多推" : "尽量少推"}
+                  {pendingBanner.kind === "rule"
+                    ? pendingBanner.delta >= 0
+                      ? "偏好规则"
+                      : "排除规则"
+                    : pendingBanner.delta >= 0
+                      ? "优先多推"
+                      : "尽量少推"}
                 </span>
               </div>
               <div className="taste-banner-rule">{pendingBanner.ruleText}</div>

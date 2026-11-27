@@ -12,32 +12,71 @@ use crate::tools::web_fetch::strip_html;
 
 const USER_AGENT: &str = "InteBuddy/0.1 (RSS reader; local personal agent)";
 
-const PRESET_SEEDED_KEY: &str = "rss.preset_seeded_v1";
+const PRESET_SEEDED_V1_KEY: &str = "rss.preset_seeded_v1";
+const PRESET_SEEDED_V2_KEY: &str = "rss.preset_seeded_v2";
 
-/// 开箱预置的精选公开 RSS/Atom 订阅源（仅首次且 rss_feeds 为空时写入一次，用户删除后不复活）
+/// 开箱预置的多领域公开 RSS/Atom 订阅源（覆盖科技 / 体育 / 游戏 / 政经 / 娱乐，均已实测可用；
+/// 仅初始化或从 v1 升级时按 URL 去重写入一次，用户删除后不复活）
 const PRESET_FEEDS: &[(&str, &str, &[&str])] = &[
-    ("美团技术团队", "https://tech.meituan.com/feed/", &["工程博客", "架构", "算法"]),
-    ("IT之家", "https://www.ithome.com/rss/", &["科技快讯", "硬件", "半导体"]),
-    ("少数派", "https://sspai.com/feed", &["数码", "效率", "软件"]),
-    ("阮一峰的网络日志", "https://www.ruanyifeng.com/blog/atom.xml", &["工程", "开源", "科技周刊"]),
-    ("Hugging Face Blog", "https://huggingface.co/blog/feed.xml", &["AI", "开源模型", "LLM"]),
-    ("OpenAI News", "https://openai.com/news/rss.xml", &["AI", "大模型", "一手官方"]),
-    ("NVIDIA Blog", "https://blogs.nvidia.com/feed/", &["GPU", "算力", "AI", "自动驾驶"]),
-    ("Hacker News Frontpage", "https://hnrss.org/frontpage", &["科技", "开源", "极客"]),
-    ("arXiv cs.AI", "https://rss.arxiv.org/rss/cs.AI", &["AI", "学术论文", "arXiv"]),
-    ("arXiv cs.RO", "https://rss.arxiv.org/rss/cs.RO", &["机器人", "具身智能", "自动驾驶", "arXiv"]),
+    // 1. 科技（全球 + 中国大陆）
+    ("The Verge", "https://www.theverge.com/rss/index.xml", &["科技", "全球"]),
+    ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/index", &["科技", "全球"]),
+    ("TechCrunch", "https://techcrunch.com/feed/", &["科技", "全球", "创投"]),
+    ("Wired", "https://www.wired.com/feed/rss", &["科技", "全球"]),
+    ("Hacker News", "https://news.ycombinator.com/rss", &["科技", "全球", "极客"]),
+    ("BBC Technology", "https://feeds.bbci.co.uk/news/technology/rss.xml", &["科技", "全球"]),
+    ("Bloomberg Technology", "https://www.bloomberg.com/feeds/technology/news.rss", &["科技", "全球", "商业"]),
+    ("OpenAI News", "https://openai.com/news/rss.xml", &["科技", "全球", "AI"]),
+    ("36氪", "https://www.36kr.com/feed", &["科技", "中国大陆", "创投"]),
+    ("虎嗅", "https://rsshub.rssforever.com/huxiu/article", &["科技", "中国大陆", "商业"]),
+    ("量子位", "https://www.qbitai.com/feed", &["科技", "中国大陆", "AI"]),
+    ("爱范儿", "https://www.ifanr.com/feed", &["科技", "中国大陆", "消费电子"]),
+    ("钛媒体", "https://www.tmtpost.com/rss", &["科技", "中国大陆", "商业"]),
+    // 2. 体育（全球 + 中国大陆）
+    ("BBC Sport", "https://feeds.bbci.co.uk/sport/rss.xml", &["体育", "全球"]),
+    ("BBC Football", "https://feeds.bbci.co.uk/sport/football/rss.xml", &["体育", "全球", "足球"]),
+    ("The Athletic", "https://theathletic.com/rss-feed/", &["体育", "全球"]),
+    ("Yahoo Sports", "https://sports.yahoo.com/general/news/rss/", &["体育", "全球"]),
+    ("Sky Sports", "https://www.skysports.com/rss/12040", &["体育", "全球"]),
+    ("中新网体育", "https://www.chinanews.com.cn/rss/sports.xml", &["体育", "中国大陆"]),
+    // 3. 游戏（全球 + 中国大陆）
+    ("Kotaku", "https://kotaku.com/rss", &["游戏", "全球"]),
+    ("Polygon", "https://www.polygon.com/rss/index.xml", &["游戏", "全球"]),
+    ("PC Gamer", "https://www.pcgamer.com/rss/", &["游戏", "全球"]),
+    ("Rock, Paper, Shotgun", "https://www.rockpapershotgun.com/feed/", &["游戏", "全球"]),
+    ("Eurogamer", "https://www.eurogamer.net/feed", &["游戏", "全球"]),
+    ("IGN", "https://www.ign.com/rss/v2/articles/feed", &["游戏", "全球"]),
+    ("3DM 新闻中心", "https://rsshub.rssforever.com/3dmgame/news", &["游戏", "中国大陆"]),
+    // 4. 政经（全球 + 中国大陆）
+    ("BBC Politics", "https://feeds.bbci.co.uk/news/politics/rss.xml", &["政经", "全球", "政治"]),
+    ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml", &["政经", "全球", "商业"]),
+    ("New York Times - Business", "https://rss.nytimes.com/services/xml/rss/nyt/Business.xml", &["政经", "全球", "商业"]),
+    ("Bloomberg Politics", "https://www.bloomberg.com/feeds/politics/news.rss", &["政经", "全球", "政治"]),
+    ("Bloomberg Markets", "https://www.bloomberg.com/feeds/markets/news.rss", &["政经", "全球", "金融"]),
+    ("Politico", "https://rss.politico.com/politics-news.xml", &["政经", "全球", "政治"]),
+    ("The Economist - Business", "http://www.economist.com/rss/business_rss.xml", &["政经", "全球", "商业"]),
+    ("华尔街见闻", "https://feed.wallstreetcn.com/wallstreetcn/news/global", &["政经", "中国大陆", "金融"]),
+    ("第一财经", "https://rsshub.rssforever.com/yicai/latest", &["政经", "中国大陆", "财经"]),
+    // 5. 娱乐（全球）
+    ("BBC Entertainment & Arts", "https://feeds.bbci.co.uk/news/entertainment_and_arts/rss.xml", &["娱乐", "全球"]),
+    ("The Hollywood Reporter", "https://www.hollywoodreporter.com/feed/", &["娱乐", "全球", "影视"]),
+    ("TMZ", "https://www.tmz.com/rss.xml", &["娱乐", "全球"]),
+    ("Variety", "https://variety.com/feed/", &["娱乐", "全球", "影视"]),
 ];
 
-/// 首次初始化且订阅表为空时写入预置 RSS 源；通过 settings 标记保证只执行一次，用户删除后不会复活。
+/// 首次初始化或从 v1 预置升级时写入五分类预置 RSS 源；
+/// 通过 settings 标记保证每版本只执行一次，用户删除后不会复活。
 pub fn seed_preset_feeds_once(conn: &Connection) -> rusqlite::Result<usize> {
-    if crate::settings::get(conn, PRESET_SEEDED_KEY).as_deref() == Some("1") {
+    if crate::settings::get(conn, PRESET_SEEDED_V2_KEY).as_deref() == Some("1") {
         return Ok(0);
     }
 
+    let from_v1 = crate::settings::get(conn, PRESET_SEEDED_V1_KEY).as_deref() == Some("1");
     let existing_count: i64 =
         conn.query_row("SELECT COUNT(*) FROM rss_feeds", [], |row| row.get(0))?;
-    if existing_count > 0 {
-        crate::settings::set(conn, PRESET_SEEDED_KEY, "1")?;
+    if existing_count > 0 && !from_v1 {
+        crate::settings::set(conn, PRESET_SEEDED_V1_KEY, "1")?;
+        crate::settings::set(conn, PRESET_SEEDED_V2_KEY, "1")?;
         return Ok(0);
     }
 
@@ -50,7 +89,8 @@ pub fn seed_preset_feeds_once(conn: &Connection) -> rusqlite::Result<usize> {
         )?;
         inserted += affected;
     }
-    crate::settings::set(conn, PRESET_SEEDED_KEY, "1")?;
+    crate::settings::set(conn, PRESET_SEEDED_V1_KEY, "1")?;
+    crate::settings::set(conn, PRESET_SEEDED_V2_KEY, "1")?;
     Ok(inserted)
 }
 
@@ -264,7 +304,7 @@ pub async fn fetch_feed(
 ) -> Result<Vec<NewItem>, String> {
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(12))
         .build()
         .map_err(|e| format!("创建请求客户端失败: {e}"))?;
 
@@ -867,11 +907,20 @@ mod tests {
         assert_eq!(second, 0);
         assert!(list(&conn).unwrap().is_empty());
 
-        // 若数据库原本已有用户自定义源，同样跳过预置
+        // 若数据库原本已有用户自定义源且未走过 v1 预置，同样跳过预置
         let conn2 = Connection::open_in_memory().unwrap();
         conn2.execute_batch(include_str!("../schema.sql")).unwrap();
         save(&conn2, None, "自定义源", "https://example.com/feed.xml", &[], true).unwrap();
         assert_eq!(seed_preset_feeds_once(&conn2).unwrap(), 0);
         assert_eq!(list(&conn2).unwrap().len(), 1);
+
+        // 老用户从 v1 升级到 v2：按 URL 去重增量补齐五分类新预置源
+        let conn3 = Connection::open_in_memory().unwrap();
+        conn3.execute_batch(include_str!("../schema.sql")).unwrap();
+        crate::settings::set(&conn3, PRESET_SEEDED_V1_KEY, "1").unwrap();
+        save(&conn3, None, "OpenAI News", "https://openai.com/news/rss.xml", &["AI".to_string()], true).unwrap();
+        let upgraded = seed_preset_feeds_once(&conn3).unwrap();
+        assert_eq!(upgraded, PRESET_FEEDS.len() - 1);
+        assert_eq!(seed_preset_feeds_once(&conn3).unwrap(), 0);
     }
 }

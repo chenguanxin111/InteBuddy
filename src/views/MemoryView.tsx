@@ -558,7 +558,13 @@ export default function MemoryView({ refreshSignal = 0 }: { refreshSignal?: numb
 
                       <div className="mem-row-meta">
                         <span className={`nb-tag ${prefer ? "neutral" : "avoid"}`}>
-                          {prefer ? "多推" : "少推"}
+                          {pref.kind === "rule"
+                            ? prefer
+                              ? "偏好规则"
+                              : "排除规则"
+                            : prefer
+                              ? "多推"
+                              : "少推"}
                         </span>
                         <span
                           className="mem-row-weight"
