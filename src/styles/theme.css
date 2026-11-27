@@ -3118,6 +3118,21 @@ body {
   word-break: break-all;
 }
 
+.rss-test-result {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.rss-test-result.ok {
+  color: var(--text-secondary);
+}
+
+.rss-test-result.bad {
+  color: var(--danger);
+}
+
 .rss-actions {
   display: flex;
   align-items: center;

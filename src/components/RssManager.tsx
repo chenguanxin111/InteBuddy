@@ -20,6 +20,7 @@ const EMPTY_FORM: Form = { id: null, name: "", url: "", tags: "", enabled: true 
 
 const MAIN_CATEGORIES = ["科技", "体育", "游戏", "政经", "娱乐"] as const;
 type CategoryFilter = "全部" | (typeof MAIN_CATEGORIES)[number] | "其他";
+type TestResult = { ok: boolean; text: string };
 
 /** 将订阅源归入五大主类（科技/体育/游戏/政经/娱乐），未命中时归为「其他」 */
 function classifyFeed(feed: RssFeed): (typeof MAIN_CATEGORIES)[number] | "其他" {
@@ -53,6 +54,7 @@ export default function RssManager({ feeds, onChanged }: Props) {
   const [detecting, setDetecting] = useState(false);
   const [candidates, setCandidates] = useState<DiscoveredFeed[]>([]);
   const [testingId, setTestingId] = useState<number | null>(null);
+  const [testResults, setTestResults] = useState<Record<number, TestResult>>({});
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const formRef = useRef<HTMLDivElement | null>(null);
@@ -190,6 +192,7 @@ export default function RssManager({ feeds, onChanged }: Props) {
       });
       setForm(EMPTY_FORM);
       setCandidates([]);
+      setTestResults({});
       setMessage("订阅源已保存");
       onChanged();
     } catch (e) {
@@ -261,14 +264,26 @@ export default function RssManager({ feeds, onChanged }: Props) {
     setTestingId(feed.id);
     setMessage("");
     setError("");
+    setTestResults((prev) => {
+      const next = { ...prev };
+      delete next[feed.id];
+      return next;
+    });
     try {
       const result = await testRssFeed(feed.url);
       const sample = result.firstTitle ? ` · ${result.firstTitle}` : "";
-      setMessage(
-        `「${feed.name}」连通正常 · ${result.latencyMs}ms · 样本 ${result.sampleCount} 条${sample}`
-      );
+      setTestResults((prev) => ({
+        ...prev,
+        [feed.id]: {
+          ok: true,
+          text: `连通正常 · ${result.latencyMs}ms · 样本 ${result.sampleCount} 条${sample}`,
+        },
+      }));
     } catch (e) {
-      setError(String(e));
+      setTestResults((prev) => ({
+        ...prev,
+        [feed.id]: { ok: false, text: `测试失败：${String(e)}` },
+      }));
     } finally {
       setTestingId(null);
     }
@@ -469,6 +484,13 @@ export default function RssManager({ feeds, onChanged }: Props) {
                         {feed.enabled ? null : <span className="badge muted">已停用</span>}
                       </div>
                       <div className="rss-url">{feed.url}</div>
+                      {testResults[feed.id] ? (
+                        <div
+                          className={`rss-test-result ${testResults[feed.id].ok ? "ok" : "bad"}`}
+                        >
+                          {testResults[feed.id].text}
+                        </div>
+                      ) : null}
                       {feed.tags.length ? (
                         <div className="provider-tags">
                           {feed.tags.map((tag) => (
