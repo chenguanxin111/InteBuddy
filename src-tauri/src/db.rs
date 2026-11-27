@@ -41,6 +41,9 @@ pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
     );
     let _ = conn.execute("ALTER TABLE tasks ADD COLUMN angles TEXT", []);
 
+    // 修正历史预置源地址（例如 36 氪 v1 的非 www 地址会返回 HTML 挑战页）
+    let _ = crate::providers::rss::migrate_legacy_urls(&conn);
+
     // 首次启动且订阅列表为空时，预置一批高价值公开 RSS 源供开箱使用与 Agent 选择（仅执行一次，删除后不复活）
     if let Ok(seeded) = crate::providers::rss::seed_preset_feeds_once(&conn) {
         if seeded > 0 {

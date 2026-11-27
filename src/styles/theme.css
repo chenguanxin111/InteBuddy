@@ -34,6 +34,9 @@
   --warn: #a66a1d;
   --warn-bg: #fcf6ec;
   --warn-border: rgba(166, 106, 29, 0.22);
+  --success: #1a7f37;
+  --success-bg: #f0f9f2;
+  --success-border: rgba(26, 127, 55, 0.22);
 
   /* Typography */
   --font-sans: "Inter", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI",
@@ -155,6 +158,10 @@ body {
 
 .status {
   color: var(--text-secondary);
+}
+
+.status.ok {
+  color: var(--success);
 }
 
 .err {
@@ -3126,11 +3133,32 @@ body {
 }
 
 .rss-test-result.ok {
-  color: var(--text-secondary);
+  color: var(--success);
 }
 
 .rss-test-result.bad {
   color: var(--danger);
+}
+
+.rss-test-result summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.rss-test-detail {
+  margin-top: 5px;
+  padding: 7px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
 }
 
 .rss-actions {

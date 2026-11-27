@@ -58,6 +58,7 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
   const [savingLlm, setSavingLlm] = useState(false);
   const [testingIndex, setTestingIndex] = useState<number | null>(null);
   const [llmMsg, setLlmMsg] = useState("");
+  const [llmMsgOk, setLlmMsgOk] = useState(false);
   const [llmError, setLlmError] = useState("");
   const [dragIndex, setDragIndex] = useState<number | null>(null);
 
@@ -188,6 +189,7 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
   async function saveLlm() {
     setSavingLlm(true);
     setLlmMsg("");
+    setLlmMsgOk(false);
     setLlmError("");
     try {
       await saveLlmProviders(
@@ -214,6 +216,7 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
     if (!target) return;
     setTestingIndex(index);
     setLlmMsg("");
+    setLlmMsgOk(false);
     setLlmError("");
     try {
       const result = await testLlmProvider(
@@ -222,10 +225,12 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
         target.model,
         target.apiKey
       );
+      setLlmMsgOk(true);
       setLlmMsg(
         `「${target.name || result.model}」连接成功 · ${result.model} · ${result.latencyMs}ms`
       );
     } catch (e) {
+      setLlmMsgOk(false);
       setLlmError(`「${target.name || target.model || "该供应商"}」${String(e)}`);
     } finally {
       setTestingIndex(null);
@@ -411,7 +416,7 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
             ) : null}
 
             {llmError ? <p className="err">{llmError}</p> : null}
-            {llmMsg ? <p className="status">{llmMsg}</p> : null}
+            {llmMsg ? <p className={llmMsgOk ? "status ok" : "status"}>{llmMsg}</p> : null}
 
             <div className="settings-actions">
               <button type="button" className="nb-btn nb-btn-outline" onClick={addProvider}>

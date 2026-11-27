@@ -1,6 +1,8 @@
 // RSS / Atom 适配器：拉取订阅源、解析条目、按关键词与时间窗做本地筛选
 // 内置零密钥源；订阅源存 rss_feeds 表。
 
+use std::time::Duration;
+
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use rusqlite::{params, Connection};
@@ -11,6 +13,16 @@ use crate::items::NewItem;
 use crate::tools::web_fetch::strip_html;
 
 const USER_AGENT: &str = "InteBuddy/0.1 (RSS reader; local personal agent)";
+
+/// 单次请求超时；连接阶段单独限制，避免不可达源把重试预算全部耗在 TCP 握手。
+const FETCH_TIMEOUT_SECS: u64 = 20;
+const CONNECT_TIMEOUT_SECS: u64 = 10;
+/// 连接失败/超时/429/5xx 的最大重试次数（不含首次请求）。
+const MAX_RETRIES: u32 = 3;
+/// 指数退避基数：400ms → 800ms → 1600ms。
+const RETRY_BASE_DELAY_MS: u64 = 400;
+/// 单个订阅源的总重试预算：超过后立即放弃，避免拖住后续语义审校与撰稿阶段。
+const RETRY_BUDGET_SECS: u64 = 45;
 
 const PRESET_SEEDED_V1_KEY: &str = "rss.preset_seeded_v1";
 const PRESET_SEEDED_V2_KEY: &str = "rss.preset_seeded_v2";
@@ -63,6 +75,23 @@ const PRESET_FEEDS: &[(&str, &str, &[&str])] = &[
     ("TMZ", "https://www.tmz.com/rss.xml", &["娱乐", "全球"]),
     ("Variety", "https://variety.com/feed/", &["娱乐", "全球", "影视"]),
 ];
+
+/// 修正历史预置源中已失效的地址（幂等，每次启动执行）。
+pub fn migrate_legacy_urls(conn: &Connection) -> rusqlite::Result<()> {
+    const OLD_36KR: &str = "https://36kr.com/feed";
+    const NEW_36KR: &str = "https://www.36kr.com/feed";
+
+    // v1 的 36 氪地址不带 www，会返回 HTML 挑战页；规范到 www 域名。
+    conn.execute(
+        "UPDATE rss_feeds SET url = ?1 WHERE url = ?2 AND NOT EXISTS (SELECT 1 FROM rss_feeds WHERE url = ?1)",
+        params![NEW_36KR, OLD_36KR],
+    )?;
+    conn.execute(
+        "DELETE FROM rss_feeds WHERE url = ?1 AND EXISTS (SELECT 1 FROM rss_feeds WHERE url = ?2)",
+        params![OLD_36KR, NEW_36KR],
+    )?;
+    Ok(())
+}
 
 /// 首次初始化或从 v1 预置升级时写入五分类预置 RSS 源；
 /// 通过 settings 标记保证每版本只执行一次，用户删除后不会复活。
@@ -296,36 +325,146 @@ fn merge_feed_results(
     Ok(merged)
 }
 
+/// 可重试错误与致命错误分开：403/404/HTML 挑战页/解析失败不应反复重试。
+enum FeedFetchError {
+    Retryable(String),
+    Fatal(String),
+}
+
+fn build_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| format!("创建请求客户端失败: {e}"))
+}
+
+fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_millis(RETRY_BASE_DELAY_MS.saturating_mul(1u64 << attempt.min(6)))
+}
+
 pub async fn fetch_feed(
     feed: &RssFeed,
     terms: &[String],
     limit: u32,
     since_secs: Option<i64>,
 ) -> Result<Vec<NewItem>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("创建请求客户端失败: {e}"))?;
+    let client = build_client()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(RETRY_BUDGET_SECS);
+    let mut last_error = String::new();
 
+    for attempt in 0..=MAX_RETRIES {
+        if attempt > 0 {
+            let delay = retry_delay(attempt - 1);
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(delay.min(remaining)).await;
+        }
+
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+
+        let result = match tokio::time::timeout(
+            remaining,
+            fetch_feed_once(&client, feed, terms, limit, since_secs),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                last_error = format!(
+                    "请求 {} 超过 {}s 重试预算，已放弃",
+                    feed.url, RETRY_BUDGET_SECS
+                );
+                break;
+            }
+        };
+
+        match result {
+            Ok(items) => return Ok(items),
+            Err(FeedFetchError::Fatal(message)) => return Err(message),
+            Err(FeedFetchError::Retryable(message)) => {
+                last_error = message;
+                if attempt < MAX_RETRIES {
+                    crate::logging::warn(&format!(
+                        "RSS 源「{}」抓取失败（第 {}/{} 次），{}ms 后重试: {}",
+                        feed.name,
+                        attempt + 1,
+                        MAX_RETRIES + 1,
+                        retry_delay(attempt).as_millis(),
+                        last_error
+                    ));
+                }
+            }
+        }
+    }
+
+    if last_error.is_empty() {
+        last_error = format!("请求 {} 失败：重试预算已用尽", feed.url);
+    }
+    Err(last_error)
+}
+
+async fn fetch_feed_once(
+    client: &reqwest::Client,
+    feed: &RssFeed,
+    terms: &[String],
+    limit: u32,
+    since_secs: Option<i64>,
+) -> Result<Vec<NewItem>, FeedFetchError> {
     let res = client
         .get(&feed.url)
         .send()
         .await
-        .map_err(|e| format!("请求 {} 失败: {e}", feed.url))?;
+        .map_err(|e| {
+            let message = format!("请求 {} 失败: {e}", feed.url);
+            if e.is_timeout() || e.is_connect() || e.is_request() {
+                FeedFetchError::Retryable(message)
+            } else {
+                FeedFetchError::Fatal(message)
+            }
+        })?;
 
     let status = res.status();
-    let xml = res
-        .text()
-        .await
-        .map_err(|e| format!("读取 {} 响应失败: {e}", feed.url))?;
+    let content_type = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("未知")
+        .to_string();
+    let xml = res.text().await.map_err(|e| {
+        let message = format!("读取 {} 响应失败: {e}", feed.url);
+        if e.is_timeout() || e.is_connect() || e.is_body() || e.is_decode() || e.is_request() {
+            FeedFetchError::Retryable(message)
+        } else {
+            FeedFetchError::Fatal(message)
+        }
+    })?;
 
     if !status.is_success() {
-        let preview: String = xml.chars().take(120).collect();
-        return Err(format!("订阅源返回 {status}：{preview}"));
+        let preview: String = xml.chars().take(240).collect();
+        let message = format!(
+            "订阅源返回 {status}（Content-Type: {content_type}）：{preview}"
+        );
+        let retryable = matches!(status.as_u16(), 408 | 425 | 429) || status.is_server_error();
+        return Err(if retryable {
+            FeedFetchError::Retryable(message)
+        } else {
+            FeedFetchError::Fatal(message)
+        });
     }
 
-    let entries = parse_entries(&xml)?;
+    let entries = parse_entries(&xml).map_err(|e| {
+        let preview: String = xml.chars().take(240).collect();
+        FeedFetchError::Fatal(format!(
+            "解析 RSS/Atom 失败（HTTP {status}，Content-Type: {content_type}）：{e}\n响应开头：{preview}"
+        ))
+    })?;
     let mut items: Vec<NewItem> = entries
         .into_iter()
         .filter_map(|entry| entry.to_item(&feed.name))

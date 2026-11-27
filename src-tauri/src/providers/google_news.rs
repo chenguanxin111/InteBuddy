@@ -1,9 +1,9 @@
 // Google 新闻 RSS 适配器：零密钥实时新闻源
 // 支持中英文自动路由、时间窗参数 + 本地兜底、提取真实媒体名（<source>）、
-// 离线解包经典 Google News 跳转链接，以及严格的连接/读流超时快速退出机制。
+// 离线解包经典 Google News 跳转链接，以及严格的连接/读流超时与有限重试机制。
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use quick_xml::events::Event;
@@ -19,11 +19,27 @@ const CONNECT_TIMEOUT_SECS: u64 = 5;
 /// 整次请求（含响应头与读流）的硬超时（秒）：防止半开连接或中途断流拖慢整轮任务
 const REQUEST_TIMEOUT_SECS: u64 = 10;
 
+/// 单次失败后的最大重试次数（不含首次请求）。
+const MAX_RETRIES: u32 = 2;
+/// 重试退避基数：300ms → 600ms。
+const RETRY_BASE_DELAY_MS: u64 = 300;
+/// 单次检索的总重试预算：3 次 10s 尝试 + 退避约 31s，封顶避免拖住后续阶段。
+const RETRY_BUDGET_SECS: u64 = 32;
+
 /// 单次 RSS 响应体上限 2MB
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) InteBuddy/0.1 Safari/537.36";
+
+enum GoogleNewsError {
+    Retryable(String),
+    Fatal(String),
+}
+
+fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_millis(RETRY_BASE_DELAY_MS.saturating_mul(1u64 << attempt.min(6)))
+}
 
 pub async fn search(
     query: &str,
@@ -37,19 +53,87 @@ pub async fn search(
 
     let now_secs = chrono::Utc::now().timestamp();
     let url = build_search_url(query, since_secs, now_secs);
+    let client = build_client()?;
+    let deadline = Instant::now() + Duration::from_secs(RETRY_BUDGET_SECS);
+    let mut last_error = String::new();
+    let mut attempts_done = 0u32;
 
-    let client = reqwest::Client::builder()
+    for attempt in 0..=MAX_RETRIES {
+        if attempt > 0 {
+            let delay = retry_delay(attempt - 1);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(delay.min(remaining)).await;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        attempts_done += 1;
+
+        let result = match tokio::time::timeout(
+            remaining,
+            fetch_once(&client, &url, limit, since_secs),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                last_error = format!(
+                    "Google 新闻请求超过 {}s 重试预算，已放弃",
+                    RETRY_BUDGET_SECS
+                );
+                break;
+            }
+        };
+
+        match result {
+            Ok(items) => return Ok(items),
+            Err(GoogleNewsError::Fatal(message)) => return Err(message),
+            Err(GoogleNewsError::Retryable(message)) => {
+                last_error = message;
+                if attempt < MAX_RETRIES {
+                    crate::logging::warn(&format!(
+                        "Google 新闻抓取失败（第 {}/{} 次），{}ms 后重试: {}",
+                        attempt + 1,
+                        MAX_RETRIES + 1,
+                        retry_delay(attempt).as_millis(),
+                        last_error
+                    ));
+                }
+            }
+        }
+    }
+
+    if last_error.is_empty() {
+        last_error = "Google 新闻请求失败：重试预算已用尽".to_string();
+    }
+    Err(format!("{last_error}（已尝试 {attempts_done} 次）"))
+}
+
+fn build_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::limited(3))
         .build()
-        .map_err(|e| format!("创建 Google 新闻请求客户端失败: {e}"))?;
+        .map_err(|e| format!("创建 Google 新闻请求客户端失败: {e}"))
+}
 
+async fn fetch_once(
+    client: &reqwest::Client,
+    url: &str,
+    limit: u32,
+    since_secs: Option<i64>,
+) -> Result<Vec<NewItem>, GoogleNewsError> {
     let send_result = tokio::time::timeout(
         Duration::from_secs(REQUEST_TIMEOUT_SECS),
         client
-            .get(&url)
+            .get(url)
             .header(
                 reqwest::header::ACCEPT,
                 "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
@@ -62,15 +146,21 @@ pub async fn search(
         Ok(Ok(res)) => res,
         Ok(Err(e)) => return Err(classify_network_error(&e)),
         Err(_) => {
-            return Err(format!(
-                "Google 新闻连接超时（>{REQUEST_TIMEOUT_SECS}s），已快速退出"
-            ));
+            return Err(GoogleNewsError::Retryable(format!(
+                "Google 新闻连接超时（>{REQUEST_TIMEOUT_SECS}s）"
+            )));
         }
     };
 
     let status = res.status();
     if !status.is_success() {
-        return Err(format!("Google 新闻返回 HTTP {}", status.as_u16()));
+        let message = format!("Google 新闻返回 HTTP {}", status.as_u16());
+        let retryable = matches!(status.as_u16(), 408 | 425 | 429) || status.is_server_error();
+        return Err(if retryable {
+            GoogleNewsError::Retryable(message)
+        } else {
+            GoogleNewsError::Fatal(message)
+        });
     }
 
     // 显式带总超时与体积上限分块读取响应体，防止 Google 中途断连或卡死
@@ -84,7 +174,7 @@ pub async fn search(
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok::<Vec<u8>, String>(buf)
+        Ok::<Vec<u8>, GoogleNewsError>(buf)
     })
     .await;
 
@@ -92,23 +182,25 @@ pub async fn search(
         Ok(Ok(bytes)) => bytes,
         Ok(Err(err)) => return Err(err),
         Err(_) => {
-            return Err(format!(
-                "Google 新闻响应读取超时（>{REQUEST_TIMEOUT_SECS}s），已快速退出"
-            ));
+            return Err(GoogleNewsError::Retryable(format!(
+                "Google 新闻响应读取超时（>{REQUEST_TIMEOUT_SECS}s）"
+            )));
         }
     };
 
     let xml = String::from_utf8_lossy(&bytes);
-    parse_rss(&xml, limit.clamp(1, 50), since_secs)
+    parse_rss(&xml, limit.clamp(1, 50), since_secs).map_err(GoogleNewsError::Fatal)
 }
 
-fn classify_network_error(e: &reqwest::Error) -> String {
+fn classify_network_error(e: &reqwest::Error) -> GoogleNewsError {
     if e.is_timeout() {
-        "Google 新闻连接超时，已快速退出".to_string()
+        GoogleNewsError::Retryable(format!("Google 新闻连接超时: {e}"))
     } else if e.is_connect() {
-        format!("Google 新闻连接失败或被重置，已快速退出: {e}")
+        GoogleNewsError::Retryable(format!("Google 新闻连接失败或被重置: {e}"))
+    } else if e.is_request() || e.is_body() || e.is_decode() {
+        GoogleNewsError::Retryable(format!("Google 新闻请求异常断开: {e}"))
     } else {
-        format!("Google 新闻请求异常断开，已快速退出: {e}")
+        GoogleNewsError::Fatal(format!("Google 新闻请求异常: {e}"))
     }
 }
 

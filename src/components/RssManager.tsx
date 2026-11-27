@@ -282,7 +282,7 @@ export default function RssManager({ feeds, onChanged }: Props) {
     } catch (e) {
       setTestResults((prev) => ({
         ...prev,
-        [feed.id]: { ok: false, text: `测试失败：${String(e)}` },
+        [feed.id]: { ok: false, text: String(e) },
       }));
     } finally {
       setTestingId(null);
@@ -485,11 +485,14 @@ export default function RssManager({ feeds, onChanged }: Props) {
                       </div>
                       <div className="rss-url">{feed.url}</div>
                       {testResults[feed.id] ? (
-                        <div
-                          className={`rss-test-result ${testResults[feed.id].ok ? "ok" : "bad"}`}
-                        >
-                          {testResults[feed.id].text}
-                        </div>
+                        testResults[feed.id].ok ? (
+                          <div className="rss-test-result ok">{testResults[feed.id].text}</div>
+                        ) : (
+                          <details className="rss-test-result bad">
+                            <summary>测试失败，点击查看详情</summary>
+                            <div className="rss-test-detail">{testResults[feed.id].text}</div>
+                          </details>
+                        )
                       ) : null}
                       {feed.tags.length ? (
                         <div className="provider-tags">

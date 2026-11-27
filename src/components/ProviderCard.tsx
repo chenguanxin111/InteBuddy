@@ -42,6 +42,7 @@ export default function ProviderCard({ meta, onChanged }: Props) {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [message, setMessage] = useState("");
+  const [messageOk, setMessageOk] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -88,6 +89,7 @@ export default function ProviderCard({ meta, onChanged }: Props) {
   async function toggleEnabled(next: boolean) {
     setSaving(true);
     setMessage("");
+    setMessageOk(false);
     setError("");
     try {
       await saveProviderConfig(meta.id, next);
@@ -134,12 +136,14 @@ export default function ProviderCard({ meta, onChanged }: Props) {
 
   async function save() {
     setMessage("");
+    setMessageOk(false);
     if (await persist()) setMessage("已保存");
   }
 
   async function runTest() {
     setTesting(true);
     setMessage("");
+    setMessageOk(false);
     setError("");
     try {
       const dirty =
@@ -163,10 +167,12 @@ export default function ProviderCard({ meta, onChanged }: Props) {
 
       const result = await testProvider(meta.id);
       const sample = result.firstTitle ? ` · ${result.firstTitle}` : "";
+      setMessageOk(true);
       setMessage(`连通正常 · ${result.latencyMs}ms · 样本 ${result.sampleCount} 条${sample}`);
       // 刷新卡片上的实时用量徽标
       if (isMetered) onChanged();
     } catch (e) {
+      setMessageOk(false);
       setError(String(e));
     } finally {
       setTesting(false);
@@ -339,7 +345,7 @@ export default function ProviderCard({ meta, onChanged }: Props) {
       ) : null}
 
       {error ? <p className="err">{error}</p> : null}
-      {message ? <p className="status">{message}</p> : null}
+      {message ? <p className={messageOk ? "status ok" : "status"}>{message}</p> : null}
 
       <div className="provider-actions">
         {needsSave ? (
