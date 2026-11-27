@@ -44,8 +44,9 @@ const ICON_PATHS: Record<string, ReactNode> = {
   plus: <path d="M12 5v14M5 12h14" />,
   collapse: (
     <>
-      <path d="M4 5v14" />
-      <path d="m10 8 4 4-4 4" />
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M15 4v16" />
+      <path d="m9 9 3 3-3 3" />
     </>
   ),
   arrowUp: <path d="M12 19V5M6 11l6-6 6 6" />,
@@ -437,7 +438,12 @@ export default function ChatPanel({
     <aside
       className={`chat-panel ${dragOver ? "drag-over" : ""}`}
       style={narrow ? undefined : { width, flexBasis: width }}
-      onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+        setDragOver(true);
+      }}
       onDragLeave={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false);
       }}
@@ -523,7 +529,7 @@ export default function ChatPanel({
           <button className="icon-btn" title="新建对话" onClick={onNewConversation}>
             {icon("plus")}
           </button>
-          <button className="icon-btn" title="收起对话 Ctrl+J" onClick={onClose}>
+          <button className="icon-btn chat-collapse-btn" title="收起对话 Ctrl+J" onClick={onClose}>
             {icon("collapse")}
           </button>
         </div>

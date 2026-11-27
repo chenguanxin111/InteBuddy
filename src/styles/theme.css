@@ -1873,6 +1873,25 @@ body {
   color: var(--text-primary);
 }
 
+/* 对话栏收起按钮：与左侧任务栏收起按钮保持同一套尺寸、圆角与配色 */
+.chat-collapse-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.chat-collapse-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.chat-collapse-btn .icon {
+  width: 15px;
+  height: 15px;
+}
+
 .chat-strip {
   border-left: 1px solid var(--border-subtle);
   background: var(--bg-sidebar);

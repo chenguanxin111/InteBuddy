@@ -17,6 +17,7 @@ type Props = {
   onAddTaskContext: (task: TaskRow) => void;
   onSelectWatchlist: (id: number) => void;
   onOpenWatchlistImport: () => void;
+  onNewWatchlistInChat: () => void;
   onNewTaskInChat: () => void;
   onManualCreateTask: () => void;
 };
@@ -36,19 +37,20 @@ export default function Sidebar({
   onAddTaskContext,
   onSelectWatchlist,
   onOpenWatchlistImport,
+  onNewWatchlistInChat,
   onNewTaskInChat,
   onManualCreateTask,
 }: Props) {
-  const [taskMenuOpen, setTaskMenuOpen] = useState(false);
+  const [addMenu, setAddMenu] = useState<"task" | "watchlist" | null>(null);
 
   useEffect(() => {
-    if (!taskMenuOpen) return;
+    if (!addMenu) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setTaskMenuOpen(false);
+      if (event.key === "Escape") setAddMenu(null);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [taskMenuOpen]);
+  }, [addMenu]);
   if (!taskbarOpen) {
     return (
       <button
@@ -193,8 +195,10 @@ export default function Sidebar({
                 className="ns-section-add"
                 title="新建监控任务"
                 aria-label="新建监控任务"
-                aria-expanded={taskMenuOpen}
-                onClick={() => setTaskMenuOpen((value) => !value)}
+                aria-expanded={addMenu === "task"}
+                onClick={() =>
+                  setAddMenu((value) => (value === "task" ? null : "task"))
+                }
               >
                 <svg
                   viewBox="0 0 24 24"
@@ -207,19 +211,19 @@ export default function Sidebar({
                   <path d="M12 5v14M5 12h14" />
                 </svg>
               </button>
-              {taskMenuOpen ? (
+              {addMenu === "task" ? (
                 <>
                   <div
                     className="ns-add-mask"
                     role="presentation"
-                    onClick={() => setTaskMenuOpen(false)}
+                    onClick={() => setAddMenu(null)}
                   />
                   <div className="ns-add-menu" role="menu">
                     <button
                       type="button"
                       role="menuitem"
                       onClick={() => {
-                        setTaskMenuOpen(false);
+                        setAddMenu(null);
                         onNewTaskInChat();
                       }}
                     >
@@ -239,7 +243,7 @@ export default function Sidebar({
                       type="button"
                       role="menuitem"
                       onClick={() => {
-                        setTaskMenuOpen(false);
+                        setAddMenu(null);
                         onManualCreateTask();
                       }}
                     >
@@ -324,27 +328,84 @@ export default function Sidebar({
         <div className="ns-section">
           <div className="ns-section-head">
             <span>时刻表清单</span>
-            <button
-              type="button"
-              className="ns-section-add"
-              title="导入清单"
-              aria-label="导入清单"
-              onClick={onOpenWatchlistImport}
-            >
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+            <div className="ns-add-wrap">
+              <button
+                type="button"
+                className="ns-section-add"
+                title="新建时刻表清单"
+                aria-label="新建时刻表清单"
+                aria-expanded={addMenu === "watchlist"}
+                onClick={() =>
+                  setAddMenu((value) => (value === "watchlist" ? null : "watchlist"))
+                }
               >
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-            </button>
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </button>
+              {addMenu === "watchlist" ? (
+                <>
+                  <div
+                    className="ns-add-mask"
+                    role="presentation"
+                    onClick={() => setAddMenu(null)}
+                  />
+                  <div className="ns-add-menu" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAddMenu(null);
+                        onNewWatchlistInChat();
+                      }}
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.7"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M21 11.5a8.4 8.4 0 0 1-8.5 8.5H4l2-3.6A8.5 8.5 0 1 1 21 11.5Z" />
+                      </svg>
+                      <span>在对话中展开</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAddMenu(null);
+                        onOpenWatchlistImport();
+                      }}
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.7"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M12 16V4m0 0L7 9m5-5 5 5" />
+                        <path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3" />
+                      </svg>
+                      <span>手动添加清单</span>
+                    </button>
+                  </div>
+                </>
+              ) : null}
+            </div>
           </div>
           {watchlists.length === 0 ? (
-            <p className="ns-empty">还没有清单，点 + 导入</p>
+            <p className="ns-empty">还没有清单，点 + 新建</p>
           ) : (
             <div className="ns-list">
               {watchlists.map((wl) => {

@@ -241,6 +241,8 @@ export default function App() {
   const [createTaskOpen, setCreateTaskOpen] = useState(false);
   // 从“关注任务 + → 在对话中展开”进入的新建任务视角：只服务本轮创建，不读取当前页面内容
   const [newTaskChatView, setNewTaskChatView] = useState(false);
+  // 从“时刻表清单 + → 在对话中展开”进入的新建清单视角：同样只服务本轮创建
+  const [newWatchlistChatView, setNewWatchlistChatView] = useState(false);
 
   const selectedTask =
     selection.kind === "task"
@@ -270,6 +272,7 @@ export default function App() {
 
   async function selectWatchlist(id: number) {
     setNewTaskChatView(false);
+    setNewWatchlistChatView(false);
     setWorkspace("watchlist");
     setSelection({ kind: "watchlist", watchlistId: id });
     try {
@@ -331,6 +334,7 @@ export default function App() {
   async function loadSession(id: number) {
     abortActiveStream();
     setNewTaskChatView(false);
+    setNewWatchlistChatView(false);
     try {
       const rows = await getChatMessages(id);
       const restored = rows.map(messageFromRow);
@@ -384,6 +388,7 @@ export default function App() {
 
   function selectToday() {
     setNewTaskChatView(false);
+    setNewWatchlistChatView(false);
     setWorkspace("brief");
     setSelection({ kind: "today" });
     void loadBrief({ kind: "today" });
@@ -392,12 +397,15 @@ export default function App() {
 
   function selectTask(task: TaskRow) {
     setNewTaskChatView(false);
+    setNewWatchlistChatView(false);
     setWorkspace("brief");
     setSelection({ kind: "task", taskId: task.id });
     void loadBrief({ kind: "task", taskId: task.id });
   }
 
   async function openBriefById(id: number | null) {
+    setNewTaskChatView(false);
+    setNewWatchlistChatView(false);
     setWorkspace("brief");
     try {
       const view = id != null ? await getBrief(id) : await getLatestBrief();
@@ -760,6 +768,14 @@ export default function App() {
         label: "创建新的监控任务",
         content:
           "用户正在新建一个监控任务。请通过 1-2 轮澄清提问帮助其明确：核心监控目标与想过滤的噪音、2-4 个关注维度、推送频率与信源倾向。不要引用或假设当前页面其他任务的内容。",
+      };
+    }
+    // 新建清单专用视角：不携带当前简报/清单内容，避免污染创建上下文
+    if (newWatchlistChatView) {
+      return {
+        label: "新建时刻表清单",
+        content:
+          "用户正在新建一个时刻表清单。请通过 1-2 轮澄清提问帮助其明确：清单主题与范围、需要追踪的条目类型、P0/P1/P2 分级依据、关键时间节点或截止日期，以及是否已有可上传/粘贴的清单文件。若用户提供文件或文本，提示其通过附件上传或直接粘贴，系统会生成可确认的清单草稿。不要引用或假设当前页面其他清单的内容。",
       };
     }
     if (workspace === "brief" && brief) {
@@ -1620,6 +1636,7 @@ export default function App() {
   function startNewConversation() {
     abortActiveStream();
     setNewTaskChatView(false);
+    setNewWatchlistChatView(false);
     setMessages([welcomeMessage()]);
     setSessionId(null);
     setExpandedId(null);
@@ -1635,6 +1652,12 @@ export default function App() {
   function startNewTaskChat() {
     startNewConversation();
     setNewTaskChatView(true);
+  }
+
+  /** 时刻表清单 + → 在对话中展开：开启新对话并切到“新建时刻表清单”视角 */
+  function startNewWatchlistChat() {
+    startNewConversation();
+    setNewWatchlistChatView(true);
   }
 
   async function runCurrentTask() {
@@ -1681,6 +1704,8 @@ export default function App() {
   async function runTaskFromSchedule(taskId: number) {
     if (running) return;
     activeRunTaskRef.current = taskId;
+    setNewTaskChatView(false);
+    setNewWatchlistChatView(false);
     setSelection({ kind: "task", taskId });
     setWorkspace("brief");
     setProgressTaskId(taskId);
@@ -1903,6 +1928,7 @@ export default function App() {
         taskbarOpen={taskbarOpen}
         onWorkspaceChange={(next) => {
           setNewTaskChatView(false);
+          setNewWatchlistChatView(false);
           setWorkspace(next);
         }}
         onToggleTaskbar={() => setTaskbarOpen((current) => !current)}
@@ -1911,6 +1937,7 @@ export default function App() {
         onAddTaskContext={addTaskContext}
         onSelectWatchlist={(id) => void selectWatchlist(id)}
         onOpenWatchlistImport={() => setImportOpen(true)}
+        onNewWatchlistInChat={startNewWatchlistChat}
         onNewTaskInChat={startNewTaskChat}
         onManualCreateTask={() => setCreateTaskOpen(true)}
       />
@@ -2112,6 +2139,7 @@ export default function App() {
           onCreated={(task) => {
             setCreateTaskOpen(false);
             setNewTaskChatView(false);
+            setNewWatchlistChatView(false);
             setToast("任务已创建");
             setSelection({ kind: "task", taskId: task.id });
             setWorkspace("brief");
