@@ -108,6 +108,8 @@ pub struct SearchRequest {
     /// 排除域名列表（如任务已勾选 arXiv 时，避免 Tavily/Exa 越界搜回大量论文页）
     pub exclude_domains: Vec<String>,
     pub search_db: Option<String>,
+    /// 可选检索模式覆写（如时刻表核验调用 Bright Data 时强制走 "web" 网页模式而非 "news"）
+    pub search_mode: Option<String>,
 }
 
 /// 单个供应商的运行期配置（在进入 async 前从数据库读出，避免跨 await 持锁）
@@ -551,6 +553,11 @@ pub async fn search(
     match source {
         "arxiv" => arxiv::search(&req.query, req.limit, req.since_secs).await,
         "brightdata" => {
+            let mode = req
+                .search_mode
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or(&cfg.search_mode);
             brightdata::search(
                 &req.query,
                 req.limit,
@@ -558,7 +565,7 @@ pub async fn search(
                 &req.domains,
                 &cfg.api_key,
                 &cfg.zone,
-                &cfg.search_mode,
+                mode,
             )
             .await
         }

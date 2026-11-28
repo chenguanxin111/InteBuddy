@@ -509,6 +509,17 @@ pub fn brief_exploration_enabled(conn: &Connection) -> bool {
         .unwrap_or(true)
 }
 
+/// 开机自启动开关：默认开启
+pub fn auto_start_enabled(conn: &Connection) -> bool {
+    get(conn, "app.autoStart")
+        .map(|value| value == "true" || value == "1")
+        .unwrap_or(true)
+}
+
+pub fn save_auto_start_enabled(conn: &Connection, enabled: bool) -> rusqlite::Result<()> {
+    set(conn, "app.autoStart", if enabled { "true" } else { "false" })
+}
+
 /// 知乎 Access Secret：SQLite 优先，其次环境变量 / .env.local
 pub fn zhihu_secret(conn: &Connection) -> Option<String> {
     get(conn, "zhihu.accessSecret")

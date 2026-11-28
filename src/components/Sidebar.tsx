@@ -8,6 +8,7 @@ type Props = {
   selectedTaskId: number | null;
   selectedWatchlistId: number | null;
   tasks: TaskRow[];
+  runningTaskIds: number[];
   watchlists: Watchlist[];
   taskbarOpen: boolean;
   onWorkspaceChange: (workspace: Workspace) => void;
@@ -28,6 +29,7 @@ export default function Sidebar({
   selectedTaskId,
   selectedWatchlistId,
   tasks,
+  runningTaskIds,
   watchlists,
   taskbarOpen,
   onWorkspaceChange,
@@ -274,6 +276,7 @@ export default function Sidebar({
                   workspace === "brief" &&
                   selectionKind === "task" &&
                   selectedTaskId === task.id;
+                const isRunning = runningTaskIds.includes(task.id);
                 const sources = task.sources
                   .map((source) => SOURCE_LABEL[source] ?? source)
                   .join(" / ");
@@ -295,7 +298,9 @@ export default function Sidebar({
                   >
                     <div className="ns-item-top">
                       <span
-                        className={`ns-dot${task.status === "active" ? " on" : ""}`}
+                        className={`ns-dot${
+                          isRunning ? " running" : task.status === "active" ? " on" : ""
+                        }`}
                         aria-hidden="true"
                       />
                       <span className="ns-item-name" title={task.name}>
@@ -314,7 +319,7 @@ export default function Sidebar({
                       </button>
                     </div>
                     <div className="ns-item-sub">
-                      {task.status === "paused" ? "已暂停 · " : ""}
+                      {isRunning ? "执行中 · " : task.status === "paused" ? "已暂停 · " : ""}
                       {taskFreqText(task)}
                       {sources ? ` · ${sources}` : ""}
                     </div>
@@ -438,7 +443,7 @@ export default function Sidebar({
                     </div>
                     <div className="ns-item-sub">
                       {wl.status === "paused" ? "已暂停 · " : ""}
-                      P0 {wl.p0Count} · 共 {wl.itemCount} 项
+                      重点关注 {wl.focusCount} · 共 {wl.itemCount} 项
                     </div>
                   </button>
                 );

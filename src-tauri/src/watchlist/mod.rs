@@ -8,6 +8,10 @@ pub mod store;
 
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 /// 抽取预览条目（前端可编辑）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,8 +23,11 @@ pub struct PreviewItem {
     pub notes: Option<String>,
     pub estimated_window: Option<String>,
     pub estimated_month: Option<i32>,
-    /// P0 / P1 / P2
+    /// focus（重点关注）/ normal（普通追踪）
     pub priority: String,
+    /// true=按年循环的周期性事件，false=一次性节点
+    #[serde(default = "default_true")]
+    pub recurring: bool,
     pub triage_reason: Option<String>,
 }
 
@@ -29,6 +36,9 @@ pub struct PreviewItem {
 #[serde(rename_all = "camelCase")]
 pub struct ParseResult {
     pub items: Vec<PreviewItem>,
+    /// Agent 为这份清单推荐绑定的 RSS 源 ID 列表（可为空）
+    #[serde(default)]
+    pub recommended_rss_ids: Vec<i64>,
     /// 成功抽取的批次数
     pub batches_ok: usize,
     /// 失败的批次数
@@ -49,6 +59,8 @@ pub struct ItemDraft {
     pub organizer: Option<String>,
     pub notes: Option<String>,
     pub priority: Option<String>,
+    #[serde(default)]
+    pub recurring: Option<bool>,
     pub triage_reason: Option<String>,
     pub estimated_window: Option<String>,
     pub estimated_month: Option<i32>,
@@ -66,6 +78,7 @@ impl From<PreviewItem> for ItemDraft {
             organizer: p.organizer,
             notes: p.notes,
             priority: Some(p.priority),
+            recurring: Some(p.recurring),
             triage_reason: p.triage_reason,
             estimated_window: p.estimated_window,
             estimated_month: p.estimated_month,
@@ -138,6 +151,44 @@ pub struct ProbeOutcome {
     pub latest_update: Option<String>,
 }
 
+/// 读取某清单绑定的、且当前处于启用状态的 RSS 订阅源列表
+pub fn bound_rss_feeds_for_watchlist(
+    conn: &Connection,
+    watchlist_id: i64,
+) -> Vec<crate::providers::rss::RssFeed> {
+    let ids = store::get_rss_feed_ids(conn, watchlist_id).unwrap_or_default();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let enabled = crate::providers::rss::list_enabled(conn).unwrap_or_default();
+    enabled
+        .into_iter()
+        .filter(|feed| ids.contains(&feed.id))
+        .collect()
+}
+
+/// 批量摸底前一次性并发预拉该清单绑定的 RSS 源，批内 5 条共享内存匹配，避免重复请求
+pub async fn prefetch_rss_pool(
+    feeds: &[crate::providers::rss::RssFeed],
+) -> Vec<crate::items::NewItem> {
+    if feeds.is_empty() {
+        return Vec::new();
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for feed in feeds.iter().cloned() {
+        set.spawn(async move {
+            crate::providers::rss::fetch_feed(&feed, &[], 30, None).await
+        });
+    }
+    let mut pool = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Ok(mut list)) = joined {
+            pool.append(&mut list);
+        }
+    }
+    pool
+}
+
 /// 核验单条并落库：探测 → 状态机 → 非空覆盖写库。
 pub async fn probe_and_persist(
     db: &Arc<Mutex<Connection>>,
@@ -145,8 +196,24 @@ pub async fn probe_and_persist(
     configs: &HashMap<String, ProviderConfig>,
     item: store::WatchlistItemRow,
 ) -> Result<ProbeOutcome, String> {
+    probe_and_persist_with_rss_pool(db, cfg, configs, item, None).await
+}
+
+/// 支持批内共享 RSS 缓存的核验落库入口
+pub async fn probe_and_persist_with_rss_pool(
+    db: &Arc<Mutex<Connection>>,
+    cfg: &LlmConfig,
+    configs: &HashMap<String, ProviderConfig>,
+    item: store::WatchlistItemRow,
+    rss_pool: Option<&[crate::items::NewItem]>,
+) -> Result<ProbeOutcome, String> {
     let today = Local::now().date_naive();
-    let fields = probe::probe_item(cfg, configs, &item, today).await?;
+    let bound_feeds = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        bound_rss_feeds_for_watchlist(&conn, item.watchlist_id)
+    };
+    let fields =
+        probe::probe_item(Some(db), cfg, configs, &bound_feeds, rss_pool, &item, today).await?;
 
     let old_month = parse_date(item.exact_deadline.as_deref()).map(|d| d.month() as i32);
     let estimated_month = fields.estimated_month.or(item.estimated_month);
@@ -170,6 +237,7 @@ pub async fn probe_and_persist(
         old_deadline_month: old_month,
         cancelled_this_year: fields.cancelled_this_year,
         just_probed: true,
+        recurring: item.recurring,
     };
     let (new_state, next_check_at) =
         state_machine::next_state(today, &item.priority, &item.state, &info);
@@ -223,7 +291,7 @@ pub fn backoff_failed(db: &Arc<Mutex<Connection>>, item_id: i64) {
     }
 }
 
-/// 纯本地日历刷新：状态不变则保留原排期；P2 不参与。
+/// 纯本地日历刷新：状态不变则保留原排期；所有关注度均参与。
 pub fn refresh_schedule(db: &Arc<Mutex<Connection>>, today: NaiveDate) {
     let Ok(items) = (|| {
         let conn = db.lock().map_err(|e| e.to_string())?;
@@ -236,8 +304,8 @@ pub fn refresh_schedule(db: &Arc<Mutex<Connection>>, today: NaiveDate) {
         let deadline = parse_date(item.exact_deadline.as_deref());
         let old_month = deadline.map(|d| d.month() as i32);
 
-        // 超期 14 天自动滚动至下一年
-        if item.state == "EXPIRED" {
+        // 周期性事件超期 14 天自动滚动至下一年；一次性事件超期即归档不再滚动
+        if item.state == "EXPIRED" && item.recurring {
             if let Some(d) = deadline {
                 if (today - d).num_days() > 14 {
                     let month_hint = item.estimated_month.or(old_month);
@@ -263,6 +331,7 @@ pub fn refresh_schedule(db: &Arc<Mutex<Connection>>, today: NaiveDate) {
             old_deadline_month: old_month,
             cancelled_this_year: false,
             just_probed: false,
+            recurring: item.recurring,
         };
         let (state, next) = state_machine::next_state(today, &item.priority, &item.state, &info);
         if state != item.state {
@@ -280,35 +349,26 @@ pub struct BatchOutcome {
     pub total: usize,
     pub succeeded: usize,
     pub failed: usize,
+    /// 本清单剩余待摸底/到期的条目数
+    pub remaining_due: usize,
 }
 
-/// 手动改分级后的排期同步：
-/// - 改成 P2：清空 next_check_at，不再消耗额度
-/// - 从 P2 改回 P0/P1：按状态机重算；UNLOCATED 置空立即入队
+/// 手动改关注度后的排期同步：所有条目都持续追踪，按新关注度重算检查节拍。
 pub fn apply_priority_schedule(
     conn: &Connection,
     item: &store::WatchlistItemRow,
     new_priority: &str,
 ) -> rusqlite::Result<()> {
-    if new_priority == "P2" {
-        conn.execute(
-            "UPDATE watchlist_items SET next_check_at = NULL, updated_at = datetime('now') WHERE id = ?1",
-            rusqlite::params![item.id],
-        )?;
-        return Ok(());
-    }
-    if item.priority == "P2" {
-        let today = Local::now().date_naive();
-        let old_month = parse_date(item.exact_deadline.as_deref()).map(|d| d.month() as i32);
-        let info = TimeInfo {
-            estimated_month: item.estimated_month,
-            exact_deadline: item.exact_deadline.clone(),
-            old_deadline_month: old_month,
-            cancelled_this_year: false,
-            just_probed: false,
-        };
-        let (state, next) = state_machine::next_state(today, new_priority, &item.state, &info);
-        store::update_schedule(conn, item.id, &state, next.as_deref())?;
-    }
-    Ok(())
+    let today = Local::now().date_naive();
+    let old_month = parse_date(item.exact_deadline.as_deref()).map(|d| d.month() as i32);
+    let info = TimeInfo {
+        estimated_month: item.estimated_month,
+        exact_deadline: item.exact_deadline.clone(),
+        old_deadline_month: old_month,
+        cancelled_this_year: false,
+        just_probed: false,
+        recurring: item.recurring,
+    };
+    let (state, next) = state_machine::next_state(today, new_priority, &item.state, &info);
+    store::update_schedule(conn, item.id, &state, next.as_deref())
 }

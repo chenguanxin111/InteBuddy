@@ -163,33 +163,35 @@ CREATE TABLE IF NOT EXISTS rss_feeds (
   created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- 1.3：节点事件追踪 —— 追踪清单
+-- 1.3：节点事件追踪 —— 追踪清单（通用时刻表）
 CREATE TABLE IF NOT EXISTS watchlists (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   name         TEXT NOT NULL,
   source_file  TEXT,                                  -- 原始文件名（可空）
   description  TEXT,
   status       TEXT NOT NULL DEFAULT 'active',        -- active / paused
+  rss_feed_ids TEXT NOT NULL DEFAULT '[]',            -- 该清单绑定的 RSS 订阅源 ID 列表 JSON
   created_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- 1.3：节点事件追踪 —— 清单条目（赛事时刻表）
+-- 1.3：节点事件追踪 —— 清单条目（通用事件时刻表）
 CREATE TABLE IF NOT EXISTS watchlist_items (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
   watchlist_id     INTEGER NOT NULL REFERENCES watchlists(id) ON DELETE CASCADE,
-  name             TEXT NOT NULL,                     -- 事件/竞赛名称
-  category         TEXT,                              -- 类别：学科竞赛 / 创新创业 等
-  level            TEXT,                              -- 级别：国家级A类 / 省级 / 校级 等
-  organizer        TEXT,                              -- 主办方
+  name             TEXT NOT NULL,                     -- 事件/节点名称
+  category         TEXT,                              -- 事件类型：学术会议 / 行业发布 / 科技竞赛 / 资格考试 / 政策申报 等
+  level            TEXT,                              -- 级别/标签：如 顶会 / 国家级 / 重点财报（可空）
+  organizer        TEXT,                              -- 主办方 / 发布方
   notes            TEXT,                              -- 备注
-  priority         TEXT NOT NULL DEFAULT 'P1',        -- P0 重点盯防 / P1 一般关注 / P2 暂不关注
-  triage_reason    TEXT,                              -- AI 分级理由（一句话中文）
+  priority         TEXT NOT NULL DEFAULT 'normal',    -- focus 重点关注 / normal 普通追踪（全量持续追踪）
+  recurring        INTEGER NOT NULL DEFAULT 1,        -- 1=周期性按年循环，0=一次性节点
+  triage_reason    TEXT,                              -- AI 关注理由（一句话中文）
   state            TEXT NOT NULL DEFAULT 'UNLOCATED', -- UNLOCATED / DORMANT / APPROACHING / CONFIRMED / URGENT / EXPIRED
-  estimated_window TEXT,                              -- 往年大致时间窗，如“每年 3-4 月”
+  estimated_window TEXT,                              -- 预计时间窗，如“每年 3-4 月”或“2026 年 Q3”
   estimated_month  INTEGER,                           -- 大致月份 1-12（可空）
-  exact_start_at   TEXT,                              -- 精确报名开始日 YYYY-MM-DD（可空）
-  exact_deadline   TEXT,                              -- 精确报名截止日 YYYY-MM-DD（可空）
-  verified_url     TEXT,                              -- 权威官网 / 通知链接
+  exact_start_at   TEXT,                              -- 精确开始日 YYYY-MM-DD（可空）
+  exact_deadline   TEXT,                              -- 精确截止/发布日 YYYY-MM-DD（可空）
+  verified_url     TEXT,                              -- 权威官网 / 公告链接
   latest_update    TEXT,                              -- 最新核验进展摘要
   last_checked_at  TEXT,
   next_check_at    TEXT,

@@ -12,7 +12,7 @@ import type {
   TaskRow,
   WatchlistItem,
 } from "../types";
-import { ACTION_LABEL, SOURCE_LABEL } from "../types";
+import { ACTION_LABEL } from "../types";
 import BriefArticle from "../components/BriefArticle";
 import FilteredDrawer from "../components/FilteredDrawer";
 import RunProgressPanel from "../components/RunProgressPanel";
@@ -31,11 +31,14 @@ type Props = {
   onEditBanner: (row: PreferenceRow) => void;
   restoringId: number | null;
   running: boolean;
+  anyRunning?: boolean;
+  stoppingRun?: boolean;
   runProgress: RunProgressEvent[];
   deadlines: WatchlistItem[];
   error: string;
   message: string;
   onRun: () => void;
+  onStopRun?: () => void;
   onEdit: () => void;
   onToggleStatus: () => void;
   onDelete: () => void;
@@ -73,11 +76,14 @@ export default function BriefView({
   onEditBanner,
   restoringId,
   running,
+  anyRunning = false,
+  stoppingRun = false,
   runProgress,
   deadlines,
   error,
   message,
   onRun,
+  onStopRun,
   onEdit,
   onToggleStatus,
   onDelete,
@@ -172,24 +178,33 @@ export default function BriefView({
         <div className="ws-topbar-right ws-icon-toolbar">
           {selectionKind === "task" && task ? (
             <>
-              <button
-                type="button"
-                className={`nb-icon-btn nb-tip${running ? " spinning" : ""}`}
-                data-tip={running ? "正在执行…" : "立即执行"}
-                aria-label={running ? "正在执行" : "立即执行"}
-                onClick={onRun}
-                disabled={running}
-              >
-                {running ? (
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                    <path d="M21 12a9 9 0 1 1-3.2-6.9" strokeLinecap="round" />
+              {running ? (
+                <button
+                  type="button"
+                  className="nb-icon-btn danger nb-tip"
+                  data-tip={stoppingRun ? "正在中止…" : "中止执行"}
+                  aria-label={stoppingRun ? "正在中止" : "中止执行"}
+                  onClick={onStopRun}
+                  disabled={stoppingRun}
+                >
+                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="6" y="6" width="12" height="12" rx="2" />
                   </svg>
-                ) : (
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="nb-icon-btn nb-tip"
+                  data-tip={anyRunning ? "另一个任务正在执行中" : "立即执行"}
+                  aria-label={anyRunning ? "另一个任务正在执行中" : "立即执行"}
+                  onClick={onRun}
+                  disabled={anyRunning}
+                >
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                     <polygon points="6 4 20 12 6 20 6 4" />
                   </svg>
-                )}
-              </button>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -378,12 +393,17 @@ export default function BriefView({
           </div>
         ) : null}
 
-        <RunProgressPanel steps={runProgress} running={running} />
+        <RunProgressPanel
+          steps={runProgress}
+          running={running}
+          onStop={running ? onStopRun : undefined}
+          stopping={stoppingRun}
+        />
 
         {selectionKind === "today" && deadlines.length > 0 ? (
           <div className="wl-deadline-banner">
             <div className="wl-deadline-head">
-              临近报名截止
+              临近截止节点
               <span className="wl-deadline-count">{deadlines.length} 项</span>
             </div>
             <div className="wl-deadline-list">
@@ -465,17 +485,6 @@ export default function BriefView({
                   <>
                     <span className="meta-dot">·</span>
                     <span>原始列表</span>
-                  </>
-                ) : null}
-                {brief.missingSources.length > 0 ? (
-                  <>
-                    <span className="meta-dot">·</span>
-                    <span className="brief-missing-inline">
-                      未覆盖{" "}
-                      {brief.missingSources
-                        .map((source) => SOURCE_LABEL[source] ?? source)
-                        .join("、")}
-                    </span>
                   </>
                 ) : null}
                 {savedTrace.length > 0 ? (

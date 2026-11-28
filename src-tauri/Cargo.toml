@@ -34,6 +34,9 @@ calamine = "0.26"
 # 故锁定 zip 2.2.x 与 calamine 统一版本，避免类型不匹配
 zip = { version = "=2.2.2", default-features = false, features = ["deflate"] }
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

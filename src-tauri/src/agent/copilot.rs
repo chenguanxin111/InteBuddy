@@ -29,11 +29,13 @@ const CORRECTION_PROMPT: &str = "系统检测：你刚才只输出了文字而�
 
 /// 模型仅用文字声称“已生成确认卡”的典型话术
 fn claims_card_without_tool(text: &str) -> bool {
-    const PHRASES: [&str; 6] = [
+    const PHRASES: [&str; 8] = [
         "已为你生成确认卡",
         "已为你生成新的确认卡",
         "已生成新的确认卡",
         "已生成确认卡",
+        "已生成清单草稿确认卡",
+        "已生成清单确认卡",
         "点击确认后生效",
         "点击下方卡片",
     ];
@@ -108,6 +110,21 @@ struct TriageUpdateItem {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct WatchlistCreatePayload {
+    summary: String,
+    name: String,
+    source_file: Option<String>,
+    items: Vec<crate::watchlist::PreviewItem>,
+    /// Agent 为该清单选定的 RSS 源 ID 列表（可为空）
+    #[serde(default)]
+    rss_feed_ids: Vec<i64>,
+    /// 与 rss_feed_ids 对应的源名称，便于确认卡片直接展示
+    #[serde(default)]
+    rss_feed_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RssFeedsPayload {
     summary: String,
     task_id: Option<i64>,
@@ -154,6 +171,8 @@ pub async fn run(
     request_id: &str,
     history: &[(String, String)],
     text: &str,
+    source_text: Option<&str>,
+    source_name: Option<&str>,
     context: &[ChatContext],
     active_view_context: Option<&str>,
     image_data_url: Option<&str>,
@@ -351,6 +370,11 @@ pub async fn run(
                     &mut proposals,
                     request_id,
                     &mut verified_rss,
+                    session_id,
+                    &mut steps,
+                    text,
+                    source_text,
+                    source_name,
                 ) => result,
             };
 
@@ -452,20 +476,21 @@ fn build_system_prompt(
          1. search_intel：查实时新闻、最新进展时联网检索；\n\
          2. fetch_webpage：用户给出链接或需要看具体网页正文时抓取；\n\
          3. deep_dive_with_zhihu：需要知乎社区深度解析、且已知条目 id 时调用；\n\
-         4. query_watchlist：查竞赛清单、最近截止或参赛优先级；\n\
+         4. query_watchlist：查时刻表追踪清单、最近截止节点或重点关注条目；\n\
          5. get_brief_detail：查简报全文或指定简报详情；\n\
          6. discover_rss：当用户想为某个主题或监控任务寻找、推荐、添加 RSS 情报源时，先调用 discover_rss(topic=...) 从内置目录实测筛选；如果返回的 newVerifiedCount（未订阅的新可用源）已经 >= 3，直接进入 propose_rss_feeds 生成确认卡，不要再额外调用 search_intel；仅当 newVerifiedCount < 3 且主题较细分时，才用 search_intel 搜索该领域独立垂直媒体或官方博客的主页域名并传给 discover_rss(urls=[...])（严禁把知乎问答、腾讯/网易/新浪/搜狐等无 RSS 聚合文章页传给 discover_rss）。\n\n\
          状态变更工具（一律只生成确认卡片，绝不直接写库）：\n\
          7. propose_task_change：新建或修改监控任务（改时间、频率、关键词、屏蔽词、信源）；update 时必须传 task_id，只传要改的字段；\n\
          8. propose_preference_update：用户表达以后想多看 / 少看某类内容；\n\
          9. propose_profile_update：根据对话更新个人背景画像；\n\
-         10. propose_watchlist_triage：批量调整竞赛条目的 P0/P1/P2 分级；\n\
-         11. propose_rss_feeds：把经过实测验证可用的 RSS/Atom 订阅源生成订阅确认卡（可选关联到某个监控任务）；严禁凭记忆编造未经验证的 RSS 地址，严禁只用纯文本列出链接而不调用 propose_rss_feeds 弹出订阅确认卡；\n\
-         12. control_task：用户明确要求立即执行、暂停或恢复某个任务。\n\
-         【强制 · 确认卡只能由真实工具调用产生】前端界面只会在你真实发起 propose_task_change、propose_preference_update、propose_profile_update、propose_watchlist_triage、propose_rss_feeds 函数调用后，才出现可点击的确认卡片；纯文字描述或 Markdown 表格永远不会产生任何确认按钮。用户要求新建/修改任务、调整偏好、更新画像、调整竞赛分级或推荐/添加 RSS 订阅源时，必须真实调用对应工具函数，严禁只用文字假装“已生成确认卡”，严禁凭记忆编造未经验证的 RSS 地址或只用纯文本列出链接而不调用 propose_rss_feeds。\n\
+         10. propose_watchlist_create：用户要新建时刻表清单，或明确要把附件/粘贴文本整理成清单时调用；后端会自动抽取条目并结合当前已订阅 RSS 为该清单挑选匹配的 RSS 追踪源，生成草稿确认卡，不需要你把所有条目逐条重写进参数；\n\
+         11. propose_watchlist_triage：批量调整已有清单条目的关注度（focus=重点关注 / normal=普通追踪）；所有条目都会一视同仁持续追踪，区别仅在于重点关注巡检更勤、排在前面；\n\
+         12. propose_rss_feeds：把经过实测验证可用的 RSS/Atom 订阅源生成订阅确认卡（可选关联到某个监控任务）；严禁凭记忆编造未经验证的 RSS 地址，严禁只用纯文本列出链接而不调用 propose_rss_feeds 弹出订阅确认卡；\n\
+         13. control_task：用户明确要求立即执行、暂停或恢复某个任务。\n\
+         【强制 · 确认卡只能由真实工具调用产生】前端界面只会在你真实发起 propose_task_change、propose_preference_update、propose_profile_update、propose_watchlist_create、propose_watchlist_triage、propose_rss_feeds 函数调用后，才出现可点击的确认卡片；纯文字描述或 Markdown 表格永远不会产生任何确认按钮。用户要求新建/修改任务、调整偏好、更新画像、新建清单、调整条目重点关注或推荐/添加 RSS 订阅源时，必须真实调用对应工具函数，严禁只用文字假装“已生成确认卡”，严禁凭记忆编造未经验证的 RSS 地址或只用纯文本列出链接而不调用 propose_rss_feeds。\n\
          工具返回 {{\"error\": ...}} 时不要中断，向用户简要说明失败原因，并尝试替代工具或基于已有信息回答。\n\n\
          提案铁律：\n\
-         1. 只读查询工具可直接执行；凡新建/修改任务、表达以后想多看或少看某类内容、更新个人背景画像、批量调整竞赛优先级，必须调用对应的 propose_* 工具弹出确认卡。\n\
+         1. 只读查询工具可直接执行；凡新建/修改任务、表达以后想多看或少看某类内容、更新个人背景画像、批量调整清单条目关注度，必须调用对应的 propose_* 工具弹出确认卡。\n\
          2. 在用户点击确认之前，严禁声称“我已为你改好 / 已保存 / 已暂停”；只有在真实调用了 propose_* 工具之后，才能说“已为你生成确认卡，点击确认后生效”。\n\
          3. 用户明确要求立即执行、暂停或恢复任务时，调用 control_task。\n\
          4. 严禁编造事实；工具和上下文都没有的信息，必须明确说明未提供。\n\
@@ -478,6 +503,13 @@ fn build_system_prompt(
          4. 出现以下任一情况时不再追问，立即调用 propose_task_change 生成完整任务确认卡：用户在首轮已清晰给出关注维度与筛选偏好；用户已经回答了澄清问题；用户明确要求按默认直接创建；本次是修改已有任务。\n\
          5. 修改类请求（改时间、频率、增删关键词或屏蔽词）一律直接生成 update 确认卡，严禁插入任何澄清追问。\n\
          6. 澄清阶段只做正常提问，严禁声称已生成确认卡；只有真实调用 propose_task_change 之后，才能提示用户点击确认卡生效。\n\n\
+         【新建时刻表清单】\n\
+         1. 当前阅读视角是“新建时刻表清单”，或用户明确说“导入清单 / 创建清单 / 整理成时刻表 / 把附件做成清单”时，调用 propose_watchlist_create。\n\
+         2. 该工具会读取本轮附件全文或用户粘贴文本，并复用既有清单抽取工具自动抽取条目；你不需要把所有条目逐条重写进参数，只需传清单名称 name 和分级依据 background。\n\
+         3. 用户已经给出完整清单或明确说“全收 / 按默认创建”时，立即调用，不要反复追问，也不要擅自删减条目；没有明确分级时由抽取工具按 background 判断。\n\
+         4. 只有真实调用 propose_watchlist_create 之后，才能说“已生成清单草稿确认卡”；严禁只用 Markdown 表格假装已生成清单。\n\
+         5. 普通对话中遇到 Excel/CSV 附件，不要自动当作清单；只有用户明确要求整理成清单时才调用该工具。\n\
+         6. 只要本轮带清单附件或用户粘贴了清单文本，就优先在本轮调用工具生成草稿，再基于草稿追问；不要等到下一轮，否则附件全文不会进入工具。\n\n\
          【监控任务探讨中的 RSS 主动发现】\n\
          1. 当用户提出新建监控任务或与你探讨某个细分领域（如「无人驾驶」「具身智能」「固态电池」）时，先对照下方「当前已订阅的 RSS 情报源」检查该领域是否已有覆盖。\n\
          2. 若该领域在当前已订阅 RSS 中覆盖不足，你可以在探讨/澄清阶段或生成任务确认卡的同一轮，主动调用 discover_rss(topic=...) 从预置目录实测筛选；若返回的 newVerifiedCount（未订阅的新可用源）已 >= 3，直接使用这些结果调用 propose_rss_feeds 即可，不必再多跑一轮 search_intel；仅当 newVerifiedCount < 3 时，再配合 search_intel 寻找独立媒体或官网博客主页传给 discover_rss(urls=[...])（不要传知乎/腾讯/网易等聚合新闻页）。\n\
@@ -677,6 +709,14 @@ fn parse_args(raw: &str) -> Value {
     }
 }
 
+fn file_stem(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(name)
+        .trim()
+        .to_string()
+}
+
 fn arg_str(args: &Value, key: &str) -> Option<String> {
     args.get(key)
         .and_then(|value| value.as_str())
@@ -804,7 +844,7 @@ pub fn tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "query_watchlist",
-                "description": "查询本地 active 追踪清单及条目，按紧迫度与 P0/P1/P2 排序，最多返回 25 条。",
+                "description": "查询本地 active 时刻表清单及条目，按紧迫度与重点关注度排序，最多返回 25 条。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -816,8 +856,8 @@ pub fn tools_schema() -> Value {
                         },
                         "priority": {
                             "type": "string",
-                            "description": "可选：按分级过滤",
-                            "enum": ["P0", "P1", "P2"]
+                            "description": "可选：按关注度过滤（focus=重点关注，normal=普通追踪）",
+                            "enum": ["focus", "normal"]
                         }
                     },
                     "required": []
@@ -925,18 +965,18 @@ pub fn tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "propose_watchlist_triage",
-                "description": "生成批量调整竞赛条目分级的确认卡片。严禁直接写库。只接受 P0/P1/P2。",
+                "description": "生成批量调整时刻表条目关注度的确认卡片。严禁直接写库。所有条目都会持续追踪，priority 只接受 focus（重点关注）或 normal（普通追踪）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "updates": {
                             "type": "array",
-                            "description": "分级调整项",
+                            "description": "关注度调整项",
                             "items": {
                                 "type": "object",
                                 "properties": {
                                     "item_id": { "type": "integer", "description": "watchlist_items 的条目 id" },
-                                    "priority": { "type": "string", "enum": ["P0", "P1", "P2"] },
+                                    "priority": { "type": "string", "enum": ["focus", "normal"] },
                                     "reason": { "type": "string", "description": "一句话调整理由" }
                                 },
                                 "required": ["item_id", "priority"]
@@ -945,6 +985,28 @@ pub fn tools_schema() -> Value {
                         "summary": { "type": "string", "description": "可选：一句话说明本次调整" }
                     },
                     "required": ["updates"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "propose_watchlist_create",
+                "description": "把本轮附件全文或用户粘贴的清单文本交给后端抽取工具，自动整理为通用时刻表事件草稿，并从当前已订阅 RSS 中挑选该清单匹配的追踪源，生成确认卡（绝不直接写库）。用户要求全收时不得擅自删减条目。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "可选：清单名称；不传则优先用附件文件名" },
+                        "background": { "type": "string", "description": "可选：重点关注标准与背景说明，例如“顶会与核心产品发布设为重点关注”；不传则用用户本轮原话" },
+                        "summary": { "type": "string", "description": "可选：一句话说明本次整理范围" },
+                        "text": { "type": "string", "description": "可选：用户直接粘贴的清单文本；附件场景不要重复填写，留空由后端读取附件全文" },
+                        "rss_feed_ids": {
+                            "type": "array",
+                            "items": { "type": "integer" },
+                            "description": "可选：为这份清单选定的 RSS 源 ID 列表；留空则由后端结合清单主题自动匹配最相关的已订阅 RSS 源"
+                        }
+                    },
+                    "required": []
                 }
             }
         },
@@ -999,6 +1061,7 @@ pub fn tools_schema() -> Value {
     ])
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_tool(
     app: &AppHandle,
     db: &Arc<Mutex<Connection>>,
@@ -1008,6 +1071,11 @@ async fn execute_tool(
     proposals: &mut Vec<CopilotProposal>,
     request_id: &str,
     verified_rss: &mut HashMap<String, tools::rss_discover::DiscoveredFeed>,
+    session_id: i64,
+    steps: &mut Vec<Value>,
+    user_text: &str,
+    source_text: Option<&str>,
+    source_name: Option<&str>,
 ) -> Result<Value, String> {
     match name {
         "search_intel" => tool_search_intel(db, args).await,
@@ -1021,6 +1089,22 @@ async fn execute_tool(
             tool_propose_preference_update(db, args, proposals, request_id)
         }
         "propose_profile_update" => tool_propose_profile_update(db, args, proposals, request_id),
+        "propose_watchlist_create" => {
+            tool_propose_watchlist_create(
+                app,
+                db,
+                cfg,
+                args,
+                proposals,
+                request_id,
+                session_id,
+                steps,
+                user_text,
+                source_text,
+                source_name,
+            )
+            .await
+        }
         "propose_watchlist_triage" => {
             tool_propose_watchlist_triage(db, args, proposals, request_id)
         }
@@ -1065,6 +1149,7 @@ fn tool_running_label(name: &str, args: &Value) -> String {
         "propose_task_change" => "正在生成任务变更确认卡".to_string(),
         "propose_preference_update" => "正在生成偏好更新确认卡".to_string(),
         "propose_profile_update" => "正在生成画像更新确认卡".to_string(),
+        "propose_watchlist_create" => "正在读取清单并抽取条目".to_string(),
         "propose_watchlist_triage" => "正在生成清单分级确认卡".to_string(),
         "propose_rss_feeds" => "正在校验并生成 RSS 订阅确认卡".to_string(),
         "control_task" => match arg_str(args, "action").as_deref() {
@@ -1103,6 +1188,10 @@ fn tool_done_label(name: &str, payload: &Value) -> String {
         "propose_task_change" => "已生成任务变更确认卡".to_string(),
         "propose_preference_update" => "已生成偏好更新确认卡".to_string(),
         "propose_profile_update" => "已生成画像更新确认卡".to_string(),
+        "propose_watchlist_create" => format!(
+            "已生成清单草稿确认卡（{} 项）",
+            payload["count"].as_u64().unwrap_or(0)
+        ),
         "propose_watchlist_triage" => "已生成清单分级确认卡".to_string(),
         "propose_rss_feeds" => format!(
             "已生成 RSS 订阅确认卡（{} 个源）",
@@ -1233,6 +1322,7 @@ async fn tool_search_intel(db: &Arc<Mutex<Connection>>, args: &Value) -> Result<
             } else {
                 None
             },
+            search_mode: None,
         };
         match providers::search(source, &req, cfg, &[]).await {
             Ok(items) => {
@@ -1391,7 +1481,10 @@ async fn tool_query_watchlist(db: &Arc<Mutex<Connection>>, args: &Value) -> Resu
             None => true,
         })
         .filter(|item| match &priority {
-            Some(priority) => &item.priority == priority,
+            Some(priority) => {
+                crate::watchlist::state_machine::normalize_priority(&item.priority)
+                    == crate::watchlist::state_machine::normalize_priority(priority)
+            }
             None => true,
         })
         .collect();
@@ -1445,7 +1538,8 @@ async fn tool_query_watchlist(db: &Arc<Mutex<Connection>>, args: &Value) -> Resu
                 "watchlistId": list.id,
                 "name": list.name,
                 "itemCount": list.item_count,
-                "p0Count": list.p0_count,
+                "focusCount": list.focus_count,
+                "rssFeedIds": list.rss_feed_ids,
             }))
             .collect::<Vec<_>>(),
     }))
@@ -1464,11 +1558,10 @@ fn state_rank(state: &str) -> usize {
 }
 
 fn priority_rank(priority: &str) -> usize {
-    match priority {
-        "P0" => 0,
-        "P1" => 1,
-        "P2" => 2,
-        _ => 3,
+    if crate::watchlist::state_machine::is_focus(priority) {
+        0
+    } else {
+        1
     }
 }
 
@@ -1835,15 +1928,19 @@ fn tool_propose_watchlist_triage(
                 skipped += 1;
                 continue;
             };
-            let priority = item
+            let raw_priority = item
                 .get("priority")
                 .and_then(|value| value.as_str())
-                .map(|value| value.trim().to_uppercase())
+                .map(str::trim)
                 .unwrap_or_default();
-            if !matches!(priority.as_str(), "P0" | "P1" | "P2") {
+            if !matches!(
+                raw_priority.to_ascii_lowercase().as_str(),
+                "focus" | "normal" | "p0" | "p1" | "p2"
+            ) {
                 skipped += 1;
                 continue;
             }
+            let priority = crate::watchlist::state_machine::normalize_priority(raw_priority).to_string();
             let reason = item
                 .get("reason")
                 .and_then(|value| value.as_str())
@@ -1860,10 +1957,12 @@ fn tool_propose_watchlist_triage(
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
-            let Some((item_name, old_priority, watchlist_name)) = row else {
+            let Some((item_name, raw_old_priority, watchlist_name)) = row else {
                 skipped += 1;
                 continue;
             };
+            let old_priority =
+                crate::watchlist::state_machine::normalize_priority(&raw_old_priority).to_string();
             if old_priority == priority {
                 skipped += 1;
                 continue;
@@ -1887,13 +1986,13 @@ fn tool_propose_watchlist_triage(
 
     if updates.is_empty() {
         return Ok(json!({
-            "error": "没有有效的分级调整项：priority 只接受 P0/P1/P2，item_id 必须存在，且新旧分级需不同",
+            "error": "没有有效的关注度调整项：priority 只接受 focus/normal，item_id 必须存在，且新旧状态需不同",
             "skipped": skipped,
         }));
     }
 
     let summary = arg_str(args, "summary")
-        .unwrap_or_else(|| format!("已整理 {} 项竞赛分级调整建议", updates.len()));
+        .unwrap_or_else(|| format!("已整理 {} 项时刻表关注度调整建议", updates.len()));
     let proposal_id = push_proposal(
         proposals,
         request_id,
@@ -1911,7 +2010,207 @@ fn tool_propose_watchlist_triage(
         "count": updates.len(),
         "skipped": skipped,
         "updates": updates,
-        "message": "已生成清单分级确认卡，请提醒用户点击确认后生效",
+        "message": "已生成清单关注度确认卡，请提醒用户点击确认后生效",
+    }))
+}
+
+/// 新建清单：复用既有清单抽取链路，并由 Agent 为该清单选定匹配的 RSS 源，生成草稿确认卡，绝不直接写库
+#[allow(clippy::too_many_arguments)]
+async fn tool_propose_watchlist_create(
+    app: &AppHandle,
+    db: &Arc<Mutex<Connection>>,
+    cfg: &LlmConfig,
+    args: &Value,
+    proposals: &mut Vec<CopilotProposal>,
+    request_id: &str,
+    session_id: i64,
+    steps: &mut Vec<Value>,
+    user_text: &str,
+    source_text: Option<&str>,
+    source_name: Option<&str>,
+) -> Result<Value, String> {
+    let text = arg_str(args, "text")
+        .or_else(|| {
+            source_text
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| user_text.trim().to_string());
+    if text.trim().is_empty() {
+        return Ok(json!({
+            "error": "没有可解析的清单文本：请上传附件或直接粘贴清单内容"
+        }));
+    }
+
+    let lines: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.is_empty() {
+        return Ok(json!({ "error": "清单文本为空，未读取到有效行" }));
+    }
+
+    let name = arg_str(args, "name")
+        .or_else(|| {
+            source_name
+                .map(file_stem)
+                .filter(|value| !value.trim().is_empty())
+        })
+        .unwrap_or_else(|| "新建时刻表清单".to_string());
+    let background = arg_str(args, "background").unwrap_or_else(|| user_text.trim().to_string());
+    let source_file = source_name.map(str::to_string);
+
+    emit_step(
+        app,
+        request_id,
+        session_id,
+        steps,
+        "watchlist-read",
+        "正在读取清单文本",
+        "running",
+    );
+    emit_step(
+        app,
+        request_id,
+        session_id,
+        steps,
+        "watchlist-read",
+        &format!("已读取清单文本 {} 行", lines.len()),
+        "done",
+    );
+    emit_step(
+        app,
+        request_id,
+        session_id,
+        steps,
+        "watchlist-extract",
+        "正在抽取事件条目并挑选匹配 RSS 源",
+        "running",
+    );
+
+    let (items, batches_ok, batches_failed) =
+        match crate::watchlist::extract::extract_async(cfg, &lines, &background).await {
+            Ok(result) => result,
+            Err(error) => {
+                emit_step(
+                    app,
+                    request_id,
+                    session_id,
+                    steps,
+                    "watchlist-extract",
+                    &format!("清单抽取失败：{}", clip(&error, 40)),
+                    "warn",
+                );
+                return Ok(json!({ "error": error }));
+            }
+        };
+
+    if items.is_empty() {
+        emit_step(
+            app,
+            request_id,
+            session_id,
+            steps,
+            "watchlist-extract",
+            "未能抽取有效清单条目",
+            "warn",
+        );
+        return Ok(json!({
+            "error": "模型未能从清单中抽取有效条目",
+            "totalLines": lines.len(),
+        }));
+    }
+
+    // 加载已启用 RSS 源：若工具参数显式指定则过滤校验，否则由 Agent 结合清单主题自动挑选
+    let enabled_feeds = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        providers::rss::list_enabled(&conn).unwrap_or_default()
+    };
+    let explicit_rss_ids: Vec<i64> = args
+        .get("rss_feed_ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_i64())
+                .filter(|id| enabled_feeds.iter().any(|f| f.id == *id))
+                .collect()
+        })
+        .unwrap_or_default();
+    let rss_feed_ids = if !explicit_rss_ids.is_empty() {
+        explicit_rss_ids
+    } else {
+        crate::watchlist::extract::select_rss_feeds_for_watchlist(
+            cfg,
+            &name,
+            &background,
+            &items,
+            &enabled_feeds,
+        )
+        .await
+    };
+    let rss_feed_names: Vec<String> = rss_feed_ids
+        .iter()
+        .filter_map(|id| enabled_feeds.iter().find(|f| f.id == *id).map(|f| f.name.clone()))
+        .collect();
+
+    let count = items.len();
+    let focus_count = items
+        .iter()
+        .filter(|item| crate::watchlist::state_machine::is_focus(&item.priority))
+        .count();
+    let normal_count = count.saturating_sub(focus_count);
+    let summary = arg_str(args, "summary").unwrap_or_else(|| {
+        if rss_feed_names.is_empty() {
+            format!("已整理 {count} 项事件（重点关注 {focus_count} / 普通追踪 {normal_count}）")
+        } else {
+            format!(
+                "已整理 {count} 项事件（重点关注 {focus_count} / 普通追踪 {normal_count}），已匹配 {} 个 RSS 源",
+                rss_feed_names.len()
+            )
+        }
+    });
+
+    let proposal_id = push_proposal(
+        proposals,
+        request_id,
+        "watchlist_create",
+        serde_json::to_value(WatchlistCreatePayload {
+            summary: summary.clone(),
+            name: name.clone(),
+            source_file: source_file.clone(),
+            items: items.clone(),
+            rss_feed_ids: rss_feed_ids.clone(),
+            rss_feed_names: rss_feed_names.clone(),
+        })
+        .unwrap_or_else(|_| json!({})),
+    );
+
+    emit_step(
+        app,
+        request_id,
+        session_id,
+        steps,
+        "watchlist-extract",
+        &format!("已生成清单草稿（{count} 项）"),
+        "done",
+    );
+
+    Ok(json!({
+        "proposalId": proposal_id,
+        "summary": summary,
+        "name": name,
+        "sourceFile": source_file,
+        "count": count,
+        "focusCount": focus_count,
+        "normalCount": normal_count,
+        "rssFeedIds": rss_feed_ids,
+        "rssFeedNames": rss_feed_names,
+        "batchesOk": batches_ok,
+        "batchesFailed": batches_failed,
+        "message": "已生成清单草稿确认卡，请提醒用户点击确认后创建（确认后将自动后台先摸底前两批共 10 项）",
     }))
 }
 
@@ -2309,6 +2608,7 @@ mod tests {
                 "propose_task_change",
                 "propose_preference_update",
                 "propose_profile_update",
+                "propose_watchlist_create",
                 "propose_watchlist_triage",
                 "propose_rss_feeds",
                 "control_task"
@@ -2374,6 +2674,8 @@ mod tests {
         assert!(prompt.contains("严禁插入任何澄清追问"));
         assert!(prompt.contains("discover_rss"));
         assert!(prompt.contains("propose_rss_feeds"));
+        assert!(prompt.contains("propose_watchlist_create"));
+        assert!(prompt.contains("新建时刻表清单"));
         assert!(prompt.contains("监控任务探讨中的 RSS 主动发现"));
         assert!(prompt.contains("36氪（标签: 科技商业、AI）"));
     }
@@ -2465,7 +2767,7 @@ mod tests {
             insert("一般赛事", "P1", "APPROACHING", "2026-12-20");
             insert("最急赛事", "P1", "URGENT", "2026-12-01");
             insert("重点赛事", "P0", "APPROACHING", "2026-12-05");
-            insert("暂不关注", "P2", "URGENT", "2026-11-30");
+            insert("低优先级赛事", "P2", "URGENT", "2026-11-30");
         }
 
         let result = tool_query_watchlist(&db, &json!({})).await.unwrap();
@@ -2473,7 +2775,7 @@ mod tests {
         assert_eq!(items.len(), 4);
         // 先按紧迫度、再按分级：同为 URGENT 时 P1 在 P2 前
         assert_eq!(items[0]["name"], "最急赛事");
-        assert_eq!(items[1]["name"], "暂不关注");
+        assert_eq!(items[1]["name"], "低优先级赛事");
         assert_eq!(items[2]["name"], "重点赛事");
         assert_eq!(items[3]["name"], "一般赛事");
         assert_eq!(items[0]["watchlistName"], "竞赛清单");
@@ -2795,12 +3097,12 @@ mod tests {
         assert_eq!(updates[0]["itemId"], blue);
         assert_eq!(updates[0]["itemName"], "蓝桥杯");
         assert_eq!(updates[0]["watchlistName"], "竞赛清单");
-        assert_eq!(updates[0]["oldPriority"], "P1");
-        assert_eq!(updates[0]["newPriority"], "P0");
+        assert_eq!(updates[0]["oldPriority"], "normal");
+        assert_eq!(updates[0]["newPriority"], "focus");
         assert_eq!(updates[0]["reason"], "重点冲奖");
         assert_eq!(updates[1]["itemName"], "大创");
-        assert_eq!(updates[1]["oldPriority"], "P0");
-        assert_eq!(updates[1]["newPriority"], "P2");
+        assert_eq!(updates[1]["oldPriority"], "focus");
+        assert_eq!(updates[1]["newPriority"], "normal");
     }
 
     #[test]

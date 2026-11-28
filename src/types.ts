@@ -7,9 +7,20 @@ export type Selection =
   | { kind: "task"; taskId: number }
   | { kind: "watchlist"; watchlistId: number };
 
-// ---------- 1.3 追踪清单 ----------
+// ---------- 1.3 追踪清单（通用时刻表） ----------
 
-export type Priority = "P0" | "P1" | "P2";
+/** 二元关注模型：focus=重点关注 / normal=普通追踪（全部持续追踪）；兼容历史 P0/P1/P2 字符串 */
+export type Priority = "focus" | "normal";
+
+export function isFocusPriority(priority?: string | null): boolean {
+  if (!priority) return false;
+  const p = priority.trim().toLowerCase();
+  return p === "focus" || p === "p0";
+}
+
+export function priorityLabel(priority?: string | null): string {
+  return isFocusPriority(priority) ? "重点关注" : "普通追踪";
+}
 
 export type Watchlist = {
   id: number;
@@ -18,7 +29,8 @@ export type Watchlist = {
   description: string | null;
   status: string;
   createdAt: string;
-  p0Count: number;
+  rssFeedIds: number[];
+  focusCount: number;
   itemCount: number;
 };
 
@@ -31,6 +43,7 @@ export type WatchlistItem = {
   organizer: string | null;
   notes: string | null;
   priority: Priority;
+  recurring: boolean;
   triageReason: string | null;
   state: string;
   estimatedWindow: string | null;
@@ -62,6 +75,7 @@ export type WatchlistBatchResult = {
   total: number;
   succeeded: number;
   failed: number;
+  remainingDue: number;
 };
 
 /** 追踪清单核验进度事件 */
@@ -73,6 +87,10 @@ export type WatchlistProgressEvent = {
   itemName: string;
   detail: string;
   done: boolean;
+  batch?: number | null;
+  batchTotal?: number | null;
+  remainingDue?: number | null;
+  autoPaused?: boolean;
 };
 
 /** AI 抽取预览条目（导入前可编辑） */
@@ -85,11 +103,13 @@ export type PreviewItem = {
   estimatedWindow: string | null;
   estimatedMonth: number | null;
   priority: Priority;
+  recurring?: boolean;
   triageReason: string | null;
 };
 
 export type ParseWatchlistResult = {
   items: PreviewItem[];
+  recommendedRssIds?: number[];
   batchesOk: number;
   batchesFailed: number;
   usedVision: boolean;
@@ -103,6 +123,7 @@ export type ItemDraft = {
   organizer?: string | null;
   notes?: string | null;
   priority?: string | null;
+  recurring?: boolean | null;
   triageReason?: string | null;
   estimatedWindow?: string | null;
   estimatedMonth?: number | null;
@@ -233,6 +254,7 @@ export type CopilotProposalKind =
   | "task_change"
   | "preference_update"
   | "profile_update"
+  | "watchlist_create"
   | "watchlist_triage"
   | "rss_feeds";
 
@@ -260,7 +282,7 @@ export type ProfileUpdateProposalPayload = {
   updatedProfile: string;
 };
 
-export type WatchlistTriagePriority = "P0" | "P1" | "P2";
+export type WatchlistTriagePriority = Priority | "P0" | "P1" | "P2";
 
 export type WatchlistTriageProposalUpdate = {
   itemId: number;
@@ -274,6 +296,15 @@ export type WatchlistTriageProposalUpdate = {
 export type WatchlistTriageProposalPayload = {
   summary: string;
   updates: WatchlistTriageProposalUpdate[];
+};
+
+export type WatchlistCreateProposalPayload = {
+  summary: string;
+  name: string;
+  sourceFile: string | null;
+  items: PreviewItem[];
+  rssFeedIds?: number[];
+  rssFeedNames?: string[];
 };
 
 export type DiscoveredFeed = {
@@ -329,6 +360,12 @@ export type CopilotProposal =
       kind: "profile_update";
       status: CopilotProposalStatus;
       payload: ProfileUpdateProposalPayload;
+    }
+  | {
+      id: string;
+      kind: "watchlist_create";
+      status: CopilotProposalStatus;
+      payload: WatchlistCreateProposalPayload;
     }
   | {
       id: string;
@@ -654,6 +691,11 @@ export type SchedulerSettings = {
 
 export type BriefSettings = {
   explorationEnabled: boolean;
+};
+
+export type AutostartSettings = {
+  enabled: boolean;
+  devMode: boolean;
 };
 
 /** 调度与运行日志：单次执行记录 */

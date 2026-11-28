@@ -1,7 +1,7 @@
-// 前端文件预处理公共模块：10MB 检查、PDF 文本提取、图片 data URL、其他文件转 base64。
+// 前端文件预处理公共模块：10MB 检查、PDF 文本提取、图片 data URL、其他文件走 raw IPC 解析。
 // 导入弹窗与右侧对话栏共用这一套逻辑。
 
-import { getLlmSettings } from "./tauri";
+import { getLlmSettings, parseAttachment } from "./tauri";
 
 export const MAX_FILE_SIZE = 10 * 1024 * 1024;
 export const SUPPORTED_EXTENSIONS = ["xlsx", "xls", "csv", "md", "txt", "docx", "pdf", "jpg", "jpeg", "png"];
@@ -12,9 +12,9 @@ export const VISION_DISABLED_MESSAGE =
 export type PreparedFile = {
   fileName: string;
   ext: string;
-  /** 文本/PDF 的纯文本（后端据此抽取），二进制文件为空 */
+  /** 文本/PDF/已解析文档的纯文本 */
   text?: string;
-  /** 二进制文件的 base64（后端 doc_reader 解码，含 UTF-8/GBK/xlsx/docx） */
+  /** 兼容旧调用：二进制文件的 base64（当前上传流程已改为 raw IPC，不再使用） */
   fileBase64?: string;
   /** 图片 data URL（后端 vision 使用） */
   imageDataUrl?: string;
@@ -36,20 +36,6 @@ export function validateFile(file: File): string | null {
     return `文件超过 10MB 上限（${(file.size / 1024 / 1024).toFixed(1)}MB）`;
   }
   return null;
-}
-
-/** 文件转 base64（去掉 data: 前缀），供后端 doc_reader 解码 */
-export function toBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result);
-      const comma = result.indexOf(",");
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(new Error("读取文件失败"));
-    reader.readAsDataURL(file);
-  });
 }
 
 /** 图片转 data URL（含前缀），后端按 OpenAI image_url 格式发送 */
@@ -88,7 +74,7 @@ export async function extractPdfText(file: File): Promise<string> {
  * 统一预处理入口：
  * - 图片：先查 supportsVision，false 直接抛友好提示；true 转 data URL
  * - PDF：前端用 pdfjs-dist 提取纯文本
- * - 其他（xlsx/xls/csv/md/txt/docx）：转 base64 交给后端 doc_reader 解码（含 GBK 兼容）
+ * - 其他（xlsx/xls/csv/md/txt/docx）：用 raw IPC 把原始字节交给后端 doc_reader 解码
  */
 export async function prepareFile(file: File): Promise<PreparedFile> {
   const error = validateFile(file);
@@ -109,8 +95,9 @@ export async function prepareFile(file: File): Promise<PreparedFile> {
     return { fileName: file.name, ext, isImage: false, size: file.size, text: await extractPdfText(file) };
   }
 
+  const parsed = await parseAttachment(new Uint8Array(await file.arrayBuffer()), ext);
+  if (!parsed.text.trim()) throw new Error("文档中没有可读取的文字内容");
   return {
-    fileName: file.name, ext, isImage: false, size: file.size,
-    fileBase64: await toBase64(file),
+    fileName: file.name, ext, isImage: false, size: file.size, text: parsed.text,
   };
 }

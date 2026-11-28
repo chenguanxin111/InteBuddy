@@ -36,6 +36,8 @@ pub fn create(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     };
 
                     let db = handle.state::<crate::AppState>().db.clone();
+                    let mut ready = 0usize;
+                    let mut last_brief: Option<i64> = None;
                     for id in ids {
                         if crate::runner::is_task_running(id) {
                             crate::logging::info(&format!(
@@ -43,11 +45,19 @@ pub fn create(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                             ));
                             continue;
                         }
-                        if let Err(e) =
-                            crate::runner::run_task(&db, &cfg, id, Some(&handle), "manual").await
+                        match crate::runner::run_task(&db, &cfg, id, Some(&handle), "manual").await
                         {
-                            crate::logging::warn(&format!("托盘执行任务 #{id} 失败: {e}"));
+                            Ok(summary) => {
+                                ready += 1;
+                                last_brief = Some(summary.brief.id);
+                            }
+                            Err(e) => {
+                                crate::logging::warn(&format!("托盘执行任务 #{id} 失败: {e}"));
+                            }
                         }
+                    }
+                    if ready > 0 {
+                        crate::scheduler::notify(&handle, ready, last_brief);
                     }
                 });
             }

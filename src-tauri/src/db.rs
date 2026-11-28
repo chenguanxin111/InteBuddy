@@ -51,6 +51,37 @@ pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
     let _ = conn.execute("ALTER TABLE tasks ADD COLUMN angles TEXT", []);
     // 执行过程可观测性：runs 表持久化本轮 Agent 动态轨迹（老库平滑升级，已存在时忽略错误）
     let _ = conn.execute("ALTER TABLE runs ADD COLUMN trace_json TEXT", []);
+    // 时刻表清单泛化与 RSS 绑定：清单专属 RSS 源列表 + 周期/一次性标记 + 历史 P0/P1/P2 平滑迁移到 focus/normal
+    let _ = conn.execute(
+        "ALTER TABLE watchlists ADD COLUMN rss_feed_ids TEXT NOT NULL DEFAULT '[]'",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE watchlist_items ADD COLUMN recurring INTEGER NOT NULL DEFAULT 1",
+        [],
+    );
+    let _ = conn.execute(
+        "UPDATE watchlist_items SET priority = 'focus' WHERE priority = 'P0'",
+        [],
+    );
+    let _ = conn.execute(
+        "UPDATE watchlist_items SET priority = 'normal' WHERE priority IN ('P1', 'P2')",
+        [],
+    );
+
+    // 清理上次异常退出/强杀遗留的僵尸 running 记录，避免日志页永久显示“运行中”
+    if let Ok(cleaned) = conn.execute(
+        "UPDATE runs
+            SET status = 'failed',
+                finished_at = datetime('now'),
+                error = COALESCE(NULLIF(TRIM(error), ''), '上次应用退出时任务未正常完成')
+          WHERE status = 'running'",
+        [],
+    ) {
+        if cleaned > 0 {
+            crate::logging::warn(&format!("启动时已清理 {cleaned} 条遗留的运行中记录"));
+        }
+    }
 
     // 修正历史预置源地址（例如 36 氪 v1 的非 www 地址会返回 HTML 挑战页）
     let _ = crate::providers::rss::migrate_legacy_urls(&conn);

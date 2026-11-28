@@ -154,11 +154,17 @@ impl<'a> RunTracer<'a> {
             self.entries.push(payload.clone());
         }
 
+        crate::runner::update_live_trace(self.task_id, &self.entries);
+
         if let Some(app) = self.app {
             if let Err(e) = app.emit("run://progress", payload) {
                 crate::logging::warn(&format!("推送执行进度失败: {e}"));
             }
         }
+    }
+
+    pub fn has_done(&self) -> bool {
+        self.entries.iter().any(|entry| entry.step == step::DONE)
     }
 
     /// 返回当前已记录的完整轨迹切片

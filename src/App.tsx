@@ -6,7 +6,6 @@ import {
   deleteWatchlist,
   getWatchlistItems,
   listWatchlists,
-  parseWatchlistInput,
   refineWatchlistDraft,
   deleteTask,
   getBrief,
@@ -21,6 +20,8 @@ import {
   listTasks,
   restoreFilteredItem,
   runTaskNow,
+  stopTaskRun,
+  getActiveRunTraces,
   saveAnnotation,
   submitFeedback,
   toggleTaskStatus,
@@ -82,7 +83,7 @@ import type {
   WatchlistItem,
   Workspace,
 } from "./types";
-import { CONTEXT_LABEL, SOURCE_LABEL } from "./types";
+import { CONTEXT_LABEL, isFocusPriority, priorityLabel, SOURCE_LABEL } from "./types";
 import Sidebar from "./components/Sidebar";
 import ChatPanel from "./components/ChatPanel";
 import type { ProposalConfirmOverride } from "./components/ProposalCards";
@@ -158,6 +159,11 @@ export default function App() {
 
   const [workspace, setWorkspace] = useState<Workspace>("brief");
   const [selection, setSelection] = useState<Selection>({ kind: "today" });
+  /** 始终指向最新选中视图，避免异步任务/请求返回时用旧闭包覆写已切换的页面 */
+  const selectionRef = useRef<Selection>(selection);
+  selectionRef.current = selection;
+  const briefReqSeq = useRef(0);
+  const watchlistReqSeq = useRef(0);
   const [taskbarOpen, setTaskbarOpen] = useState(
     () => localStorage.getItem("ib.taskbar.v3") !== "0"
   );
@@ -209,8 +215,13 @@ export default function App() {
   /** 记忆页刷新版本：确认偏好/画像后递增，强制重新拉取 */
   const [memoryVersion, setMemoryVersion] = useState(0);
   const [running, setRunning] = useState(false);
-  const [runProgress, setRunProgress] = useState<RunProgressEvent[]>([]);
-  const [progressTaskId, setProgressTaskId] = useState<number | null>(null);
+  const [stoppingRun, setStoppingRun] = useState(false);
+  /** 按 taskId 追踪所有运行来源（手动/定时/托盘）的实时执行轨迹 */
+  const [runProgressByTask, setRunProgressByTask] = useState<Record<number, RunProgressEvent[]>>(
+    {}
+  );
+  /** 当前正在执行中的全部任务 id（包含定时调度与托盘触发） */
+  const [runningTaskIds, setRunningTaskIds] = useState<number[]>([]);
   const activeRunTaskRef = useRef<number | null>(null);
   const [restoringId, setRestoringId] = useState<number | null>(null);
   const [settingsVersion, setSettingsVersion] = useState(0);
@@ -271,16 +282,25 @@ export default function App() {
   }
 
   async function selectWatchlist(id: number) {
+    const seq = ++watchlistReqSeq.current;
+    const nextSel: Selection = { kind: "watchlist", watchlistId: id };
+    selectionRef.current = nextSel;
     setNewTaskChatView(false);
     setNewWatchlistChatView(false);
     setWorkspace("watchlist");
-    setSelection({ kind: "watchlist", watchlistId: id });
+    setSelection(nextSel);
     try {
-      setWatchlistItems(await getWatchlistItems(id));
+      const rows = await getWatchlistItems(id);
+      if (watchlistReqSeq.current !== seq) return;
+      setWatchlistItems(rows);
     } catch (e) {
-      setBriefError(String(e));
+      if (watchlistReqSeq.current === seq) {
+        setBriefError(String(e));
+      }
     }
-    await refreshWatchlists();
+    if (watchlistReqSeq.current === seq) {
+      await refreshWatchlists();
+    }
   }
 
   async function refreshAll() {
@@ -363,63 +383,89 @@ export default function App() {
   }
 
   async function loadBrief(target: Selection) {
+    const seq = ++briefReqSeq.current;
     setBriefError("");
+    setBriefMessage("");
     try {
       if (target.kind === "today") {
         const [merged, summaries] = await Promise.all([
           getTodayMergedBrief(),
           listBriefs(null, 30),
         ]);
+        if (briefReqSeq.current !== seq) return;
         setBrief(merged);
         setHistory(summaries);
         setFiltered([]);
       } else if (target.kind === "task") {
         const summaries = await listBriefs(target.taskId, 30);
+        if (briefReqSeq.current !== seq) return;
         setHistory(summaries);
         const first = summaries[0]?.id;
         const view = first != null ? await getBrief(first) : null;
+        if (briefReqSeq.current !== seq) return;
         setBrief(view);
-        setFiltered(view && view.id > 0 ? await listFilteredItems(view.id) : []);
+        const filteredRows = view && view.id > 0 ? await listFilteredItems(view.id) : [];
+        if (briefReqSeq.current !== seq) return;
+        setFiltered(filteredRows);
       }
     } catch (e) {
-      setBriefError(String(e));
+      if (briefReqSeq.current === seq) {
+        setBriefError(String(e));
+      }
     }
   }
 
   function selectToday() {
+    const nextSel: Selection = { kind: "today" };
+    selectionRef.current = nextSel;
     setNewTaskChatView(false);
     setNewWatchlistChatView(false);
     setWorkspace("brief");
-    setSelection({ kind: "today" });
-    void loadBrief({ kind: "today" });
+    setSelection(nextSel);
+    void loadBrief(nextSel);
     void refreshDeadlines();
   }
 
   function selectTask(task: TaskRow) {
+    const nextSel: Selection = { kind: "task", taskId: task.id };
+    selectionRef.current = nextSel;
     setNewTaskChatView(false);
     setNewWatchlistChatView(false);
     setWorkspace("brief");
-    setSelection({ kind: "task", taskId: task.id });
-    void loadBrief({ kind: "task", taskId: task.id });
+    setSelection(nextSel);
+    void loadBrief(nextSel);
   }
 
   async function openBriefById(id: number | null) {
+    const seq = ++briefReqSeq.current;
     setNewTaskChatView(false);
     setNewWatchlistChatView(false);
     setWorkspace("brief");
+    setBriefError("");
+    setBriefMessage("");
     try {
       const view = id != null ? await getBrief(id) : await getLatestBrief();
-      if (!view) return;
+      if (briefReqSeq.current !== seq || !view) return;
       if (view.taskId != null) {
-        setSelection({ kind: "task", taskId: view.taskId });
-        setHistory(await listBriefs(view.taskId, 30));
+        const nextSel: Selection = { kind: "task", taskId: view.taskId };
+        selectionRef.current = nextSel;
+        setSelection(nextSel);
+        const summaries = await listBriefs(view.taskId, 30);
+        if (briefReqSeq.current !== seq) return;
+        setHistory(summaries);
       } else {
-        setSelection({ kind: "today" });
+        const nextSel: Selection = { kind: "today" };
+        selectionRef.current = nextSel;
+        setSelection(nextSel);
       }
       setBrief(view);
-      setFiltered(view.id > 0 ? await listFilteredItems(view.id) : []);
+      const filteredRows = view.id > 0 ? await listFilteredItems(view.id) : [];
+      if (briefReqSeq.current !== seq) return;
+      setFiltered(filteredRows);
     } catch (e) {
-      setBriefError(String(e));
+      if (briefReqSeq.current === seq) {
+        setBriefError(String(e));
+      }
     }
   }
 
@@ -445,16 +491,59 @@ export default function App() {
       if (disposed) fn();
       else unlistenTasks = fn;
     });
-    void listenRunProgress((event) => {
-      // 只记录当前窗口手动执行的任务进度，忽略调度器/托盘触发的其他任务
-      if (activeRunTaskRef.current !== event.taskId) return;
-      setRunProgress((prev) => {
-        const index = prev.findIndex((item) => item.step === event.step);
-        if (index < 0) return [...prev, event];
-        const next = prev.slice();
-        next[index] = event;
-        return next;
+    void getActiveRunTraces()
+      .then((snapshot) => {
+        if (disposed) return;
+        const ids: number[] = [];
+        const byTask: Record<number, RunProgressEvent[]> = {};
+        for (const [rawId, steps] of Object.entries(snapshot)) {
+          const taskId = Number(rawId);
+          if (!Number.isFinite(taskId)) continue;
+          ids.push(taskId);
+          byTask[taskId] = steps;
+        }
+        if (ids.length > 0) {
+          setRunningTaskIds((prev) => Array.from(new Set([...prev, ...ids])));
+          setRunProgressByTask((prev) => ({ ...byTask, ...prev }));
+        }
+      })
+      .catch(() => {
+        // 读取活跃轨迹失败不阻塞主流程
       });
+
+    void listenRunProgress((event) => {
+      const taskId = event.taskId;
+      setRunProgressByTask((prev) => {
+        const current = prev[taskId] ?? [];
+        const prevFinished = current.some((item) => item.step === "done");
+        // 上一轮已结束且收到非 done 新事件，说明新一轮执行开始，重置该任务轨迹
+        const base = prevFinished && event.step !== "done" ? [] : current;
+        const index = base.findIndex((item) => item.step === event.step);
+        const nextSteps =
+          index < 0
+            ? [...base, event]
+            : base.map((item, i) => (i === index ? event : item));
+        return { ...prev, [taskId]: nextSteps };
+      });
+
+      if (event.step === "done") {
+        setRunningTaskIds((prev) => prev.filter((id) => id !== taskId));
+        // 定时调度 / 托盘触发的任务完成后自动刷新简报与列表，不再遗漏进度和结果
+        if (activeRunTaskRef.current !== taskId) {
+          void refreshAll();
+          const current = selectionRef.current;
+          if (current.kind === "task" && current.taskId === taskId) {
+            void loadBrief({ kind: "task", taskId });
+          } else if (current.kind === "today") {
+            void loadBrief({ kind: "today" });
+          }
+          if (event.detail.includes("任务已手动中止")) {
+            setToast("已中止任务执行");
+          }
+        }
+      } else {
+        setRunningTaskIds((prev) => (prev.includes(taskId) ? prev : [...prev, taskId]));
+      }
     }).then((fn) => {
       if (disposed) fn();
       else unlistenProgress = fn;
@@ -775,7 +864,7 @@ export default function App() {
       return {
         label: "新建时刻表清单",
         content:
-          "用户正在新建一个时刻表清单。请通过 1-2 轮澄清提问帮助其明确：清单主题与范围、需要追踪的条目类型、P0/P1/P2 分级依据、关键时间节点或截止日期，以及是否已有可上传/粘贴的清单文件。若用户提供文件或文本，提示其通过附件上传或直接粘贴，系统会生成可确认的清单草稿。不要引用或假设当前页面其他清单的内容。",
+          "用户正在新建一个时刻表清单。优先调用 propose_watchlist_create：若用户已提供清单文件/文本或说明分级依据，直接调用工具生成草稿确认卡；仅在信息不足时做 1-2 轮简洁追问。用户要求全收时不得擅自删减条目。不要引用或假设当前页面其他清单的内容。",
       };
     }
     if (workspace === "brief" && brief) {
@@ -815,15 +904,14 @@ export default function App() {
       };
     }
     if (workspace === "watchlist" && selectedWatchlist) {
-      const count = (priority: WatchlistItem["priority"]) =>
-        watchlistItems.filter((item) => item.priority === priority).length;
-      const rank: Record<WatchlistItem["priority"], number> = { P0: 0, P1: 1, P2: 2 };
+      const focusCount = watchlistItems.filter((item) => isFocusPriority(item.priority)).length;
+      const normalCount = watchlistItems.length - focusCount;
       const top = [...watchlistItems]
-        .sort((a, b) => rank[a.priority] - rank[b.priority])
+        .sort((a, b) => Number(isFocusPriority(b.priority)) - Number(isFocusPriority(a.priority)))
         .slice(0, 20);
       const lines = [
-        `追踪清单：${selectedWatchlist.name}`,
-        `共 ${watchlistItems.length} 项（P0 ${count("P0")} / P1 ${count("P1")} / P2 ${count("P2")}）`,
+        `时刻表清单：${selectedWatchlist.name}`,
+        `共 ${watchlistItems.length} 项（重点关注 ${focusCount} / 普通追踪 ${normalCount}，全量持续追踪）`,
         ...top.map((item, index) => {
           const eta =
             item.exactDeadline ??
@@ -832,7 +920,7 @@ export default function App() {
           const update = item.latestUpdate
             ? `｜最新：${truncateText(item.latestUpdate.replace(/\s+/g, " ").trim(), 80)}`
             : "";
-          return `${index + 1}. ${item.name}｜${item.priority}｜${item.state || "待核验"}｜${eta}${update}`;
+          return `${index + 1}. ${item.name}｜${priorityLabel(item.priority)}｜${item.state || "待核验"}｜${eta}${update}`;
         }),
       ];
       return {
@@ -843,96 +931,43 @@ export default function App() {
     return null;
   }
 
-  /** 把当前追踪清单带进对话继续问 AI */
-  function addWatchlistContext() {    if (!selectedWatchlist) return;
-    const p0 = watchlistItems.filter((item) => item.priority === "P0").slice(0, 20);
+  /** 把当前时刻表清单带进对话继续问 AI */
+  function addWatchlistContext() {
+    if (!selectedWatchlist) return;
+    const focused = watchlistItems.filter((item) => isFocusPriority(item.priority));
+    const sample = (focused.length > 0 ? focused : watchlistItems).slice(0, 20);
     const content = [
       `清单：${selectedWatchlist.name}`,
-      `共 ${watchlistItems.length} 项，P0 ${watchlistItems.filter((i) => i.priority === "P0").length} 项`,
-      ...p0.map((item) => `· [P0] ${item.name}${item.level ? `（${item.level}）` : ""}${item.estimatedWindow ? ` · ${item.estimatedWindow}` : ""}`),
+      `共 ${watchlistItems.length} 项，重点关注 ${focused.length} 项`,
+      ...sample.map(
+        (item) =>
+          `· [${priorityLabel(item.priority)}] ${item.name}${
+            item.category || item.level
+              ? `（${[item.category, item.level].filter(Boolean).join(" · ")}）`
+              : ""
+          }${item.estimatedWindow ? ` · ${item.estimatedWindow}` : ""}`
+      ),
     ].join("\n");
-    addContext("task", `追踪清单 · ${selectedWatchlist.name}`, content);
+    addContext("task", `时刻表清单 · ${selectedWatchlist.name}`, content);
   }
 
-  /** 对话栏：附件默认按普通对话处理；只有明确选择导入或说出导入指令才解析竞赛清单 */
+  /** 对话栏：附件统一交给 Agent；是否整理成清单由 Agent 根据用户意图决定 */
   async function handleFilesAttached(
     files: import("./api/fileReader").PreparedFile[],
-    text: string,
-    mode: "chat" | "watchlist"
+    text: string
   ) {
     if (sending) return;
-    if (mode === "chat") {
-      setChatOpen(true);
-      await runStreamTurn(text.trim() || "请看看我上传的附件，并结合提问回答。", [], {
-        labels: files.map((file) => `📎 ${file.fileName}`),
-        attachments: files.map((file) => ({
-          fileName: file.fileName,
-          ext: file.ext,
-          isImage: file.isImage,
-          imageDataUrl: file.imageDataUrl,
-          fileBase64: file.fileBase64,
-          text: file.text,
-        })),
-      });
-      return;
-    }
-
-    const background = text.trim();
-    const labels = files.map((f) => `📎 ${f.fileName}`);
-    // 每次只解析一个清单文件：多传时明确告知，避免静默丢弃后面的文件
-    if (files.length > 1) {
-      setMessages((current) => [
-        ...current,
-        {
-          id: nextId(),
-          role: "assistant",
-          text: `你一次传了 ${files.length} 个文件，本次只解析第一个「${files[0].fileName}」；如需解析其它文件，请逐个上传。`,
-          failed: false,
-        },
-      ]);
-    }
-    setMessages((current) => [
-      ...current,
-      { id: nextId(), role: "user", text: background || "请解析我上传的清单文件", contexts: labels },
-    ]);
-    setSending(true);
-    try {
-      // 取第一个文件解析（多文件时已在上面明确提示）
-      const file = files[0];
-      const result = await parseWatchlistInput({
+    setChatOpen(true);
+    await runStreamTurn(text.trim() || "请看看我上传的附件，并结合提问回答。", [], {
+      labels: files.map((file) => `📎 ${file.fileName}`),
+      attachments: files.map((file) => ({
         fileName: file.fileName,
-        text: file.text ?? null,
-        fileBase64: file.fileBase64 ?? null,
-        imageDataUrl: file.imageDataUrl ?? null,
-        background: background || null,
-      });
-      const counts = (p: string) => result.items.filter((i) => i.priority === p).length;
-      const draftMessageId = nextId();
-      setMessages((current) => [
-        ...current,
-        {
-          id: draftMessageId,
-          role: "assistant",
-          text: `已从「${file.fileName}」解析出 ${result.items.length} 项赛事（P0 ${counts("P0")} / P1 ${counts("P1")} / P2 ${counts("P2")}）。你可以展开预览、调整分级，或直接确认导入。`,
-          watchlistDraft: {
-            name: file.fileName.replace(/\.[^.]+$/, ""),
-            sourceFile: file.fileName,
-            items: result.items,
-            summary: background || "",
-          },
-        },
-      ]);
-      // 生成草稿后自动进入探讨态，输入框上方会出现提示条
-      setWatchlistRefineId(draftMessageId);
-    } catch (e) {
-      setMessages((current) => [
-        ...current,
-        { id: nextId(), role: "assistant", text: `解析失败：${String(e)}`, failed: true },
-      ]);
-    } finally {
-      setSending(false);
-      setChatOpen(true);
-    }
+        ext: file.ext,
+        isImage: file.isImage,
+        imageDataUrl: file.imageDataUrl,
+        text: file.text,
+      })),
+    });
   }
 
   function patchWatchlistItem(messageId: number, index: number, patch: Partial<PreviewItem>) {
@@ -1017,6 +1052,7 @@ export default function App() {
           organizer: item.organizer,
           notes: item.notes,
           priority: item.priority,
+          recurring: item.recurring ?? true,
           triageReason: item.triageReason,
           estimatedWindow: item.estimatedWindow,
           estimatedMonth: item.estimatedMonth,
@@ -1563,6 +1599,43 @@ export default function App() {
           payloadPatch = { updatedProfile };
           setToast("个人画像已更新");
           setMemoryVersion((value) => value + 1);
+        } else if (proposal.kind === "watchlist_create") {
+          const name =
+            override?.kind === "watchlist_create"
+              ? override.name.trim()
+              : proposal.payload.name.trim();
+          const indexes =
+            override?.kind === "watchlist_create"
+              ? override.itemIndexes
+              : proposal.payload.items.map((_, index) => index);
+          const keptItems = proposal.payload.items.filter((_, index) =>
+            indexes.includes(index)
+          );
+          if (!name || keptItems.length === 0) return;
+          const id = await createWatchlistWithItems({
+            name,
+            sourceFile: proposal.payload.sourceFile,
+            rssFeedIds:
+              override?.kind === "watchlist_create"
+                ? (override.rssFeedIds ?? proposal.payload.rssFeedIds ?? [])
+                : (proposal.payload.rssFeedIds ?? []),
+            items: keptItems.map((item) => ({
+              name: item.name,
+              category: item.category,
+              level: item.level,
+              organizer: item.organizer,
+              notes: item.notes,
+              priority: item.priority,
+              recurring: item.recurring ?? true,
+              triageReason: item.triageReason,
+              estimatedWindow: item.estimatedWindow,
+              estimatedMonth: item.estimatedMonth,
+            })),
+          });
+          payloadPatch = { name, items: keptItems };
+          setToast(`已创建清单「${name}」，正在后台自动摸底前两批`);
+          await refreshWatchlists();
+          await selectWatchlist(id);
         } else if (proposal.kind === "watchlist_triage") {
           const itemIds =
             override?.kind === "watchlist_triage"
@@ -1580,7 +1653,7 @@ export default function App() {
           const applied = await applyWatchlistTriageProposal(updates);
           // 被剔除的条目从提案 payload 移除，重载后不再显示
           payloadPatch = { updates: keptUpdates };
-          setToast(`已调整 ${applied} 项竞赛分级`);
+          setToast(`已调整 ${applied} 项关注度`);
           await refreshWatchlists();
           await refreshDeadlines();
           // 正在看追踪清单时直接重拉当前清单，避免改名/重名导致漏刷
@@ -1660,30 +1733,84 @@ export default function App() {
     setNewWatchlistChatView(true);
   }
 
-  async function runCurrentTask() {
-    if (selection.kind !== "task" || running) return;
+  async function executeTaskRun(taskId: number) {
     // 每次执行同一任务前清空上一次的进度记录
-    activeRunTaskRef.current = selection.taskId;
-    setProgressTaskId(selection.taskId);
-    setRunProgress([]);
+    activeRunTaskRef.current = taskId;
+    setRunProgressByTask((prev) => ({ ...prev, [taskId]: [] }));
+    setRunningTaskIds((prev) => (prev.includes(taskId) ? prev : [...prev, taskId]));
     setRunning(true);
+    setStoppingRun(false);
     setBriefError("");
     setBriefMessage("");
     try {
-      const summary = await runTaskNow(selection.taskId);
-      setBrief(summary.brief);
-      setBriefMessage(
-        `抓取 ${summary.fetched} 条，入选 ${summary.included} 条，过滤 ${summary.filtered} 条`
-      );
-      setHistory(await listBriefs(selection.taskId, 30));
-      setFiltered(
-        summary.brief.id > 0 ? await listFilteredItems(summary.brief.id) : []
-      );
+      const summary = await runTaskNow(taskId);
+      const current = selectionRef.current;
+      const stillViewing = current.kind === "task" && current.taskId === taskId;
+      if (stillViewing) {
+        const seq = ++briefReqSeq.current;
+        const [summaries, filteredRows] = await Promise.all([
+          listBriefs(taskId, 30),
+          summary.brief.id > 0 ? listFilteredItems(summary.brief.id) : Promise.resolve([]),
+        ]);
+        if (briefReqSeq.current === seq) {
+          setBrief(summary.brief);
+          setBriefMessage(
+            `抓取 ${summary.fetched} 条，入选 ${summary.included} 条，过滤 ${summary.filtered} 条`
+          );
+          setHistory(summaries);
+          setFiltered(filteredRows);
+        }
+      } else {
+        setToast(`任务「${summary.brief.taskName}」已生成简报（入选 ${summary.included} 条）`);
+        if (current.kind === "today") {
+          void loadBrief({ kind: "today" });
+        }
+      }
       await refreshAll();
     } catch (e) {
-      setBriefError(String(e));
+      const msg = String(e);
+      const current = selectionRef.current;
+      const stillViewing = current.kind === "task" && current.taskId === taskId;
+      if (msg.includes("任务已手动中止")) {
+        setToast("已中止任务执行");
+        if (stillViewing) {
+          setBriefMessage("已手动中止本次执行");
+        }
+      } else if (stillViewing) {
+        setBriefError(msg);
+      } else {
+        setToast(`后台任务执行失败：${msg}`);
+      }
     } finally {
+      activeRunTaskRef.current = null;
+      setRunningTaskIds((prev) => prev.filter((id) => id !== taskId));
       setRunning(false);
+      setStoppingRun(false);
+    }
+  }
+
+  async function runCurrentTask() {
+    if (selection.kind !== "task" || running || runningTaskIds.includes(selection.taskId)) return;
+    await executeTaskRun(selection.taskId);
+  }
+
+  async function stopCurrentTask() {
+    const current = selectionRef.current;
+    const targetTaskId =
+      current.kind === "task" && runningTaskIds.includes(current.taskId)
+        ? current.taskId
+        : activeRunTaskRef.current;
+    if (targetTaskId === null || stoppingRun) return;
+    setStoppingRun(true);
+    try {
+      const hit = await stopTaskRun(targetTaskId);
+      if (hit) {
+        setToast("正在中止当前任务…");
+      }
+    } catch (e) {
+      setToast(`中止任务失败：${String(e)}`);
+    } finally {
+      setStoppingRun(false);
     }
   }
 
@@ -1703,30 +1830,13 @@ export default function App() {
 
   async function runTaskFromSchedule(taskId: number) {
     if (running) return;
-    activeRunTaskRef.current = taskId;
+    const nextSel: Selection = { kind: "task", taskId };
+    selectionRef.current = nextSel;
     setNewTaskChatView(false);
     setNewWatchlistChatView(false);
-    setSelection({ kind: "task", taskId });
+    setSelection(nextSel);
     setWorkspace("brief");
-    setProgressTaskId(taskId);
-    setRunProgress([]);
-    setRunning(true);
-    setBriefError("");
-    setBriefMessage("");
-    try {
-      const summary = await runTaskNow(taskId);
-      setBrief(summary.brief);
-      setBriefMessage(
-        `抓取 ${summary.fetched} 条，入选 ${summary.included} 条，过滤 ${summary.filtered} 条`
-      );
-      setHistory(await listBriefs(taskId, 30));
-      setFiltered(summary.brief.id > 0 ? await listFilteredItems(summary.brief.id) : []);
-      await refreshAll();
-    } catch (e) {
-      setBriefError(String(e));
-    } finally {
-      setRunning(false);
-    }
+    await executeTaskRun(taskId);
   }
 
   async function toggleTaskStatusFromSchedule(taskId: number): Promise<string | null> {
@@ -1771,13 +1881,20 @@ export default function App() {
   }
 
   async function selectHistory(briefId: number) {
+    const seq = ++briefReqSeq.current;
     setBriefError("");
+    setBriefMessage("");
     try {
       const view = await getBrief(briefId);
+      if (briefReqSeq.current !== seq) return;
       setBrief(view);
-      setFiltered(view && view.id > 0 ? await listFilteredItems(view.id) : []);
+      const filteredRows = view && view.id > 0 ? await listFilteredItems(view.id) : [];
+      if (briefReqSeq.current !== seq) return;
+      setFiltered(filteredRows);
     } catch (e) {
-      setBriefError(String(e));
+      if (briefReqSeq.current === seq) {
+        setBriefError(String(e));
+      }
     }
   }
 
@@ -1924,6 +2041,7 @@ export default function App() {
         selectedTaskId={selection.kind === "task" ? selection.taskId : null}
         selectedWatchlistId={selection.kind === "watchlist" ? selection.watchlistId : null}
         tasks={tasks}
+        runningTaskIds={runningTaskIds}
         watchlists={watchlists}
         taskbarOpen={taskbarOpen}
         onWorkspaceChange={(next) => {
@@ -1957,19 +2075,20 @@ export default function App() {
             onDismissBanner={dismissPendingBanner}
             onEditBanner={editPendingBannerInMemory}
             restoringId={restoringId}
-            running={running}
+            running={
+              selection.kind === "task" && runningTaskIds.includes(selection.taskId)
+            }
+            anyRunning={running}
+            stoppingRun={stoppingRun}
             runProgress={
-              progressTaskId !== null &&
-              selection.kind === "task" &&
-              progressTaskId === selection.taskId
-                ? runProgress
-                : []
+              selection.kind === "task" ? (runProgressByTask[selection.taskId] ?? []) : []
             }
             error={briefError}
             message={briefMessage}
             deadlines={deadlines}
             onOpenWatchlist={(id) => void selectWatchlist(id)}
             onRun={() => void runCurrentTask()}
+            onStopRun={() => void stopCurrentTask()}
             onEdit={() => selectedTask && setEditorTask(selectedTask)}
             onToggleStatus={() => void toggleStatus()}
             onDelete={() => void removeCurrentTask()}
@@ -2101,7 +2220,7 @@ export default function App() {
             void confirmProposal(message, proposal, override)
           }
           onDiscardProposal={(message, proposal) => void discardProposal(message, proposal)}
-          onFilesAttached={(files, text, mode) => void handleFilesAttached(files, text, mode)}
+          onFilesAttached={(files, text) => void handleFilesAttached(files, text)}
           onPatchWatchlistItem={patchWatchlistItem}
           onRemoveWatchlistItem={removeWatchlistItem}
           onRenameWatchlistDraft={renameWatchlistDraft}
@@ -2154,6 +2273,7 @@ export default function App() {
           onClose={() => setImportOpen(false)}
           onImported={(id) => {
             setImportOpen(false);
+            setToast("清单已导入，正在后台自动摸底前两批（共 10 项）");
             void refreshWatchlists();
             void selectWatchlist(id);
           }}
@@ -2161,6 +2281,7 @@ export default function App() {
             createWatchlistWithItems({
               name: args.name,
               sourceFile: args.sourceFile,
+              rssFeedIds: args.rssFeedIds,
               items: args.items.map((item) => ({
                 name: item.name,
                 category: item.category,
@@ -2168,6 +2289,7 @@ export default function App() {
                 organizer: item.organizer,
                 notes: item.notes,
                 priority: item.priority,
+                recurring: item.recurring ?? true,
                 triageReason: item.triageReason,
                 estimatedWindow: item.estimatedWindow,
                 estimatedMonth: item.estimatedMonth,

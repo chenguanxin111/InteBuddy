@@ -1,6 +1,7 @@
 // InteBuddy 应用入口：日志、数据库、托盘与命令注册
 
 mod agent;
+mod autostart;
 mod chat;
 mod config;
 mod db;
@@ -27,6 +28,8 @@ pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     /// 追踪清单核验互斥：防止后台自动批处理与手动摸底并发重复消耗额度
     pub watchlist_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 追踪清单摸底中止标记：用户点「停止摸底」时置 true
+    pub watchlist_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// 流式对话的取消信号：requestId → oneshot Sender
     pub chat_stops: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
 }
@@ -272,6 +275,26 @@ fn get_brief_settings(state: State<'_, AppState>) -> Result<serde_json::Value, S
 }
 
 #[tauri::command]
+fn get_autostart_settings(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "enabled": settings::auto_start_enabled(&conn),
+        "devMode": autostart::is_dev_mode(),
+    }))
+}
+
+#[tauri::command]
+fn save_autostart_settings(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        settings::save_auto_start_enabled(&conn, enabled)
+            .map_err(|e| format!("保存开机自启动设置失败: {e}"))?;
+    }
+    autostart::sync_os_autostart(enabled)?;
+    Ok(())
+}
+
+#[tauri::command]
 fn save_brief_settings(
     state: State<'_, AppState>,
     exploration_enabled: bool,
@@ -299,6 +322,52 @@ fn resolve_watchlist_background(conn: &Connection, background: Option<String>) -
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ParsedAttachment {
+    text: String,
+    row_count: usize,
+}
+
+/// 附件解析：走 Tauri raw IPC，避免大文件 base64 进入 JSON 后卡住 WebView。
+/// 前端用 Uint8Array 发送原始字节，文件后缀放在 x-file-ext 请求头。
+#[tauri::command]
+async fn parse_attachment(request: tauri::ipc::Request<'_>) -> Result<ParsedAttachment, String> {
+    let ext = request
+        .headers()
+        .get("x-file-ext")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "txt" | "md" | "csv" | "xlsx" | "xls" | "docx") {
+        return Err(format!("暂不支持的文件格式：.{ext}"));
+    }
+
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        _ => return Err("附件解析需要原始二进制数据".to_string()),
+    };
+    logging::info(&format!(
+        "附件解析开始 ext={ext} bytes={}",
+        bytes.len()
+    ));
+    let file_name = format!("attachment.{ext}");
+    let doc = tokio::task::spawn_blocking(move || {
+        tools::doc_reader::parse_document(&file_name, &bytes)
+    })
+    .await
+    .map_err(|e| format!("附件解析线程失败：{e}"))??;
+    logging::info(&format!(
+        "附件解析完成 ext={ext} chars={} lines={}",
+        doc.text.chars().count(),
+        doc.lines.len()
+    ));
+    Ok(ParsedAttachment {
+        text: doc.text,
+        row_count: doc.row_count,
+    })
+}
+
 /// 解析清单输入：文件字节（base64 已由前端解码）或纯文本或图片 data URL。
 /// 只返回预览，不写库；用户确认后再调用 create_watchlist_with_items。
 #[tauri::command]
@@ -315,12 +384,13 @@ async fn parse_watchlist_input(
     let is_image = matches!(ext.as_str(), "jpg" | "jpeg" | "png");
 
     // 收集配置（不在持锁状态下 await）；background 仅作本次解析的临时上下文
-    let (cfg, vision_ok, effective_bg) = {
+    let (cfg, vision_ok, effective_bg, enabled_rss_feeds) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         (
             settings::load_llm(&conn),
             settings::llm_supports_vision(&conn),
             resolve_watchlist_background(&conn, background),
+            providers::rss::list_enabled(&conn).unwrap_or_default(),
         )
     };
     if cfg.api_key.trim().is_empty() {
@@ -337,17 +407,26 @@ async fn parse_watchlist_input(
         let data_url = image_data_url.ok_or_else(|| "缺少图片数据".to_string())?;
         let system = EXTRACT_VISION_SYSTEM;
         let user_text = format!(
-            "用户背景：{}\n请从图片中提取赛事清单，严格按 JSON 返回。",
+            "用户背景：{}\n请从图片中提取时刻表/事件追踪清单，严格按 JSON 返回。",
             effective_bg
         );
         let content = llm::vision_completion(&cfg, system, &user_text, &data_url).await?;
         let items = watchlist::extract::parse_extract_json(&content);
         if items.is_empty() {
-            return Err("模型未能从图片中识别出有效赛事条目".to_string());
+            return Err("模型未能从图片中识别出有效事件条目".to_string());
         }
+        let recommended_rss_ids = watchlist::extract::select_rss_feeds_for_watchlist(
+            &cfg,
+            &name,
+            &effective_bg,
+            &items,
+            &enabled_rss_feeds,
+        )
+        .await;
         return Ok(watchlist::ParseResult {
             total_lines: items.len(),
             items,
+            recommended_rss_ids,
             batches_ok: 1,
             batches_failed: 0,
             used_vision: true,
@@ -376,8 +455,17 @@ async fn parse_watchlist_input(
     let total_lines = lines.len();
     let (items, batches_ok, batches_failed) =
         watchlist::extract::extract_async(&cfg, &lines, &effective_bg).await?;
+    let recommended_rss_ids = watchlist::extract::select_rss_feeds_for_watchlist(
+        &cfg,
+        &name,
+        &effective_bg,
+        &items,
+        &enabled_rss_feeds,
+    )
+    .await;
     Ok(watchlist::ParseResult {
         items,
+        recommended_rss_ids,
         batches_ok,
         batches_failed,
         used_vision: false,
@@ -385,10 +473,10 @@ async fn parse_watchlist_input(
     })
 }
 
-const EXTRACT_VISION_SYSTEM: &str = r#"你是赛事清单结构化助手。从图片中提取赛事表格或名单。
+const EXTRACT_VISION_SYSTEM: &str = r#"你是通用时刻表与重要事件清单结构化助手。从图片中提取事件/日程/节点表格或名单（场景不限，如学术会议、产品发布、财报披露、行业大会、考试或竞赛报名、政策申报、影视游戏发售等）。
 只输出 JSON：
-{"items":[{"name":"竞赛名称","category":"类别","level":"级别","organizer":"主办方","estimatedWindow":"每年3-4月","estimatedMonth":3,"notes":"备注","priority":"P0","triageReason":"一句中文分级理由"}]}
-priority 严格按用户背景判断：P0 高度匹配 / P1 一般相关 / P2 基本不匹配。只输出 JSON，不要解释。"#;
+{"items":[{"name":"事件名称","category":"事件类型","level":"级别或标签（可选）","organizer":"主办方或发布方","estimatedWindow":"每年3-4月或2026年Q3","estimatedMonth":3,"notes":"备注","priority":"focus","recurring":true,"triageReason":"一句中文关注理由"}]}
+priority 采用二元模型："focus"=重点关注，"normal"=普通追踪（所有条目均会持续追踪）；recurring=true 表示按年循环，false 表示一次性节点。只输出 JSON，不要解释。"#;
 
 #[tauri::command]
 fn list_watchlists(
@@ -409,24 +497,61 @@ fn get_watchlist_items(
 
 #[tauri::command]
 fn create_watchlist_with_items(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     name: String,
     source_file: Option<String>,
     description: Option<String>,
+    rss_feed_ids: Option<Vec<i64>>,
     items: Vec<watchlist::ItemDraft>,
+    auto_probe: Option<bool>,
 ) -> Result<i64, String> {
     if name.trim().is_empty() {
         return Err("清单名称不能为空".to_string());
     }
-    let mut conn = state.db.lock().map_err(|e| e.to_string())?;
-    watchlist::store::create_with_items(
-        &mut conn,
-        name.trim(),
-        source_file.as_deref(),
-        description.as_deref(),
-        &items,
-    )
-    .map_err(|e| e.to_string())
+    let rss_ids = rss_feed_ids.unwrap_or_default();
+    let has_items = !items.is_empty();
+    let watchlist_id = {
+        let mut conn = state.db.lock().map_err(|e| e.to_string())?;
+        watchlist::store::create_with_items(
+            &mut conn,
+            name.trim(),
+            source_file.as_deref(),
+            description.as_deref(),
+            &rss_ids,
+            &items,
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    // 创建后默认自动挂载后台执行首轮分批摸底：每批 5 条，最多先跑 2 批（10 条），剩余由用户决定是否继续
+    if auto_probe.unwrap_or(true) && has_items {
+        let db = state.db.clone();
+        let lock = state.watchlist_lock.clone();
+        let cancel = state.watchlist_cancel.clone();
+        spawn_initial_watchlist_probe(app, db, lock, cancel, watchlist_id);
+    }
+
+    Ok(watchlist_id)
+}
+
+#[tauri::command]
+fn update_watchlist_rss_feeds(
+    state: State<'_, AppState>,
+    watchlist_id: i64,
+    rss_feed_ids: Vec<i64>,
+) -> Result<Vec<i64>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    watchlist::store::update_rss_feed_ids(&conn, watchlist_id, &rss_feed_ids)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn stop_watchlist_probe(state: State<'_, AppState>) -> Result<bool, String> {
+    state
+        .watchlist_cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(true)
 }
 
 #[tauri::command]
@@ -451,6 +576,7 @@ fn update_watchlist_item(
     item_id: i64,
     name: Option<String>,
     priority: Option<String>,
+    recurring: Option<bool>,
     notes: Option<String>,
     estimated_window: Option<String>,
     verified_url: Option<String>,
@@ -463,16 +589,18 @@ fn update_watchlist_item(
         item_id,
         name.as_deref(),
         priority.as_deref(),
+        recurring,
         notes.as_deref(),
         estimated_window.as_deref(),
         verified_url.as_deref(),
         triage_reason.as_deref(),
     )
     .map_err(|e| e.to_string())?;
-    // 分级变化时同步排期：P2 清空、P2→P0/P1 重算
+    // 关注度变化时同步排期：所有条目都按新节拍重算
     if let Some(p) = priority.as_deref() {
         if let Some(item) = before {
-            watchlist::apply_priority_schedule(&conn, &item, p).map_err(|e| e.to_string())?;
+            let norm = watchlist::state_machine::normalize_priority(p);
+            watchlist::apply_priority_schedule(&conn, &item, norm).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -484,18 +612,23 @@ fn batch_update_priority(
     item_ids: Vec<i64>,
     priority: String,
 ) -> Result<usize, String> {
-    if !matches!(priority.as_str(), "P0" | "P1" | "P2") {
-        return Err("无效的分级".to_string());
+    let trimmed = priority.trim();
+    if !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "focus" | "normal" | "p0" | "p1" | "p2"
+    ) {
+        return Err("无效的关注度".to_string());
     }
+    let norm = watchlist::state_machine::normalize_priority(trimmed);
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     let before: Vec<watchlist::store::WatchlistItemRow> = item_ids
         .iter()
         .filter_map(|id| watchlist::store::get_item(&conn, *id).ok().flatten())
         .collect();
-    let count = watchlist::store::batch_update_priority(&conn, &item_ids, &priority)
+    let count = watchlist::store::batch_update_priority(&conn, &item_ids, norm)
         .map_err(|e| e.to_string())?;
     for item in before {
-        watchlist::apply_priority_schedule(&conn, &item, &priority).map_err(|e| e.to_string())?;
+        watchlist::apply_priority_schedule(&conn, &item, norm).map_err(|e| e.to_string())?;
     }
     Ok(count)
 }
@@ -561,21 +694,25 @@ async fn probe_watchlist_item(
     state: State<'_, AppState>,
     item_id: i64,
 ) -> Result<watchlist::ProbeOutcome, String> {
-    let (cfg, configs, item) = {
+    let (cfg, configs, item, has_bound_rss) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         let item = watchlist::store::get_item(&conn, item_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "条目不存在".to_string())?;
+        let has_bound_rss =
+            !watchlist::bound_rss_feeds_for_watchlist(&conn, item.watchlist_id).is_empty();
         (
             settings::load_llm(&conn),
             providers::load_configs(&conn),
             item,
+            has_bound_rss,
         )
     };
     if cfg.api_key.trim().is_empty() {
         return Err("尚未配置大模型 API Key，请先到设置页完成配置".to_string());
     }
-    let search_available = !watchlist::probe::available_search_sources(&configs).is_empty();
+    let search_available =
+        !watchlist::probe::available_search_sources(&configs, has_bound_rss).is_empty();
     let can_fetch_directly = item
         .verified_url
         .as_deref()
@@ -593,16 +730,20 @@ async fn probe_watchlist_item(
 
     match watchlist::probe_and_persist(&db, &cfg, &configs, item.clone()).await {
         Ok(outcome) => {
-            let payload = serde_json::json!({
-                "watchlistId": item.watchlist_id,
-                "itemId": item.id,
-                "current": 1,
-                "total": 1,
-                "itemName": item.name,
-                "detail": "核验完成",
-                "done": true,
-            });
-            let _ = app.emit("watchlist://progress", payload);
+            emit_watchlist_progress(
+                &app,
+                item.watchlist_id,
+                item.id,
+                1,
+                1,
+                &item.name,
+                "核验完成",
+                true,
+                None,
+                None,
+                None,
+                false,
+            );
             Ok(outcome)
         }
         Err(e) => {
@@ -612,7 +753,7 @@ async fn probe_watchlist_item(
     }
 }
 
-/// 手动分批摸底（最多 5 条）
+/// 手动分批摸底（每批最多 5 条，批内共享绑定 RSS 源缓存，支持中途停止）
 #[tauri::command]
 async fn probe_watchlist_batch(
     app: tauri::AppHandle,
@@ -623,11 +764,13 @@ async fn probe_watchlist_batch(
     // 先拿互斥锁再取到期快照，避免与后台批处理并发读到同一批条目
     let db = state.db.clone();
     let lock = state.watchlist_lock.clone();
+    let cancel = state.watchlist_cancel.clone();
     let _guard = lock
         .try_lock()
         .map_err(|_| "已有核验任务正在执行，请稍后再试".to_string())?;
+    cancel.store(false, std::sync::atomic::Ordering::SeqCst);
 
-    let (cfg, configs, items) = {
+    let (cfg, configs, items, bound_rss_map) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         let cfg = settings::load_llm(&conn);
         let configs = providers::load_configs(&conn);
@@ -635,13 +778,20 @@ async fn probe_watchlist_batch(
         let limit = max_items.unwrap_or(5).clamp(1, 5);
         let items = watchlist::store::select_due_items(&conn, &now, limit, watchlist_id)
             .map_err(|e| e.to_string())?;
-        (cfg, configs, items)
+        let mut bound_rss_map: HashMap<i64, Vec<providers::rss::RssFeed>> = HashMap::new();
+        for item in &items {
+            bound_rss_map
+                .entry(item.watchlist_id)
+                .or_insert_with(|| watchlist::bound_rss_feeds_for_watchlist(&conn, item.watchlist_id));
+        }
+        (cfg, configs, items, bound_rss_map)
     };
 
     if cfg.api_key.trim().is_empty() {
         return Err("尚未配置大模型 API Key，请先到设置页完成配置".to_string());
     }
-    if watchlist::probe::available_search_sources(&configs).is_empty() {
+    let has_any_bound_rss = bound_rss_map.values().any(|feeds| !feeds.is_empty());
+    if watchlist::probe::available_search_sources(&configs, has_any_bound_rss).is_empty() {
         return Err(watchlist::probe::no_source_message());
     }
     if items.is_empty() {
@@ -649,24 +799,76 @@ async fn probe_watchlist_batch(
             total: 0,
             succeeded: 0,
             failed: 0,
+            remaining_due: 0,
         });
+    }
+
+    // 批内按清单一次性预拉绑定 RSS 源，5 条共享匹配
+    let mut rss_pools: HashMap<i64, Vec<items::NewItem>> = HashMap::new();
+    if configs.get("rss").map(|c| c.enabled).unwrap_or(false) {
+        for (wl_id, feeds) in &bound_rss_map {
+            if !feeds.is_empty() {
+                rss_pools.insert(*wl_id, watchlist::prefetch_rss_pool(feeds).await);
+            }
+        }
     }
 
     let total = items.len();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
+    let mut stopped = false;
+    let mut last_wl_id = items[0].watchlist_id;
+    let mut last_item_id = items[0].id;
+    let mut last_name = items[0].name.clone();
+
     for (index, item) in items.into_iter().enumerate() {
-        emit_watchlist_progress(&app, &item, index, total, "正在核验", false);
-        match watchlist::probe_and_persist(&db, &cfg, &configs, item.clone()).await {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            stopped = true;
+            break;
+        }
+        last_wl_id = item.watchlist_id;
+        last_item_id = item.id;
+        last_name = item.name.clone();
+        let rss_pool = rss_pools.get(&item.watchlist_id).map(|v| v.as_slice());
+
+        emit_watchlist_progress(
+            &app,
+            item.watchlist_id,
+            item.id,
+            index,
+            total,
+            &item.name,
+            "正在核验",
+            false,
+            None,
+            None,
+            None,
+            false,
+        );
+        match watchlist::probe_and_persist_with_rss_pool(
+            &db,
+            &cfg,
+            &configs,
+            item.clone(),
+            rss_pool,
+        )
+        .await
+        {
             Ok(_) => {
                 succeeded += 1;
                 emit_watchlist_progress(
                     &app,
-                    &item,
+                    item.watchlist_id,
+                    item.id,
                     index + 1,
                     total,
+                    &item.name,
                     "核验完成",
-                    index + 1 == total,
+                    false,
+                    None,
+                    None,
+                    None,
+                    false,
                 );
             }
             Err(e) => {
@@ -675,24 +877,292 @@ async fn probe_watchlist_batch(
                 watchlist::backoff_failed(&db, item.id);
                 emit_watchlist_progress(
                     &app,
-                    &item,
+                    item.watchlist_id,
+                    item.id,
                     index + 1,
                     total,
+                    &item.name,
                     "核验失败，6 小时后重试",
-                    index + 1 == total,
+                    false,
+                    None,
+                    None,
+                    None,
+                    false,
                 );
             }
         }
     }
 
+    let remaining_due = {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        db.lock()
+            .ok()
+            .and_then(|conn| watchlist::store::count_due_items(&conn, &now, watchlist_id).ok())
+            .unwrap_or(0)
+    };
+    let final_detail = if stopped {
+        format!("已停止摸底（已完成 {} 项，剩余 {} 项）", succeeded + failed, remaining_due)
+    } else if remaining_due > 0 {
+        format!("本批已完成（成功 {succeeded}，失败 {failed}），还有 {remaining_due} 项待摸底")
+    } else {
+        format!("摸底完成（成功 {succeeded}，失败 {failed}）")
+    };
+    emit_watchlist_progress(
+        &app,
+        last_wl_id,
+        last_item_id,
+        succeeded + failed,
+        total,
+        &last_name,
+        &final_detail,
+        true,
+        None,
+        None,
+        Some(remaining_due),
+        remaining_due > 0 && !stopped,
+    );
+
     Ok(watchlist::BatchOutcome {
         total,
         succeeded,
         failed,
+        remaining_due,
     })
 }
 
-/// 手动滚动至下一年
+/// 新建清单后自动挂载后台摸底：每批 5 条，最多先自动跑 2 批（10 条），剩余由用户手动决定是否继续
+fn spawn_initial_watchlist_probe(
+    app: tauri::AppHandle,
+    db: Arc<Mutex<Connection>>,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    watchlist_id: i64,
+) {
+    tauri::async_runtime::spawn(async move {
+        // 留出短暂缓冲，等待前端切换到新清单页面并挂载 watchlist://progress 监听
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+
+        let _guard = lock.lock().await;
+        cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        const BATCH_SIZE: usize = 5;
+        const MAX_AUTO_BATCHES: usize = 2;
+
+        let mut total_succeeded = 0usize;
+        let mut total_failed = 0usize;
+        let mut last_item_id = 0i64;
+        let mut last_item_name = String::new();
+
+        for batch in 1..=MAX_AUTO_BATCHES {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let snapshot = {
+                let Ok(conn) = db.lock() else { break };
+                if !watchlist::store::is_watchlist_active(&conn, watchlist_id).unwrap_or(false) {
+                    break;
+                }
+                let cfg = settings::load_llm(&conn);
+                let configs = providers::load_configs(&conn);
+                let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                let due_before =
+                    watchlist::store::count_due_items(&conn, &now, Some(watchlist_id)).unwrap_or(0);
+                let items = watchlist::store::select_due_items(
+                    &conn,
+                    &now,
+                    BATCH_SIZE,
+                    Some(watchlist_id),
+                )
+                .unwrap_or_default();
+                let bound_feeds = watchlist::bound_rss_feeds_for_watchlist(&conn, watchlist_id);
+                (cfg, configs, due_before, items, bound_feeds)
+            };
+            let (cfg, configs, due_before, items, bound_feeds) = snapshot;
+
+            if items.is_empty() {
+                break;
+            }
+            if cfg.api_key.trim().is_empty()
+                || watchlist::probe::available_search_sources(&configs, !bound_feeds.is_empty())
+                    .is_empty()
+            {
+                logging::info(&format!(
+                    "清单 #{watchlist_id} 自动摸底跳过：尚未配置模型或可用搜索源"
+                ));
+                return;
+            }
+
+            let planned_batches = if batch == 1 && due_before > BATCH_SIZE {
+                MAX_AUTO_BATCHES
+            } else {
+                batch
+            };
+            let batch_len = items.len();
+
+            // 批内预拉一次该清单绑定的 RSS 源
+            let rss_pool = if configs.get("rss").map(|c| c.enabled).unwrap_or(false)
+                && !bound_feeds.is_empty()
+            {
+                Some(watchlist::prefetch_rss_pool(&bound_feeds).await)
+            } else {
+                None
+            };
+
+            let mut cancelled_mid_batch = false;
+            for (index, item) in items.into_iter().enumerate() {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    cancelled_mid_batch = true;
+                    break;
+                }
+                last_item_id = item.id;
+                last_item_name = item.name.clone();
+                emit_watchlist_progress(
+                    &app,
+                    watchlist_id,
+                    item.id,
+                    index,
+                    batch_len,
+                    &item.name,
+                    &format!("后台自动摸底 · 第 {batch}/{planned_batches} 批"),
+                    false,
+                    Some(batch),
+                    Some(planned_batches),
+                    None,
+                    false,
+                );
+                match watchlist::probe_and_persist_with_rss_pool(
+                    &db,
+                    &cfg,
+                    &configs,
+                    item.clone(),
+                    rss_pool.as_deref(),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        total_succeeded += 1;
+                        emit_watchlist_progress(
+                            &app,
+                            watchlist_id,
+                            item.id,
+                            index + 1,
+                            batch_len,
+                            &item.name,
+                            &format!("第 {batch}/{planned_batches} 批 · 核验完成"),
+                            false,
+                            Some(batch),
+                            Some(planned_batches),
+                            None,
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        total_failed += 1;
+                        logging::warn(&format!("自动摸底 #{} 失败: {e}", item.id));
+                        watchlist::backoff_failed(&db, item.id);
+                        emit_watchlist_progress(
+                            &app,
+                            watchlist_id,
+                            item.id,
+                            index + 1,
+                            batch_len,
+                            &item.name,
+                            &format!("第 {batch}/{planned_batches} 批 · 未命中，稍后重试"),
+                            false,
+                            Some(batch),
+                            Some(planned_batches),
+                            None,
+                            false,
+                        );
+                    }
+                }
+            }
+
+            let remaining_due = {
+                let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                db.lock()
+                    .ok()
+                    .and_then(|conn| {
+                        watchlist::store::count_due_items(&conn, &now, Some(watchlist_id)).ok()
+                    })
+                    .unwrap_or(0)
+            };
+
+            if cancelled_mid_batch || cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                emit_watchlist_progress(
+                    &app,
+                    watchlist_id,
+                    last_item_id,
+                    total_succeeded + total_failed,
+                    total_succeeded + total_failed,
+                    &last_item_name,
+                    &format!(
+                        "已停止自动摸底（已完成 {} 项，剩余 {} 项）",
+                        total_succeeded + total_failed,
+                        remaining_due
+                    ),
+                    true,
+                    Some(batch),
+                    Some(planned_batches),
+                    Some(remaining_due),
+                    remaining_due > 0,
+                );
+                return;
+            }
+
+            if remaining_due == 0 {
+                emit_watchlist_progress(
+                    &app,
+                    watchlist_id,
+                    last_item_id,
+                    batch_len,
+                    batch_len,
+                    &last_item_name,
+                    &format!(
+                        "首批自动摸底完成（成功 {total_succeeded}，失败 {total_failed}）"
+                    ),
+                    true,
+                    Some(batch),
+                    Some(planned_batches),
+                    Some(0),
+                    false,
+                );
+                return;
+            }
+
+            if batch >= MAX_AUTO_BATCHES {
+                emit_watchlist_progress(
+                    &app,
+                    watchlist_id,
+                    last_item_id,
+                    batch_len,
+                    batch_len,
+                    &last_item_name,
+                    &format!(
+                        "已完成前 {MAX_AUTO_BATCHES} 批自动摸底（共 {} 项），还有 {remaining_due} 项待摸底",
+                        total_succeeded + total_failed
+                    ),
+                    true,
+                    Some(batch),
+                    Some(planned_batches),
+                    Some(remaining_due),
+                    true,
+                );
+                return;
+            }
+
+            // 第 1 批与第 2 批之间稍作缓冲，支持中途即时响应停止
+            for _ in 0..8 {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+    });
+}
+
+/// 手动滚动至下一周期
 #[tauri::command]
 fn rollover_watchlist_item(state: State<'_, AppState>, item_id: i64) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
@@ -726,22 +1196,33 @@ fn list_upcoming_deadlines(
     .map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_watchlist_progress(
     app: &tauri::AppHandle,
-    item: &watchlist::store::WatchlistItemRow,
+    watchlist_id: i64,
+    item_id: i64,
     current: usize,
     total: usize,
+    item_name: &str,
     detail: &str,
     done: bool,
+    batch: Option<usize>,
+    batch_total: Option<usize>,
+    remaining_due: Option<usize>,
+    auto_paused: bool,
 ) {
     let payload = serde_json::json!({
-        "watchlistId": item.watchlist_id,
-        "itemId": item.id,
+        "watchlistId": watchlist_id,
+        "itemId": item_id,
         "current": current,
         "total": total,
-        "itemName": item.name,
+        "itemName": item_name,
         "detail": detail,
         "done": done,
+        "batch": batch,
+        "batchTotal": batch_total,
+        "remainingDue": remaining_due,
+        "autoPaused": auto_paused,
     });
     let _ = app.emit("watchlist://progress", payload);
 }
@@ -1194,6 +1675,16 @@ async fn run_stream_turn(
 ) -> Result<StreamTurnReceipt, String> {
     // 附件：文档正文并入显式上下文，图片 data URL 单独走多模态通道
     let (mut file_contexts, image_data_url) = attachment_payloads(&attachments);
+    // 清单工具需要完整附件文本；对话上下文仍按 MAX_ATTACHMENT_CHARS 截断，避免撑爆提示词
+    let watchlist_source = attachments.iter().find_map(|file| {
+        let text = extract_attachment_text(file);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some((file.file_name.clone(), trimmed.to_string()))
+        }
+    });
     if !file_contexts.is_empty() {
         context.append(&mut file_contexts);
     }
@@ -1325,6 +1816,8 @@ async fn run_stream_turn(
         &request_id,
         &history_pairs,
         &text,
+        watchlist_source.as_ref().map(|(_, text)| text.as_str()),
+        watchlist_source.as_ref().map(|(name, _)| name.as_str()),
         &rendered_context,
         active_view_context.as_deref(),
         image_data_url.as_deref(),
@@ -1526,17 +2019,21 @@ fn apply_preference_row(
     Ok(conn.last_insert_rowid())
 }
 
-/// 逐条应用清单分级，并同步重算排期（P2 清空、P2 升回 P0/P1 立即重排）
+/// 逐条应用清单关注度，并同步重算排期（所有条目都持续追踪）
 fn apply_watchlist_triage_rows(
     conn: &Connection,
     updates: &[TriageApplyInput],
 ) -> Result<usize, String> {
     let mut applied = 0usize;
     for update in updates {
-        let priority = update.priority.trim().to_uppercase();
-        if !matches!(priority.as_str(), "P0" | "P1" | "P2") {
+        let trimmed = update.priority.trim();
+        if !matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "focus" | "normal" | "p0" | "p1" | "p2"
+        ) {
             continue;
         }
+        let priority = watchlist::state_machine::normalize_priority(trimmed);
         let Some(item) =
             watchlist::store::get_item(conn, update.item_id).map_err(|e| e.to_string())?
         else {
@@ -1557,8 +2054,8 @@ fn apply_watchlist_triage_rows(
             params![update.item_id, priority, reason],
         )
         .map_err(|e| e.to_string())?;
-        // 用更新前的旧分级判断是否需要重新排期
-        watchlist::apply_priority_schedule(conn, &item, &priority).map_err(|e| e.to_string())?;
+        // 用更新前的旧关注度判断是否需要重新排期
+        watchlist::apply_priority_schedule(conn, &item, priority).map_err(|e| e.to_string())?;
         applied += 1;
     }
     Ok(applied)
@@ -1761,7 +2258,27 @@ async fn run_task_now(
         "任务 #{} 执行完成：抓取 {}，入选 {}，过滤 {}",
         id, summary.fetched, summary.included, summary.filtered
     ));
+    scheduler::notify_single(
+        &app,
+        &summary.brief.task_name,
+        summary.included,
+        summary.brief.id,
+    );
     Ok(summary)
+}
+
+#[tauri::command]
+fn stop_task_run(id: i64) -> bool {
+    let hit = runner::cancel_task(id);
+    if hit {
+        logging::info(&format!("已向运行中的任务 #{id} 发送中止信号"));
+    }
+    hit
+}
+
+#[tauri::command]
+fn get_active_run_traces() -> HashMap<i64, Vec<agent::RunProgress>> {
+    runner::active_run_traces()
 }
 
 #[tauri::command]
@@ -2684,6 +3201,7 @@ async fn test_provider(
         } else {
             Some(cfg.search_db.clone())
         },
+        search_mode: None,
     };
 
     let started = std::time::Instant::now();
@@ -2780,20 +3298,47 @@ async fn fetch_webpage(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let launched_via_autostart = autostart::is_launched_via_autostart();
+    let window_state_plugin = if launched_via_autostart {
+        // 开机自启动时忽略上次窗口可见状态，避免窗口弹出打扰，保持静默驻留托盘
+        tauri_plugin_window_state::Builder::default()
+            .with_state_flags(
+                tauri_plugin_window_state::StateFlags::all()
+                    - tauri_plugin_window_state::StateFlags::VISIBLE,
+            )
+            .build()
+    } else {
+        tauri_plugin_window_state::Builder::default().build()
+    };
+
     tauri::Builder::default()
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(window_state_plugin)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .setup(|app| {
+        .setup(move |app| {
             logging::init(app.handle())?;
-            logging::info("应用启动");
+            logging::info(if launched_via_autostart {
+                "应用由开机自启动静默拉起"
+            } else {
+                "应用启动"
+            });
             let conn = db::init(app.handle())?;
+            let auto_start = settings::auto_start_enabled(&conn);
+            if let Err(e) = autostart::sync_os_autostart(auto_start) {
+                logging::warn(&format!("启动时同步开机自启动状态失败: {e}"));
+            }
             app.manage(AppState {
                 db: Arc::new(Mutex::new(conn)),
                 watchlist_lock: Arc::new(tokio::sync::Mutex::new(())),
+                watchlist_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 chat_stops: Arc::new(Mutex::new(HashMap::new())),
             });
             tray::create(app.handle())?;
+            if launched_via_autostart {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
 
             // 通知点击：先看赛事追踪，再看简报，避免互相误触发
             {
@@ -2864,6 +3409,8 @@ pub fn run() {
             stop_chat_stream,
             stream_chat_turn,
             run_task_now,
+            stop_task_run,
+            get_active_run_traces,
             get_latest_brief,
             get_brief,
             list_briefs,
@@ -2887,10 +3434,15 @@ pub fn run() {
             save_scheduler_settings,
             get_brief_settings,
             save_brief_settings,
+            get_autostart_settings,
+            save_autostart_settings,
+            parse_attachment,
             parse_watchlist_input,
             list_watchlists,
             get_watchlist_items,
             create_watchlist_with_items,
+            update_watchlist_rss_feeds,
+            stop_watchlist_probe,
             delete_watchlist,
             toggle_watchlist_status,
             update_watchlist_item,
@@ -3136,7 +3688,7 @@ mod tests {
     fn apply_watchlist_triage_updates_priority_and_schedule() {
         let conn = memory_db();
         conn.execute(
-            "INSERT INTO watchlists (name, status) VALUES ('竞赛清单', 'active')",
+            "INSERT INTO watchlists (name, status) VALUES ('重要节点清单', 'active')",
             [],
         )
         .unwrap();
@@ -3144,7 +3696,7 @@ mod tests {
         conn.execute(
             "INSERT INTO watchlist_items
                 (watchlist_id, name, priority, state, exact_deadline, next_check_at)
-             VALUES (?1, '蓝桥杯', 'P1', 'CONFIRMED', '2027-06-01', '2099-01-01 00:00:00')",
+             VALUES (?1, 'NeurIPS 截稿', 'normal', 'CONFIRMED', '2027-06-01', '2099-01-01 00:00:00')",
             params![watchlist_id],
         )
         .unwrap();
@@ -3154,8 +3706,8 @@ mod tests {
             &conn,
             &[TriageApplyInput {
                 item_id,
-                priority: "P2".to_string(),
-                reason: Some("今年暂缓".to_string()),
+                priority: "focus".to_string(),
+                reason: Some("核心顶会，设为重点关注".to_string()),
             }],
         )
         .unwrap();
@@ -3167,62 +3719,37 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(priority, "P2");
-        assert!(next_check.is_none(), "P2 必须清空排期");
-        assert_eq!(reason.as_deref(), Some("今年暂缓"));
+        assert_eq!(priority, "focus");
+        assert!(next_check.is_some(), "重点关注必须保留排期");
+        assert_eq!(reason.as_deref(), Some("核心顶会，设为重点关注"));
 
-        // P2 升回 P0：重新排期
+        // 切回普通追踪：保留排期与原理由
         let applied = apply_watchlist_triage_rows(
             &conn,
             &[TriageApplyInput {
                 item_id,
-                priority: "P0".to_string(),
-                reason: None,
-            }],
-        )
-        .unwrap();
-        assert_eq!(applied, 1);
-        let (priority, next_check, reason): (String, Option<String>, Option<String>) = conn
-            .query_row(
-                "SELECT priority, next_check_at, triage_reason FROM watchlist_items WHERE id = ?1",
-                params![item_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(priority, "P0");
-        assert!(next_check.is_some(), "P2 升回 P0 必须重新排期");
-        assert_eq!(
-            reason.as_deref(),
-            Some("今年暂缓"),
-            "未传 reason 时保留原值"
-        );
-
-        // 空字符串 reason 不能把原 triage_reason 抹掉
-        let applied = apply_watchlist_triage_rows(
-            &conn,
-            &[TriageApplyInput {
-                item_id,
-                priority: "P1".to_string(),
+                priority: "normal".to_string(),
                 reason: Some("   ".to_string()),
             }],
         )
         .unwrap();
         assert_eq!(applied, 1);
-        let (priority, reason): (String, Option<String>) = conn
+        let (priority, next_check, reason): (String, Option<String>, Option<String>) = conn
             .query_row(
-                "SELECT priority, triage_reason FROM watchlist_items WHERE id = ?1",
+                "SELECT priority, next_check_at, triage_reason FROM watchlist_items WHERE id = ?1",
                 params![item_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(priority, "P1");
+        assert_eq!(priority, "normal");
+        assert!(next_check.is_some(), "普通追踪也必须保留排期");
         assert_eq!(
             reason.as_deref(),
-            Some("今年暂缓"),
+            Some("核心顶会，设为重点关注"),
             "空白 reason 必须保留原值"
         );
 
-        // 非法分级与不存在的 id 直接跳过
+        // 非法关注度与不存在的 id 直接跳过
         let applied = apply_watchlist_triage_rows(
             &conn,
             &[
@@ -3233,7 +3760,7 @@ mod tests {
                 },
                 TriageApplyInput {
                     item_id: 999_999,
-                    priority: "P0".to_string(),
+                    priority: "focus".to_string(),
                     reason: None,
                 },
             ],

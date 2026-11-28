@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import {
+  getAutostartSettings,
   getBriefSettings,
   getSchedulerSettings,
   listLlmProviders,
   listProviders,
   listRssFeeds,
+  saveAutostartSettings,
   saveBriefSettings,
   saveLlmProviders,
   saveSchedulerSettings,
@@ -69,6 +71,8 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
   const [schedulerMsg, setSchedulerMsg] = useState("");
   const [schedulerError, setSchedulerError] = useState("");
   const [explorationEnabled, setExplorationEnabled] = useState(true);
+  const [autoStartEnabled, setAutoStartEnabled] = useState(true);
+  const [autoStartDevMode, setAutoStartDevMode] = useState(false);
 
   const [providers, setProviders] = useState<ProviderMeta[]>([]);
   const [feeds, setFeeds] = useState<RssFeed[]>([]);
@@ -110,10 +114,11 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
     let cancelled = false;
     void (async () => {
       try {
-        const [llm, scheduler, brief] = await Promise.all([
+        const [llm, scheduler, brief, autostart] = await Promise.all([
           listLlmProviders(),
           getSchedulerSettings(),
           getBriefSettings(),
+          getAutostartSettings(),
         ]);
         if (cancelled) return;
         setProviderForms(
@@ -131,6 +136,8 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
         setQuietStart(scheduler.quietStart);
         setQuietEnd(scheduler.quietEnd);
         setExplorationEnabled(brief.explorationEnabled);
+        setAutoStartEnabled(autostart.enabled);
+        setAutoStartDevMode(autostart.devMode);
       } catch (e) {
         if (!cancelled) setLlmError(String(e));
       }
@@ -245,6 +252,7 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
       await Promise.all([
         saveSchedulerSettings(quietEnabled, quietStart, quietEnd),
         saveBriefSettings(explorationEnabled),
+        saveAutostartSettings(autoStartEnabled),
       ]);
       setSchedulerMsg("已保存");
     } catch (e) {
@@ -468,6 +476,31 @@ export default function SettingsView({ refreshSignal = 0, onProvidersChanged }: 
         {tab === "background" ? (
           <section className="doc-section">
             <div className="doc-settings-list">
+              <div className="doc-setting-row">
+                <div className="doc-setting-info">
+                  <div className="doc-setting-title">开机自启动</div>
+                  <div className="doc-setting-desc">
+                    系统启动后自动静默驻留托盘，并在网络连通后自动执行到期监控任务。
+                    {autoStartDevMode
+                      ? "（当前为开发调试模式，仅保存偏好，打包安装后自动写入系统启动项）"
+                      : ""}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="nb-switch"
+                  aria-pressed={autoStartEnabled}
+                  onClick={() => setAutoStartEnabled((v) => !v)}
+                >
+                  <span className={`nb-switch-track${autoStartEnabled ? " on" : ""}`}>
+                    <span className="nb-switch-dot" />
+                  </span>
+                  <span className="nb-switch-text">
+                    {autoStartEnabled ? "已开启" : "已关闭"}
+                  </span>
+                </button>
+              </div>
+
               <div className="doc-setting-row">
                 <div className="doc-setting-info">
                   <div className="doc-setting-title">静默时段</div>

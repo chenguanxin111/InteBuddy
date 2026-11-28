@@ -316,6 +316,149 @@ pub fn list_enabled(conn: &Connection) -> rusqlite::Result<Vec<RssFeed>> {
     rows.collect()
 }
 
+fn is_preset_url(url: &str) -> bool {
+    let norm = url.trim().trim_end_matches('/').to_ascii_lowercase();
+    PRESET_FEEDS
+        .iter()
+        .any(|(_, preset_url, _)| preset_url.trim().trim_end_matches('/').to_ascii_lowercase() == norm)
+}
+
+/// 按情报任务主题/关键词智能筛选相关 RSS 源，避免每次执行拉全量五分类 39 路预置源。
+/// 规则：
+/// - 启用源总数不超过 `max_feeds` 时直接全量返回；
+/// - 始终保留用户自定义订阅源（非预置 URL），并按任务领域关键词匹配预置分类与标签；
+/// - 若任务主题未命中任何预置分类且无自定义源，回退返回前 `max_feeds` 个源，确保不会静默为空。
+pub fn select_feeds_for_task(
+    feeds: &[RssFeed],
+    task: &crate::tasks::TaskConfig,
+    max_feeds: usize,
+) -> Vec<RssFeed> {
+    if feeds.len() <= max_feeds || max_feeds == 0 {
+        return feeds.to_vec();
+    }
+
+    let mut parts: Vec<&str> = Vec::new();
+    parts.push(task.name.as_str());
+    parts.push(task.goal.as_str());
+    parts.extend(task.topics.iter().map(|s| s.as_str()));
+    parts.extend(task.keywords.iter().map(|s| s.as_str()));
+    parts.extend(task.angles.iter().map(|s| s.as_str()));
+    let haystack = parts.join(" ").to_ascii_lowercase();
+
+    const CATEGORY_CUES: &[(&str, &[&str])] = &[
+        (
+            "科技",
+            &[
+                "科技", "ai", "人工智能", "大模型", "llm", "agent", "芯片", "半导体", "gpu",
+                "开源", "算法", "软件", "编程", "开发者", "云计算", "机器人", "具身", "硬件",
+                "数码", "手机", "消费电子", "互联网", "saas", "tech", "software", "model",
+                "openai", "anthropic", "claude", "gemini", "gpt", "deepseek", "github", "arxiv",
+                "科研", "技术", "自动驾驶", "量子", "算力", "科技行业",
+            ],
+        ),
+        (
+            "政经",
+            &[
+                "政经", "经济", "金融", "财经", "股市", "股票", "a股", "美股", "港股", "基金",
+                "宏观", "央行", "美联储", "利率", "通胀", "汇率", "关税", "政策", "地缘", "政治",
+                "选举", "商业", "并购", "融资", "ipo", "财报", "创投", "创业", "企业", "地产",
+                "能源", "market", "finance", "economy", "business", "policy", "trade", "tariff",
+                "fed",
+            ],
+        ),
+        (
+            "体育",
+            &[
+                "体育", "足球", "篮球", "nba", "cba", "英超", "欧冠", "西甲", "意甲", "德甲",
+                "中超", "世界杯", "网球", "f1", "赛车", "奥运", "马拉松", "羽毛球", "乒乓球",
+                "田径", "排球", "sport", "football", "soccer", "basketball", "tennis",
+            ],
+        ),
+        (
+            "游戏",
+            &[
+                "游戏", "电竞", "steam", "ps5", "switch", "xbox", "任天堂", "索尼", "手游",
+                "端游", "独立游戏", "二次元", "主机", "显卡", "lol", "英雄联盟", "王者", "原神",
+                "黑神话", "game", "gaming", "esports", "rpg", "fps",
+            ],
+        ),
+        (
+            "娱乐",
+            &[
+                "娱乐", "影视", "电影", "剧集", "电视剧", "综艺", "音乐", "明星", "动漫", "动画",
+                "番剧", "票房", "奥斯卡", "好莱坞", "演出", "演唱会", "文化", "传媒", "movie",
+                "film", "music", "entertainment", "hollywood", "anime",
+            ],
+        ),
+    ];
+
+    let matched_categories: Vec<&str> = CATEGORY_CUES
+        .iter()
+        .filter(|(_, cues)| cues.iter().any(|cue| haystack.contains(cue)))
+        .map(|(cat, _)| *cat)
+        .collect();
+
+    const AI_CUES: &[&str] = &[
+        "ai", "人工智能", "大模型", "llm", "agent", "openai", "anthropic", "claude", "gemini",
+        "gpt", "deepseek", "智能体", "多模态", "机器学习", "深度学习",
+    ];
+    let is_ai_task = AI_CUES.iter().any(|cue| haystack.contains(cue));
+
+    const CN_CUES: &[&str] = &[
+        "中国", "国内", "国产", "a股", "大陆", "中文", "政策", "中超", "出海", "北京", "上海",
+        "深圳", "杭州",
+    ];
+    let prefer_cn = CN_CUES.iter().any(|cue| haystack.contains(cue));
+
+    let mut scored: Vec<(usize, i32, &RssFeed)> = feeds
+        .iter()
+        .enumerate()
+        .map(|(idx, feed)| {
+            let mut score = 0i32;
+            let is_custom = !is_preset_url(&feed.url);
+            if is_custom {
+                // 用户手动订阅的自定义源始终高于泛分类预置源，避免被大分类预置源挤出配额
+                score += 5;
+            }
+            let feed_name_lower = feed.name.to_ascii_lowercase();
+            if feed_name_lower.chars().count() >= 2 && haystack.contains(&feed_name_lower) {
+                score += 6;
+            }
+            for tag in &feed.tags {
+                let tag_trim = tag.trim();
+                if tag_trim.is_empty() || matches!(tag_trim, "全球" | "中国大陆") {
+                    continue;
+                }
+                let tag_lower = tag_trim.to_ascii_lowercase();
+                if haystack.contains(&tag_lower) {
+                    score += 5;
+                }
+                if matched_categories.iter().any(|cat| *cat == tag_trim) {
+                    score += 4;
+                }
+                if is_ai_task && tag_lower == "ai" {
+                    score += 3;
+                }
+            }
+            if prefer_cn && score > 0 && feed.tags.iter().any(|t| t.trim() == "中国大陆") {
+                score += 1;
+            }
+            (idx, score, feed)
+        })
+        .collect();
+
+    scored.retain(|(_, score, _)| *score > 0);
+    if scored.is_empty() {
+        return feeds.iter().take(max_feeds).cloned().collect();
+    }
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored
+        .into_iter()
+        .take(max_feeds)
+        .map(|(_, _, feed)| feed.clone())
+        .collect()
+}
+
 fn row_to_feed(row: &rusqlite::Row<'_>) -> rusqlite::Result<RssFeed> {
     let tags_text: Option<String> = row.get(3)?;
     Ok(RssFeed {
@@ -1218,5 +1361,53 @@ mod tests {
         let upgraded = seed_preset_feeds_once(&conn3).unwrap();
         assert_eq!(upgraded, PRESET_FEEDS.len() - 1);
         assert_eq!(seed_preset_feeds_once(&conn3).unwrap(), 0);
+    }
+
+    #[test]
+    fn select_feeds_for_task_filters_irrelevant_categories_and_keeps_custom() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../schema.sql")).unwrap();
+        seed_preset_feeds_once(&conn).unwrap();
+        save(
+            &conn,
+            None,
+            "我的小众博客",
+            "https://my-custom-blog.example.com/feed.xml",
+            &["个人订阅".to_string()],
+            true,
+        )
+        .unwrap();
+
+        let all_feeds = list_enabled(&conn).unwrap();
+        assert!(all_feeds.len() > 20);
+
+        let ai_task = crate::tasks::TaskConfig {
+            name: "AI 大模型与 Agent 前沿".to_string(),
+            goal: "追踪 LLM 与智能体工程落地".to_string(),
+            topics: vec!["大模型".to_string(), "AI Agent".to_string()],
+            keywords: vec!["OpenAI".to_string(), "DeepSeek".to_string()],
+            angles: vec!["模型发布".to_string()],
+            blocks: Vec::new(),
+            sources: vec!["rss".to_string()],
+            window_days: 7,
+            max_per_source: 15,
+        };
+
+        let picked = select_feeds_for_task(&all_feeds, &ai_task, 12);
+        assert_eq!(picked.len(), 12);
+        assert!(
+            picked.iter().any(|f| f.name == "OpenAI News"),
+            "应优先命中 AI 相关科技源"
+        );
+        assert!(
+            picked.iter().any(|f| f.name == "我的小众博客"),
+            "应保留用户自定义订阅源"
+        );
+        assert!(
+            !picked
+                .iter()
+                .any(|f| f.tags.iter().any(|t| matches!(t.as_str(), "体育" | "游戏" | "娱乐"))),
+            "科技/AI 任务不应拉取体育/游戏/娱乐预置源"
+        );
     }
 }

@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) InteBuddy/0.1 Safari/537.36";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// 单页最多读取 2MB，防止大文件把内存撑爆
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -22,7 +22,8 @@ pub async fn fetch_webpage(url: &str, max_chars: usize) -> Result<FetchedPage, S
 
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(8))
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(12))
         .build()
         .map_err(|e| format!("创建请求客户端失败: {e}"))?;
 
@@ -30,8 +31,9 @@ pub async fn fetch_webpage(url: &str, max_chars: usize) -> Result<FetchedPage, S
         .get(url)
         .header(
             "Accept",
-            "text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.5",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
         )
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
         .send()
         .await
         .map_err(|e| format!("抓取网页失败: {e}"))?;

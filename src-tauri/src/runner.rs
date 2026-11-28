@@ -1,7 +1,8 @@
 // 单次任务执行：抓取 → 去重 → 过滤 → 排序 → 生成简报
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -217,6 +218,7 @@ async fn fetch_queries(
     tracer: &mut crate::agent::RunTracer<'_>,
     step_key: &str,
     stage_label: &str,
+    cancel: &Arc<AtomicBool>,
 ) -> (
     Vec<NewItem>,
     HashMap<String, (usize, usize)>,
@@ -226,6 +228,9 @@ async fn fetch_queries(
 
     let mut fetched: Vec<NewItem> = Vec::new();
     let mut source_results: HashMap<String, (usize, usize)> = HashMap::new();
+    if is_cancelled(cancel) {
+        return (fetched, source_results, Vec::new());
+    }
     let mut join_set = tokio::task::JoinSet::new();
     // JoinSet 要求 'static，克隆出 owned 的订阅源列表供各任务共享
     let feeds_owned: Vec<rss::RssFeed> = rss_feeds.to_vec();
@@ -315,6 +320,7 @@ async fn fetch_queries(
             } else {
                 Some(pcfg.search_db.clone())
             },
+            search_mode: None,
         };
         let feeds = feeds_owned.clone();
         join_set.spawn(async move {
@@ -325,7 +331,18 @@ async fn fetch_queries(
     }
 
     let mut completed = 0usize;
-    while let Some(joined) = join_set.join_next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => {
+                join_set.abort_all();
+                break;
+            }
+            res = join_set.join_next() => res,
+        };
+        let Some(joined) = next else {
+            break;
+        };
         completed += 1;
         match joined {
             Ok((idx, source, secs, Ok(mut list))) => {
@@ -514,8 +531,13 @@ async fn deep_read_selected(
     selected: &mut [crate::agent::Candidate],
     deep_read_ids: &[i64],
     tracer: &mut crate::agent::RunTracer<'_>,
+    cancel: &Arc<AtomicBool>,
 ) {
     use crate::agent::{RunTraceItem, status, step};
+
+    if is_cancelled(cancel) {
+        return;
+    }
 
     let mut indices: Vec<usize> = Vec::new();
     for id in deep_read_ids {
@@ -573,14 +595,34 @@ async fn deep_read_selected(
             if resolved != url {
                 crate::logging::info(&format!("Google 新闻跳转链接已解析: {resolved}"));
             }
-            let result = crate::tools::web_fetch::fetch_webpage(&resolved, 2500).await;
+            let result = if resolved
+                .to_ascii_lowercase()
+                .contains("://news.google.com/")
+            {
+                Err("Google 新闻原站链接解析失败".to_string())
+            } else {
+                crate::tools::web_fetch::fetch_webpage(&resolved, 2500).await
+            };
             (pos, index, started.elapsed().as_secs_f64(), result)
         });
     }
     let mut enriched = 0usize;
     let mut failed = 0usize;
     let mut completed = 0usize;
-    while let Some(joined) = fetch_set.join_next().await {
+    let mut aborted = false;
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => {
+                fetch_set.abort_all();
+                aborted = true;
+                break;
+            }
+            res = fetch_set.join_next() => res,
+        };
+        let Some(joined) = next else {
+            break;
+        };
         completed += 1;
         match joined {
             Ok((pos, index, secs, Ok(page))) if !page.text.trim().is_empty() => {
@@ -626,6 +668,9 @@ async fn deep_read_selected(
                 trace_items.clone(),
             );
         }
+    }
+    if aborted {
+        return;
     }
     if enriched == 0 {
         tracer.emit_rich(
@@ -786,22 +831,70 @@ fn recent_brief_titles_for_task(conn: &Connection, task_id: i64) -> rusqlite::Re
         .collect())
 }
 
-/// 进程级按 task_id 互斥集合，防止同一任务被手动/定时/托盘并发执行
-static RUNNING_TASKS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+/// 进程级按 task_id 互斥映射（附带中止信号），防止同一任务并发执行并支持手动中止
+static RUNNING_TASKS: OnceLock<Mutex<HashMap<i64, Arc<AtomicBool>>>> = OnceLock::new();
+/// 正在执行中的任务最新实时轨迹快照（用于前端窗口打开/重载时恢复正在跑的定时/托盘任务进度）
+static LIVE_TRACES: OnceLock<Mutex<HashMap<i64, Vec<crate::agent::RunProgress>>>> = OnceLock::new();
 
 pub(crate) const TASK_ALREADY_RUNNING_MSG: &str = "该任务正在执行中，请等待本轮完成后再试";
+pub const TASK_CANCELLED_MSG: &str = "任务已手动中止";
 
-fn running_tasks() -> &'static Mutex<HashSet<i64>> {
-    RUNNING_TASKS.get_or_init(|| Mutex::new(HashSet::new()))
+fn running_tasks() -> &'static Mutex<HashMap<i64, Arc<AtomicBool>>> {
+    RUNNING_TASKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn live_traces() -> &'static Mutex<HashMap<i64, Vec<crate::agent::RunProgress>>> {
+    LIVE_TRACES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 更新正在执行任务的内存轨迹快照
+pub fn update_live_trace(task_id: i64, entries: &[crate::agent::RunProgress]) {
+    if let Ok(mut map) = live_traces().lock() {
+        map.insert(task_id, entries.to_vec());
+    }
+}
+
+/// 获取当前所有正在运行任务的实时轨迹快照
+pub fn active_run_traces() -> HashMap<i64, Vec<crate::agent::RunProgress>> {
+    let running_ids: HashSet<i64> = running_tasks()
+        .lock()
+        .map(|map| map.keys().copied().collect())
+        .unwrap_or_default();
+    if running_ids.is_empty() {
+        return HashMap::new();
+    }
+    let traces = live_traces()
+        .lock()
+        .map(|map| map.clone())
+        .unwrap_or_default();
+    running_ids
+        .into_iter()
+        .map(|id| {
+            let steps = traces.get(&id).cloned().unwrap_or_default();
+            (id, steps)
+        })
+        .collect()
 }
 
 /// 任务执行互斥守卫：任何正常返回、提前报错或异常退出路径均通过 Drop 释放锁
-pub struct RunningTaskGuard(i64);
+pub struct RunningTaskGuard {
+    task_id: i64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl RunningTaskGuard {
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+}
 
 impl Drop for RunningTaskGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = running_tasks().lock() {
-            set.remove(&self.0);
+        if let Ok(mut map) = running_tasks().lock() {
+            map.remove(&self.task_id);
+        }
+        if let Ok(mut traces) = live_traces().lock() {
+            traces.remove(&self.task_id);
         }
     }
 }
@@ -810,17 +903,42 @@ impl Drop for RunningTaskGuard {
 pub fn is_task_running(task_id: i64) -> bool {
     running_tasks()
         .lock()
-        .map(|set| set.contains(&task_id))
+        .map(|map| map.contains_key(&task_id))
+        .unwrap_or(false)
+}
+
+/// 向正在运行的指定任务发送中止信号；返回是否命中运行中任务
+pub fn cancel_task(task_id: i64) -> bool {
+    running_tasks()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&task_id).cloned())
+        .map(|flag| {
+            flag.store(true, Ordering::SeqCst);
+            true
+        })
         .unwrap_or(false)
 }
 
 /// 尝试获取指定任务的进程级互斥锁；若该任务已在运行则返回 None
 pub fn try_acquire_task(task_id: i64) -> Option<RunningTaskGuard> {
-    let mut set = running_tasks().lock().ok()?;
-    if !set.insert(task_id) {
+    let mut map = running_tasks().lock().ok()?;
+    if map.contains_key(&task_id) {
         return None;
     }
-    Some(RunningTaskGuard(task_id))
+    let cancel = Arc::new(AtomicBool::new(false));
+    map.insert(task_id, Arc::clone(&cancel));
+    Some(RunningTaskGuard { task_id, cancel })
+}
+
+fn is_cancelled(flag: &Arc<AtomicBool>) -> bool {
+    flag.load(Ordering::SeqCst)
+}
+
+async fn wait_cancelled(flag: &Arc<AtomicBool>) {
+    while !flag.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 fn mark_run_failed(db: &Mutex<Connection>, run_id: i64, error: &str, trace_json: &str) {
@@ -844,6 +962,7 @@ pub async fn run_task(
 
     let _running_guard =
         try_acquire_task(task_id).ok_or_else(|| TASK_ALREADY_RUNNING_MSG.to_string())?;
+    let cancel = _running_guard.cancel_flag();
     let mut tracer = RunTracer::new(app, task_id);
 
     let (
@@ -862,7 +981,17 @@ pub async fn run_task(
             .map_err(|e| format!("读取任务失败: {e}"))?
             .ok_or_else(|| format!("任务 #{task_id} 不存在"))?;
         let configs = providers::load_configs(&conn);
-        let feeds = rss::list_enabled(&conn).unwrap_or_default();
+        let all_feeds = rss::list_enabled(&conn).unwrap_or_default();
+        let total_enabled_rss = all_feeds.len();
+        let feeds = rss::select_feeds_for_task(&all_feeds, &task, 12);
+        if total_enabled_rss > feeds.len() {
+            crate::logging::info(&format!(
+                "任务「{}」按主题筛选 {}/{} 个相关 RSS 订阅源",
+                task.name,
+                feeds.len(),
+                total_enabled_rss
+            ));
+        }
         let metas = providers::metas(&conn);
         // 只取当前任务真正生效的偏好（全局 + 本任务专属），任务级规则严格隔离不串味
         let prefs = crate::preferences::active_for_task(&conn, task_id).unwrap_or_default();
@@ -991,17 +1120,24 @@ pub async fn run_task(
         recent_brief_titles_for_task(&conn, task_id).unwrap_or_default()
     };
     let plan_started = std::time::Instant::now();
-    let (mut plan, degraded) = planner::plan_queries(
-        cfg,
-        &task,
-        &available,
-        &remaining_map,
-        &planner_profile,
-        &prefs_summary,
-        &today,
-        &recent_titles,
-    )
-    .await;
+    let plan_res = tokio::select! {
+        biased;
+        _ = wait_cancelled(&cancel) => None,
+        res = planner::plan_queries(
+            cfg,
+            &task,
+            &available,
+            &remaining_map,
+            &planner_profile,
+            &prefs_summary,
+            &today,
+            &recent_titles,
+        ) => Some(res),
+    };
+    let Some((mut plan, degraded)) = plan_res else {
+        tracer.emit(step::DONE, status::WARN, TASK_CANCELLED_MSG);
+        return Err(TASK_CANCELLED_MSG.to_string());
+    };
     crate::logging::info(&format!(
         "[耗时] 查询规划 {:.2}s",
         plan_started.elapsed().as_secs_f64()
@@ -1087,8 +1223,13 @@ pub async fn run_task(
         &mut tracer,
         step::SEARCH,
         "首轮并发检索",
+        &cancel,
     )
     .await;
+    if is_cancelled(&cancel) {
+        tracer.emit(step::DONE, status::WARN, TASK_CANCELLED_MSG);
+        return Err(TASK_CANCELLED_MSG.to_string());
+    }
     for (source, (ok, fail)) in &source_results {
         if *ok == 0 && *fail > 0 && !missing.contains(source) {
             missing.push(source.clone());
@@ -1218,22 +1359,30 @@ pub async fn run_task(
     let (outcome, rerank_degraded) = if batch.is_empty() {
         (crate::agent::rerank::RerankOutcome::default(), false)
     } else {
-        crate::agent::rerank::rerank_candidates_with_progress(
-            cfg,
-            &task,
-            &prefs_summary,
-            &profile.reading_style,
-            &redlines_text,
-            &interests_text,
-            &batch,
-            exploration_enabled,
-            &today,
-            &available,
-            |msg, items| {
-                tracer.emit_rich(step::RERANK, status::RUNNING, msg, None, items);
-            },
-        )
-        .await
+        let rerank_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(&cancel) => None,
+            res = crate::agent::rerank::rerank_candidates_with_progress(
+                cfg,
+                &task,
+                &prefs_summary,
+                &profile.reading_style,
+                &redlines_text,
+                &interests_text,
+                &batch,
+                exploration_enabled,
+                &today,
+                &available,
+                |msg, items| {
+                    tracer.emit_rich(step::RERANK, status::RUNNING, msg, None, items);
+                },
+            ) => Some(res),
+        };
+        let Some(res) = rerank_res else {
+            tracer.emit(step::DONE, status::WARN, TASK_CANCELLED_MSG);
+            return Err(TASK_CANCELLED_MSG.to_string());
+        };
+        res
     };
     crate::logging::info(&format!(
         "[耗时] 首轮语义审校 {:.2}s（{} 条候选）",
@@ -1407,8 +1556,10 @@ pub async fn run_task(
             }
         }
         let rejected_summary = summarize_rejections(&outcome.filtered);
-        let supplementary: Vec<crate::agent::rerank::ReflectionQuery> =
-            crate::agent::rerank::reflect_queries(
+        let reflect_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(&cancel) => None,
+            res = crate::agent::rerank::reflect_queries(
                 cfg,
                 &task,
                 &first_queries,
@@ -1418,9 +1569,14 @@ pub async fn run_task(
                 &outcome.missing_angles,
                 &rejected_summary,
                 &today,
-            )
-            .await
-            .unwrap_or_default();
+            ) => Some(res),
+        };
+        let Some(reflect_out) = reflect_res else {
+            tracer.emit(step::DONE, status::WARN, TASK_CANCELLED_MSG);
+            return Err(TASK_CANCELLED_MSG.to_string());
+        };
+        let supplementary: Vec<crate::agent::rerank::ReflectionQuery> =
+            reflect_out.unwrap_or_default();
 
         if supplementary.is_empty() {
             tracer.emit_rich(
@@ -1461,8 +1617,13 @@ pub async fn run_task(
                 &mut tracer,
                 step::REFLECT,
                 "Round 2 缺口补搜",
+                &cancel,
             )
             .await;
+            if is_cancelled(&cancel) {
+                tracer.emit(step::DONE, status::WARN, TASK_CANCELLED_MSG);
+                return Err(TASK_CANCELLED_MSG.to_string());
+            }
             // 抓回条数累加，避免汇报里出现"抓回 < 入选"的穿帮
             fetched_count += fetched2.len();
             for (source, (ok, fail)) in &results2 {
@@ -1548,8 +1709,10 @@ pub async fn run_task(
                     ),
                 );
                 let final_rerank_started = std::time::Instant::now();
-                let (outcome2, rerank2_degraded) =
-                    crate::agent::rerank::rerank_candidates_with_progress(
+                let final_rerank_res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&cancel) => None,
+                    res = crate::agent::rerank::rerank_candidates_with_progress(
                         cfg,
                         &task,
                         &prefs_summary,
@@ -1569,8 +1732,12 @@ pub async fn run_task(
                                 items,
                             );
                         },
-                    )
-                    .await;
+                    ) => Some(res),
+                };
+                let Some((outcome2, rerank2_degraded)) = final_rerank_res else {
+                    tracer.emit(step::DONE, status::WARN, TASK_CANCELLED_MSG);
+                    return Err(TASK_CANCELLED_MSG.to_string());
+                };
                 crate::logging::info(&format!(
                     "[耗时] Round 2 定稿审校 {:.2}s（{} 条候选）",
                     final_rerank_started.elapsed().as_secs_f64(),
@@ -1667,7 +1834,11 @@ pub async fn run_task(
 
     // Step 5 · 撰稿前精准原文精读（最多 5 篇，失败静默回退原摘要）
     let fetch_started = std::time::Instant::now();
-    deep_read_selected(&mut selected, &final_deep_read_ids, &mut tracer).await;
+    deep_read_selected(&mut selected, &final_deep_read_ids, &mut tracer, &cancel).await;
+    if is_cancelled(&cancel) {
+        tracer.emit(step::DONE, status::WARN, TASK_CANCELLED_MSG);
+        return Err(TASK_CANCELLED_MSG.to_string());
+    }
     let enriched_count = selected
         .iter()
         .filter(|candidate| {
@@ -1741,20 +1912,28 @@ pub async fn run_task(
         );
 
         let brief_started = std::time::Instant::now();
-        let (raw_digest, degraded) = match llm::generate_brief_with_progress(
-            cfg,
-            &task.name,
-            &today,
-            &task.goal,
-            &task.angles,
-            &payload,
-            &profile.identity,
-            &profile.reading_style,
-            |msg, items| {
-                tracer.emit_rich(step::BRIEF, status::RUNNING, msg, None, items);
-            },
-        )
-        .await
+        let brief_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(&cancel) => None,
+            res = llm::generate_brief_with_progress(
+                cfg,
+                &task.name,
+                &today,
+                &task.goal,
+                &task.angles,
+                &payload,
+                &profile.identity,
+                &profile.reading_style,
+                |msg, items| {
+                    tracer.emit_rich(step::BRIEF, status::RUNNING, msg, None, items);
+                },
+            ) => Some(res),
+        };
+        let Some(brief_out) = brief_res else {
+            tracer.emit(step::DONE, status::WARN, TASK_CANCELLED_MSG);
+            return Err(TASK_CANCELLED_MSG.to_string());
+        };
+        let (raw_digest, degraded) = match brief_out
         {
             Ok(digest) => (digest, false),
             Err(e) => {
@@ -1806,6 +1985,11 @@ pub async fn run_task(
         }
         (digest, degraded)
     };
+
+    if is_cancelled(&cancel) {
+        tracer.emit(step::DONE, status::WARN, TASK_CANCELLED_MSG);
+        return Err(TASK_CANCELLED_MSG.to_string());
+    }
 
     let (brief_id, brief_status, sections) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
@@ -1902,11 +2086,7 @@ pub async fn run_task(
         let conn = db.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "UPDATE runs SET status = ?2, finished_at = datetime('now'), trace_json = ?3 WHERE id = ?1",
-            params![
-                run_id,
-                if missing.is_empty() { "success" } else { "partial" },
-                trace_json
-            ],
+            params![run_id, "success", trace_json],
         )
         .ok();
     }
@@ -1934,6 +2114,9 @@ pub async fn run_task(
     .await;
 
     if let Err(ref err) = result {
+        if !tracer.has_done() {
+            tracer.emit(step::DONE, status::WARN, &format!("执行失败：{err}"));
+        }
         mark_run_failed(db, run_id, err, &tracer.to_json());
     }
     result

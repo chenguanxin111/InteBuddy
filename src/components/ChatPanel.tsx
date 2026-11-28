@@ -23,6 +23,8 @@ const EXAMPLES = [
   "我想跟进大语言模型的科研论文，每天一篇简报",
 ];
 
+const MIN_PREPARING_MS = 320;
+
 const ICON_PATHS: Record<string, ReactNode> = {
   clip: <path d="M20 11.5 12 19a5 5 0 0 1-7-7l8.5-8.5a3.5 3.5 0 0 1 5 5L10 17a2 2 0 0 1-3-3l8-8" />,
   chat: <path d="M20 15a3 3 0 0 1-3 3H9l-5 3v-5a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Z" />,
@@ -191,8 +193,6 @@ function StepsBar({ steps, streaming }: { steps: ChatStepView[]; streaming?: boo
   );
 }
 
-type AttachmentMode = "chat" | "watchlist";
-
 type Props = {
   open: boolean;
   narrow: boolean;
@@ -244,8 +244,8 @@ type Props = {
     override?: ProposalConfirmOverride
   ) => void;
   onDiscardProposal: (message: ChatMessage, proposal: CopilotProposal) => void;
-  /** 附件随发送一起处理；mode 决定走普通对话还是解析为追踪清单 */
-  onFilesAttached: (files: PreparedFile[], text: string, mode: AttachmentMode) => void;
+  /** 附件随发送一起交给 Agent；是否整理成清单由 Agent 根据用户意图决定 */
+  onFilesAttached: (files: PreparedFile[], text: string) => void;
   /** 追踪计划草稿卡操作 */
   onPatchWatchlistItem: (messageId: number, index: number, patch: Partial<PreviewItem>) => void;
   onRemoveWatchlistItem: (messageId: number, index: number) => void;
@@ -271,7 +271,8 @@ export default function ChatPanel({
   onConfirmWatchlist, onDiscardWatchlist, onStartWatchlistRefine, onExitWatchlistRefine, onLocateDraft,
 }: Props) {
   const [attachments, setAttachments] = useState<PreparedFile[]>([]);
-  const [attachmentMode, setAttachmentMode] = useState<AttachmentMode>("chat");
+  const [preparingFiles, setPreparingFiles] = useState(false);
+  const [preparingName, setPreparingName] = useState("");
   const [fileError, setFileError] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -325,29 +326,36 @@ export default function ChatPanel({
   async function addFiles(files: FileList | File[]) {
     setFileError("");
     const arr = Array.from(files);
+    if (arr.length === 0) return;
     if (arr.length > 1) {
       setFileError(`每次只支持解析一个清单文件，已选用第一个「${arr[0].name}」；请逐个上传其它文件。`);
     }
     const prepared: PreparedFile[] = [];
-    for (const file of arr.slice(0, 1)) {
-      const err = validateFile(file);
-      if (err) {
-        setFileError(err);
-        continue;
+    const startedAt = Date.now();
+    setPreparingFiles(true);
+    setPreparingName(arr[0].name);
+    try {
+      for (const file of arr.slice(0, 1)) {
+        const err = validateFile(file);
+        if (err) {
+          setFileError(err);
+          continue;
+        }
+        try {
+          prepared.push(await prepareFile(file));
+        } catch (e) {
+          setFileError(String(e));
+        }
       }
-      try {
-        prepared.push(await prepareFile(file));
-      } catch (e) {
-        setFileError(String(e));
+    } finally {
+      const remaining = MIN_PREPARING_MS - (Date.now() - startedAt);
+      if (remaining > 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, remaining));
       }
+      setPreparingFiles(false);
+      setPreparingName("");
     }
     if (prepared.length > 0) {
-      // 默认普通对话；只有表格文件且没有普通提问词时，才推荐导入为追踪清单
-      const spreadsheet = prepared.some((file) =>
-        ["xlsx", "xls", "csv"].includes(file.ext)
-      );
-      const asking = /[?？]|吗|怎么|为什么|什么|多少|是否|总结|解释|分析|看看/.test(input.trim());
-      setAttachmentMode(spreadsheet && !asking ? "watchlist" : "chat");
       setAttachments((current) => [...current, ...prepared]);
     }
   }
@@ -357,12 +365,8 @@ export default function ChatPanel({
       onSend();
       return;
     }
-    // 文字里明确要求导入清单时，即使当前是普通对话也走清单解析
-    const explicitImport =
-      /(导入清单|导入为追踪清单|解析成追踪清单|提取赛事|做成时刻表|导入竞赛)/.test(input);
-    onFilesAttached(attachments, input, explicitImport ? "watchlist" : attachmentMode);
+    onFilesAttached(attachments, input);
     setAttachments([]);
-    setAttachmentMode("chat");
     onInputChange("");
   }
 
@@ -425,7 +429,7 @@ export default function ChatPanel({
   }
 
   const canSend =
-    !sending && !streaming &&
+    !sending && !streaming && !preparingFiles &&
     (input.trim() !== "" || attachments.length > 0 || chatContext.length > 0) &&
     !(refineTargetId != null && input.trim() === "");
 
@@ -738,6 +742,17 @@ export default function ChatPanel({
             </div>
           ) : null}
 
+          {preparingFiles ? (
+            <div className="composer-chips">
+              <span className="ctx-chip ctx-loading" title={preparingName}>
+                <span className="steps-spinner" aria-hidden="true" />
+                <span className="ctx-loading-text">
+                  正在解析附件{preparingName ? ` · ${preparingName}` : "…"}
+                </span>
+              </span>
+            </div>
+          ) : null}
+
           {attachments.length > 0 ? (
             <>
               <div className="composer-chips">
@@ -748,36 +763,13 @@ export default function ChatPanel({
                       className="ctx-x"
                       title="移除"
                       onClick={() =>
-                        setAttachments((current) => {
-                          const next = current.filter((_, idx) => idx !== i);
-                          if (next.length === 0) setAttachmentMode("chat");
-                          return next;
-                        })
+                        setAttachments((current) => current.filter((_, idx) => idx !== i))
                       }
                     >
                       {icon("close")}
                     </button>
                   </span>
                 ))}
-              </div>
-              <div className="attachment-mode">
-                <span className="attachment-mode-label">附件用途</span>
-                <div className="mode-switch" role="group" aria-label="附件用途">
-                  <button
-                    type="button"
-                    className={`mode-option ${attachmentMode === "chat" ? "active" : ""}`}
-                    onClick={() => setAttachmentMode("chat")}
-                  >
-                    普通对话
-                  </button>
-                  <button
-                    type="button"
-                    className={`mode-option ${attachmentMode === "watchlist" ? "active" : ""}`}
-                    onClick={() => setAttachmentMode("watchlist")}
-                  >
-                    导入为追踪清单
-                  </button>
-                </div>
               </div>
             </>
           ) : null}

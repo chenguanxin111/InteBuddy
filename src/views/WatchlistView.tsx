@@ -1,16 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { ItemDraft, Priority, Watchlist, WatchlistItem } from "../types";
+import type { ItemDraft, Priority, RssFeed, Watchlist, WatchlistItem } from "../types";
+import { isFocusPriority } from "../types";
 import {
   batchUpdatePriority,
   deleteWatchlistItem,
+  listRssFeeds,
   listenWatchlistProgress,
   openExternal,
   probeWatchlistBatch,
   probeWatchlistItem,
   rolloverWatchlistItem,
+  stopWatchlistProbe,
   toggleWatchlistStatus,
   updateWatchlistItem,
+  updateWatchlistRssFeeds,
 } from "../api/tauri";
 
 type Props = {
@@ -22,7 +26,6 @@ type Props = {
   onAddToChat: () => void;
 };
 
-const PRIORITIES: Priority[] = ["P0", "P1", "P2"];
 const STATE_LABELS: Record<string, string> = {
   UNLOCATED: "待摸底",
   DORMANT: "远期休眠",
@@ -83,7 +86,7 @@ export default function WatchlistView({
   onAddItem,
   onAddToChat,
 }: Props) {
-  const [priorityFilter, setPriorityFilter] = useState<Priority | "ALL">("ALL");
+  const [focusFilter, setFocusFilter] = useState<"ALL" | Priority>("ALL");
   const [stateFilter, setStateFilter] = useState<string>("ALL");
   const [keyword, setKeyword] = useState("");
   const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -92,8 +95,9 @@ export default function WatchlistView({
   const [adding, setAdding] = useState(false);
   const [addForm, setAddForm] = useState({
     name: "",
-    level: "",
-    priority: "P1" as Priority,
+    category: "",
+    priority: "normal" as Priority,
+    recurring: true,
     estimatedWindow: "",
   });
   const [savingAdd, setSavingAdd] = useState(false);
@@ -101,12 +105,35 @@ export default function WatchlistView({
   const [probeItemId, setProbeItemId] = useState<number | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
+
+  const [allRss, setAllRss] = useState<RssFeed[]>([]);
+  const [rssOpen, setRssOpen] = useState(false);
+  const [savingRss, setSavingRss] = useState(false);
+
   const [progress, setProgress] = useState<{
     current: number;
     total: number;
     name: string;
     detail: string;
+    done: boolean;
   } | null>(null);
+  const [continuePrompt, setContinuePrompt] = useState<{
+    remainingDue: number;
+    detail: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setContinuePrompt(null);
+    setProgress(null);
+    setRssOpen(false);
+    setSelected(new Set());
+  }, [watchlist.id]);
+
+  useEffect(() => {
+    void listRssFeeds()
+      .then((feeds) => setAllRss(feeds.filter((f) => f.enabled)))
+      .catch(() => setAllRss([]));
+  }, [watchlist.id]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -122,10 +149,32 @@ export default function WatchlistView({
   useEffect(() => {
     const un = listenWatchlistProgress((p) => {
       if (p.watchlistId !== watchlist.id) return;
-      setProgress({ current: p.current, total: p.total, name: p.itemName, detail: p.detail });
-      if (p.done) {
+      setProgress({
+        current: p.current,
+        total: p.total,
+        name: p.itemName,
+        detail: p.detail,
+        done: p.done,
+      });
+      if (!p.done) {
+        setProbing(true);
+        setContinuePrompt(null);
+        // 每核验完一条立刻刷新列表，实时看到状态跳变
+        if (p.current > 0) onChanged();
+      } else {
+        setProbing(false);
         onChanged();
-        window.setTimeout(() => setProgress(null), 2500);
+        if (p.autoPaused && (p.remainingDue ?? 0) > 0) {
+          setContinuePrompt({
+            remainingDue: p.remainingDue ?? 0,
+            detail: p.detail,
+          });
+        } else {
+          setContinuePrompt(null);
+        }
+        window.setTimeout(() => {
+          setProgress((cur) => (cur?.done ? null : cur));
+        }, 2600);
       }
     });
     return () => {
@@ -134,28 +183,35 @@ export default function WatchlistView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [watchlist.id]);
 
-  const counts = useMemo(
-    () => ({
-      P0: items.filter((i) => i.priority === "P0").length,
-      P1: items.filter((i) => i.priority === "P1").length,
-      P2: items.filter((i) => i.priority === "P2").length,
-    }),
-    [items]
+  const counts = useMemo(() => {
+    const focus = items.filter((i) => isFocusPriority(i.priority)).length;
+    return {
+      focus,
+      normal: items.length - focus,
+    };
+  }, [items]);
+
+  const boundRssIds = watchlist.rssFeedIds ?? [];
+  const boundRssNames = useMemo(
+    () => allRss.filter((f) => boundRssIds.includes(f.id)).map((f) => f.name),
+    [allRss, boundRssIds]
   );
 
   const filtered = useMemo(() => {
     return items.filter((item) => {
-      if (priorityFilter !== "ALL" && item.priority !== priorityFilter) return false;
+      const focused = isFocusPriority(item.priority);
+      if (focusFilter === "focus" && !focused) return false;
+      if (focusFilter === "normal" && focused) return false;
       if (stateFilter !== "ALL" && item.state !== stateFilter) return false;
       if (keyword.trim()) {
-        const hay = `${item.name} ${item.category ?? ""} ${item.organizer ?? ""} ${
-          item.notes ?? ""
-        }`.toLowerCase();
+        const hay = `${item.name} ${item.category ?? ""} ${item.level ?? ""} ${
+          item.organizer ?? ""
+        } ${item.notes ?? ""}`.toLowerCase();
         if (!hay.includes(keyword.trim().toLowerCase())) return false;
       }
       return true;
     });
-  }, [items, priorityFilter, stateFilter, keyword]);
+  }, [items, focusFilter, stateFilter, keyword]);
 
   function toggleSelect(id: number) {
     setSelected((prev) => {
@@ -178,12 +234,30 @@ export default function WatchlistView({
     }
   }
 
-  async function changePriority(item: WatchlistItem, priority: Priority) {
+  async function toggleFocus(item: WatchlistItem) {
+    const next: Priority = isFocusPriority(item.priority) ? "normal" : "focus";
     try {
-      await updateWatchlistItem({ itemId: item.id, priority });
+      await updateWatchlistItem({ itemId: item.id, priority: next });
       onChanged();
     } catch (e) {
       setError(String(e));
+    }
+  }
+
+  async function toggleBoundRss(feedId: number) {
+    if (savingRss) return;
+    const next = boundRssIds.includes(feedId)
+      ? boundRssIds.filter((id) => id !== feedId)
+      : [...boundRssIds, feedId];
+    setSavingRss(true);
+    setError("");
+    try {
+      await updateWatchlistRssFeeds(watchlist.id, next);
+      onChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSavingRss(false);
     }
   }
 
@@ -208,12 +282,19 @@ export default function WatchlistView({
 
   async function runBatch() {
     setProbing(true);
+    setContinuePrompt(null);
     setError("");
     setNotice("");
     try {
-      const result = await probeWatchlistBatch(watchlist.id);
+      const result = await probeWatchlistBatch(watchlist.id, 5);
       if (result.total === 0) {
         setNotice("当前没有到期需要摸底的条目");
+      } else if (result.remainingDue > 0) {
+        setNotice(
+          `本批已完成 ${result.succeeded} 项${
+            result.failed > 0 ? `，失败 ${result.failed} 项` : ""
+          }；还有 ${result.remainingDue} 项待摸底`
+        );
       } else {
         setNotice(`已完成 ${result.succeeded} 项，失败 ${result.failed} 项`);
       }
@@ -222,6 +303,15 @@ export default function WatchlistView({
       setError(String(e));
     } finally {
       setProbing(false);
+    }
+  }
+
+  async function handleStopProbe() {
+    try {
+      await stopWatchlistProbe();
+      setNotice("正在停止当前摸底批次…");
+    } catch (e) {
+      setError(String(e));
     }
   }
 
@@ -239,7 +329,7 @@ export default function WatchlistView({
   }
 
   async function rollover(item: WatchlistItem) {
-    if (!window.confirm(`把「${item.name}」滚动到下一届？`)) return;
+    if (!window.confirm(`把「${item.name}」滚动到下一周期？`)) return;
     try {
       await rolloverWatchlistItem(item.id);
       onChanged();
@@ -250,7 +340,7 @@ export default function WatchlistView({
 
   async function submitAdd() {
     if (!addForm.name.trim()) {
-      setError("请填写竞赛名称");
+      setError("请填写事件名称");
       return;
     }
     setSavingAdd(true);
@@ -258,11 +348,18 @@ export default function WatchlistView({
     try {
       await onAddItem({
         name: addForm.name.trim(),
-        level: addForm.level.trim() || null,
+        category: addForm.category.trim() || null,
         priority: addForm.priority,
+        recurring: addForm.recurring,
         estimatedWindow: addForm.estimatedWindow.trim() || null,
       });
-      setAddForm({ name: "", level: "", priority: "P1", estimatedWindow: "" });
+      setAddForm({
+        name: "",
+        category: "",
+        priority: "normal",
+        recurring: true,
+        estimatedWindow: "",
+      });
       setAdding(false);
     } catch (e) {
       setError(String(e));
@@ -288,7 +385,7 @@ export default function WatchlistView({
           <button
             type="button"
             className={`nb-icon-btn nb-tip${probing ? " spinning" : ""}`}
-            data-tip={probing ? "摸底中…" : "分批摸底"}
+            data-tip={probing ? "摸底中…" : "分批摸底（5 项）"}
             aria-label={probing ? "摸底中" : "分批摸底"}
             disabled={probing}
             onClick={() => void runBatch()}
@@ -305,8 +402,8 @@ export default function WatchlistView({
           <button
             type="button"
             className={`nb-icon-btn nb-tip${adding ? " active" : ""}`}
-            data-tip="添加条目"
-            aria-label="添加条目"
+            data-tip="添加事件"
+            aria-label="添加事件"
             onClick={() => setAdding((v) => !v)}
           >
             {icon("plus")}
@@ -321,7 +418,14 @@ export default function WatchlistView({
             aria-label="加入对话"
             onClick={onAddToChat}
           >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
               <path d="M20 15a3 3 0 0 1-3 3H9l-5 3v-5a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Z" />
               <path d="M12 8v5M9.5 10.5h5" />
             </svg>
@@ -377,18 +481,55 @@ export default function WatchlistView({
               {watchlist.sourceFile ? `来源：${watchlist.sourceFile}` : "手动创建的清单"}
             </span>
             <span className="meta-dot">·</span>
-            <span>共 {watchlist.itemCount} 项</span>
+            <span>共 {watchlist.itemCount} 项（全量追踪）</span>
             <span className="meta-dot">·</span>
-            <span className="wl-stat-inline">
-              <i className="wl-dot p0" /> P0 {counts.P0}
-            </span>
-            <span className="wl-stat-inline">
-              <i className="wl-dot p1" /> P1 {counts.P1}
-            </span>
-            <span className="wl-stat-inline">
-              <i className="wl-dot p2" /> P2 {counts.P2}
-            </span>
+            <span className="wl-stat-inline">★ 重点关注 {counts.focus}</span>
+            {allRss.length > 0 ? (
+              <>
+                <span className="meta-dot">·</span>
+                <button
+                  type="button"
+                  className={`brief-trace-toggle${rssOpen ? " open" : ""}`}
+                  onClick={() => setRssOpen((v) => !v)}
+                  aria-expanded={rssOpen}
+                >
+                  RSS 源（{boundRssNames.length}）{rssOpen ? "▴" : "▾"}
+                </button>
+              </>
+            ) : null}
           </div>
+
+          {rssOpen && allRss.length > 0 ? (
+            <div className="wl-rss-bind-box">
+              <div className="wl-rss-bind-head">
+                <span className="wl-rss-bind-label">
+                  本清单专属 RSS 追踪源（{boundRssNames.length} 个）：
+                </span>
+                <span className="wl-rss-bind-names">
+                  {boundRssNames.length > 0
+                    ? boundRssNames.join("、")
+                    : "未绑定（将直接使用联网检索与官网直抓）"}
+                </span>
+              </div>
+              <div className="wl-rss-chip-grid">
+                {allRss.map((feed) => {
+                  const active = boundRssIds.includes(feed.id);
+                  return (
+                    <button
+                      key={feed.id}
+                      type="button"
+                      disabled={savingRss}
+                      className={`wl-rss-chip${active ? " on" : ""}`}
+                      onClick={() => void toggleBoundRss(feed.id)}
+                      title={feed.tags.join(" · ") || feed.url}
+                    >
+                      {feed.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
         </div>
 
         {notice ? <p className="status">{notice}</p> : null}
@@ -396,8 +537,21 @@ export default function WatchlistView({
 
         {progress ? (
           <div className="wl-probe-bar">
-            <div className="wl-probe-text">
-              {progress.detail} · {progress.current}/{progress.total} · {progress.name}
+            <div className="wl-probe-head">
+              <div className="wl-probe-text">
+                {progress.detail}
+                {progress.total > 0 ? ` · ${progress.current}/${progress.total}` : ""}
+                {progress.name ? ` · ${progress.name}` : ""}
+              </div>
+              {!progress.done ? (
+                <button
+                  type="button"
+                  className="wl-probe-stop"
+                  onClick={() => void handleStopProbe()}
+                >
+                  停止摸底
+                </button>
+              ) : null}
             </div>
             <div className="wl-probe-track">
               <div
@@ -411,38 +565,68 @@ export default function WatchlistView({
           </div>
         ) : null}
 
+        {continuePrompt && !probing ? (
+          <div className="wl-continue-banner">
+            <div className="wl-continue-text">{continuePrompt.detail}</div>
+            <div className="wl-continue-actions">
+              <button
+                type="button"
+                className="nb-btn nb-btn-primary"
+                onClick={() => void runBatch()}
+              >
+                继续摸底（下一批 5 项）
+              </button>
+              <button
+                type="button"
+                className="nb-btn nb-btn-ghost"
+                onClick={() => setContinuePrompt(null)}
+              >
+                稍后由后台巡检
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {adding ? (
           <div className="wl-inline-add">
             <label className="field">
-              <span>名称</span>
+              <span>事件名称</span>
               <input
                 value={addForm.name}
                 onChange={(e) => setAddForm({ ...addForm, name: e.target.value })}
-                placeholder="竞赛名称"
+                placeholder="如：NeurIPS 论文截稿 / WWDC 2026"
               />
             </label>
             <label className="field">
-              <span>级别</span>
+              <span>事件类型</span>
               <input
-                value={addForm.level}
-                onChange={(e) => setAddForm({ ...addForm, level: e.target.value })}
-                placeholder="如：国家级"
+                value={addForm.category}
+                onChange={(e) => setAddForm({ ...addForm, category: e.target.value })}
+                placeholder="如：学术会议 / 发布会 / 考试"
               />
             </label>
             <label className="field">
-              <span>分级</span>
+              <span>关注度</span>
               <select
-                className={`wl-pri-select pri-${addForm.priority}`}
                 value={addForm.priority}
                 onChange={(e) =>
                   setAddForm({ ...addForm, priority: e.target.value as Priority })
                 }
               >
-                {PRIORITIES.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
+                <option value="focus">★ 重点关注</option>
+                <option value="normal">普通追踪</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>周期</span>
+              <select
+                value={addForm.recurring ? "recurring" : "once"}
+                onChange={(e) =>
+                  setAddForm({ ...addForm, recurring: e.target.value === "recurring" })
+                }
+              >
+                <option value="recurring">年度循环</option>
+                <option value="once">一次性节点</option>
               </select>
             </label>
             <label className="field">
@@ -450,7 +634,7 @@ export default function WatchlistView({
               <input
                 value={addForm.estimatedWindow}
                 onChange={(e) => setAddForm({ ...addForm, estimatedWindow: e.target.value })}
-                placeholder="如：每年3-4月"
+                placeholder="如：每年5月 / 2026年Q3"
               />
             </label>
             <div className="wl-inline-actions">
@@ -475,28 +659,34 @@ export default function WatchlistView({
 
         {/* 单行 Notion Database 过滤工具栏 */}
         <div className="wl-toolbar">
-          <div className="wl-tabs" role="tablist" aria-label="按分级筛选">
+          <div className="wl-tabs" role="tablist" aria-label="按关注度筛选">
             <button
               type="button"
               role="tab"
-              aria-selected={priorityFilter === "ALL"}
-              className={`wl-tab-btn${priorityFilter === "ALL" ? " active" : ""}`}
-              onClick={() => setPriorityFilter("ALL")}
+              aria-selected={focusFilter === "ALL"}
+              className={`wl-tab-btn${focusFilter === "ALL" ? " active" : ""}`}
+              onClick={() => setFocusFilter("ALL")}
             >
               全部 <span className="wl-tab-num">{items.length}</span>
             </button>
-            {PRIORITIES.map((p) => (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={priorityFilter === p}
-                key={p}
-                className={`wl-tab-btn${priorityFilter === p ? " active" : ""}`}
-                onClick={() => setPriorityFilter(p)}
-              >
-                {p} <span className="wl-tab-num">{counts[p]}</span>
-              </button>
-            ))}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={focusFilter === "focus"}
+              className={`wl-tab-btn${focusFilter === "focus" ? " active" : ""}`}
+              onClick={() => setFocusFilter("focus")}
+            >
+              ★ 重点关注 <span className="wl-tab-num">{counts.focus}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={focusFilter === "normal"}
+              className={`wl-tab-btn${focusFilter === "normal" ? " active" : ""}`}
+              onClick={() => setFocusFilter("normal")}
+            >
+              普通追踪 <span className="wl-tab-num">{counts.normal}</span>
+            </button>
           </div>
 
           <div className="wl-toolbar-right">
@@ -519,7 +709,7 @@ export default function WatchlistView({
               <input
                 value={keyword}
                 onChange={(e) => setKeyword(e.target.value)}
-                placeholder="筛选名称、类别、主办方…"
+                placeholder="筛选名称、类型、主办方…"
               />
             </div>
           </div>
@@ -529,16 +719,20 @@ export default function WatchlistView({
           <div className="wl-batch">
             <span>已选 {selected.size} 项</span>
             <div className="wl-batch-actions">
-              {PRIORITIES.map((p) => (
-                <button
-                  type="button"
-                  key={p}
-                  className="nb-btn nb-btn-outline"
-                  onClick={() => void applyBatch(p)}
-                >
-                  设为 {p}
-                </button>
-              ))}
+              <button
+                type="button"
+                className="nb-btn nb-btn-outline"
+                onClick={() => void applyBatch("focus")}
+              >
+                设为重点关注
+              </button>
+              <button
+                type="button"
+                className="nb-btn nb-btn-outline"
+                onClick={() => void applyBatch("normal")}
+              >
+                设为普通追踪
+              </button>
               <button
                 type="button"
                 className="nb-btn nb-btn-ghost"
@@ -550,16 +744,18 @@ export default function WatchlistView({
           </div>
         ) : null}
 
-        {/* 紧凑无框数据库行列表（使用 wl-rows 避免与导入弹窗 .wl-table 冲突） */}
+        {/* 紧凑无框数据库行列表 */}
         <div className="wl-rows">
           {filtered.length === 0 ? (
             <p className="hint wl-empty-hint">没有匹配的条目。</p>
           ) : (
             filtered.map((item) => {
+              const focused = isFocusPriority(item.priority);
               const subtitleParts = [
-                item.level,
                 item.category,
+                item.level,
                 item.organizer,
+                item.recurring ? null : "一次性",
               ].filter(Boolean);
               const dateText = item.exactDeadline
                 ? `截止 ${item.exactDeadline}`
@@ -568,7 +764,9 @@ export default function WatchlistView({
                   : "时间待摸底";
               return (
                 <div
-                  className={`wl-row${selected.has(item.id) ? " selected" : ""}`}
+                  className={`wl-row${selected.has(item.id) ? " selected" : ""}${
+                    focused ? " is-focused" : ""
+                  }`}
                   key={item.id}
                 >
                   <div className="wl-row-left">
@@ -578,23 +776,21 @@ export default function WatchlistView({
                       onChange={() => toggleSelect(item.id)}
                       title="选择该条目"
                     />
-                    <select
-                      className={`wl-pri-badge pri-${item.priority}`}
-                      value={item.priority}
-                      onChange={(e) => void changePriority(item, e.target.value as Priority)}
-                      title="调整分级"
+                    <button
+                      type="button"
+                      className={`wl-star-btn${focused ? " on" : ""}`}
+                      onClick={() => void toggleFocus(item)}
+                      title={focused ? "重点关注（点击取消）" : "普通追踪（点击设为重点关注）"}
+                      aria-label={focused ? "取消重点关注" : "设为重点关注"}
                     >
-                      {PRIORITIES.map((p) => (
-                        <option key={p} value={p}>
-                          {p}
-                        </option>
-                      ))}
-                    </select>
+                      {focused ? "★" : "☆"}
+                    </button>
                   </div>
 
                   <div className="wl-row-main">
                     <div className="wl-row-head">
                       <span className="wl-row-title">{item.name}</span>
+                      {focused ? <span className="wl-focus-pill">重点关注</span> : null}
                       <span className={`wl-state-dot state-${item.state.toLowerCase()}`}>
                         {STATE_LABELS[item.state] ?? item.state}
                       </span>
@@ -645,7 +841,7 @@ export default function WatchlistView({
                     </div>
                   </div>
 
-                  {/* 悬停浮出操作胶囊：不占用正文宽度 */}
+                  {/* 悬停浮出操作胶囊 */}
                   <div className="wl-row-hover-actions">
                     <button
                       type="button"
@@ -657,12 +853,12 @@ export default function WatchlistView({
                     >
                       {icon("probe")}
                     </button>
-                    {item.state === "EXPIRED" ? (
+                    {item.state === "EXPIRED" && item.recurring ? (
                       <button
                         type="button"
                         className="nb-icon-btn nb-tip"
-                        data-tip="滚动至下一年"
-                        aria-label="滚动至下一年"
+                        data-tip="滚动至下一周期"
+                        aria-label="滚动至下一周期"
                         onClick={() => void rollover(item)}
                       >
                         {icon("skip")}

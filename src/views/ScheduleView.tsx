@@ -5,7 +5,7 @@ import {
   scheduleTaskTestRun,
 } from "../api/tauri";
 import type { RunLogRow, SchedulerSettings, TaskRow, Watchlist } from "../types";
-import { SOURCE_LABEL, taskFreqText } from "../types";
+import { taskFreqText } from "../types";
 
 type Props = {
   tasks: TaskRow[];
@@ -24,7 +24,7 @@ type LogFilter = "all" | "scheduled" | "manual" | "failed";
 
 const RUN_STATUS_LABEL: Record<string, string> = {
   success: "成功",
-  partial: "部分成功",
+  partial: "成功",
   failed: "失败",
   running: "运行中",
 };
@@ -43,8 +43,7 @@ function isQuietNow(settings: SchedulerSettings | null): boolean {
 }
 
 function statusClass(status: string): string {
-  if (status === "success") return "success";
-  if (status === "partial") return "partial";
+  if (status === "success" || status === "partial") return "success";
   if (status === "failed") return "failed";
   return "running";
 }
@@ -337,7 +336,7 @@ export default function ScheduleView({
                         {!active ? <span className="nb-tag muted">已暂停</span> : null}
                       </div>
                       <div className="sched-flat-meta">
-                        <span>P0 {wl.p0Count}</span>
+                        <span>重点关注 {wl.focusCount}</span>
                         <span className="meta-dot">·</span>
                         <span>共 {wl.itemCount} 项</span>
                       </div>
@@ -429,14 +428,6 @@ export default function ScheduleView({
                   <span>入选 {run.includedCount}</span>
                   <span>过滤 {run.filteredCount}</span>
                   <span>耗时 {run.durationSecs != null ? `${run.durationSecs}s` : "—"}</span>
-                  {run.missingSources.length > 0 ? (
-                    <span className="sched-log-missing">
-                      未覆盖：
-                      {run.missingSources
-                        .map((source) => SOURCE_LABEL[source] ?? source)
-                        .join("、")}
-                    </span>
-                  ) : null}
                 </div>
 
                 {run.error ? <div className="sched-log-err">{run.error}</div> : null}

@@ -1,12 +1,33 @@
-// 节点事件追踪（1.3B）：赛事状态流转纯函数。
+// 节点事件追踪（1.3B）：通用事件状态流转纯函数。
 // 只依赖 chrono 做日期计算，不碰网络、DB、AppHandle，便于单元测试。
 
 use chrono::{Datelike, Duration, NaiveDate};
 
 pub const DATE_FMT: &str = "%Y-%m-%d";
 
+/// 将历史 P0/P1/P2 或自然语言优先级归一为二元模型：`focus`（重点关注）/ `normal`（普通追踪）。
+pub fn normalize_priority(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("focus")
+        || trimmed.eq_ignore_ascii_case("p0")
+        || trimmed.eq_ignore_ascii_case("starred")
+        || trimmed.eq_ignore_ascii_case("high")
+        || trimmed == "重点"
+        || trimmed == "重点关注"
+    {
+        "focus"
+    } else {
+        "normal"
+    }
+}
+
+/// 是否属于「重点关注」条目
+pub fn is_focus(priority: &str) -> bool {
+    normalize_priority(priority) == "focus"
+}
+
 /// 状态机所需的全部时间信息。由调用方从条目与核验结果中组装。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TimeInfo {
     /// 每年大致月份 1-12
     pub estimated_month: Option<i32>,
@@ -14,10 +35,25 @@ pub struct TimeInfo {
     pub exact_deadline: Option<String>,
     /// 旧截止月，用于在缺 estimated_month 时推断明年窗口
     pub old_deadline_month: Option<i32>,
-    /// 本年度是否明确停办/取消（"通知尚未发布"必须为 false）
+    /// 本周期是否明确取消/停办（"通知尚未发布"必须为 false）
     pub cancelled_this_year: bool,
     /// 本轮是否刚完成摸底且仍无线索
     pub just_probed: bool,
+    /// 是否按年循环（true=周期性事件，过期后自动滚动下一年；false=一次性节点，过期即归档）
+    pub recurring: bool,
+}
+
+impl Default for TimeInfo {
+    fn default() -> Self {
+        Self {
+            estimated_month: None,
+            exact_deadline: None,
+            old_deadline_month: None,
+            cancelled_this_year: false,
+            just_probed: false,
+            recurring: true,
+        }
+    }
 }
 
 pub fn parse_date(value: Option<&str>) -> Option<NaiveDate> {
@@ -73,25 +109,24 @@ fn resume_before_next_year(today: NaiveDate, month: Option<i32>) -> String {
     }
 }
 
-/// 核心状态流转。priority 为 P0/P1/P2。返回 (新状态, 下次核验时间)。
+/// 核心状态流转。所有条目（重点关注/普通追踪）均持续追踪，仅检查节拍不同。返回 (新状态, 下次核验时间)。
 pub fn next_state(
     today: NaiveDate,
     priority: &str,
     state: &str,
     info: &TimeInfo,
 ) -> (String, Option<String>) {
-    // P2 永不排期、不耗额度，保持原状态
-    if priority == "P2" {
-        return (state.to_string(), None);
-    }
-
-    // 只有证据明确写明本年度停办/取消才走这里；"通知尚未发布"不得进入 EXPIRED
+    // 只有证据明确写明本周期取消/停办才走这里；"通知尚未发布"不得进入 EXPIRED
     if info.cancelled_this_year {
-        let month = month_of(info.estimated_month).or_else(|| month_of(info.old_deadline_month));
-        return (
-            "EXPIRED".to_string(),
-            Some(resume_before_next_year(today, month)),
-        );
+        if info.recurring {
+            let month =
+                month_of(info.estimated_month).or_else(|| month_of(info.old_deadline_month));
+            return (
+                "EXPIRED".to_string(),
+                Some(resume_before_next_year(today, month)),
+            );
+        }
+        return ("EXPIRED".to_string(), None);
     }
 
     // 尚未锁定当前周期的状态：往年旧截止日只作月份线索，绝不据此判 EXPIRED
@@ -100,13 +135,16 @@ pub fn next_state(
 
     if let Some(deadline) = deadline {
         if today > deadline {
-            let month = month_of(info.estimated_month)
-                .or_else(|| month_of(info.old_deadline_month))
-                .or_else(|| Some(deadline.month() as i32));
-            return (
-                "EXPIRED".to_string(),
-                Some(resume_before_next_year(today, month)),
-            );
+            if info.recurring {
+                let month = month_of(info.estimated_month)
+                    .or_else(|| month_of(info.old_deadline_month))
+                    .or_else(|| Some(deadline.month() as i32));
+                return (
+                    "EXPIRED".to_string(),
+                    Some(resume_before_next_year(today, month)),
+                );
+            }
+            return ("EXPIRED".to_string(), None);
         }
         let days = (deadline - today).num_days();
         if days <= 7 {
@@ -136,16 +174,16 @@ pub fn next_state(
                 Some(fmt_date(wake.max(today + Duration::days(1)))),
             );
         }
-        let step = if priority == "P0" { 3 } else { 5 };
+        let step = if is_focus(priority) { 3 } else { 6 };
         return (
             "APPROACHING".to_string(),
             Some(fmt_date(today + Duration::days(step))),
         );
     }
 
-    // 无截止日、无月份：刚导入立即入队；摸底后仍无线索才按分级推后复查
+    // 无截止日、无月份：刚导入立即入队；摸底后仍无线索才按关注度推后复查
     if info.just_probed {
-        let days = if priority == "P0" { 7 } else { 14 };
+        let days = if is_focus(priority) { 7 } else { 14 };
         (
             "UNLOCATED".to_string(),
             Some(fmt_date(today + Duration::days(days))),
@@ -222,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn p2_never_scheduled() {
+    fn p2_still_scheduled() {
         let (state, next) = next_state(
             d("2026-11-24"),
             "P2",
@@ -233,7 +271,7 @@ mod tests {
             },
         );
         assert_eq!(state, "URGENT");
-        assert_eq!(next, None);
+        assert_eq!(next.as_deref(), Some("2026-11-25 00:00:00"));
     }
 
     #[test]
@@ -268,10 +306,10 @@ mod tests {
         assert_eq!(state, "DORMANT");
         assert_eq!(next.as_deref(), Some("2026-12-24 00:00:00"));
 
-        // 预计月份就在当前窗口：按分级节拍蹲守
+        // 预计月份就在当前窗口：按关注度节拍蹲守（普通 6 天，重点 3 天）
         let (state, next) = next_state(
             d("2026-11-24"),
-            "P1",
+            "normal",
             "DORMANT",
             &TimeInfo {
                 estimated_month: Some(11),
@@ -279,7 +317,7 @@ mod tests {
             },
         );
         assert_eq!(state, "APPROACHING");
-        assert_eq!(next.as_deref(), Some("2026-11-29 00:00:00"));
+        assert_eq!(next.as_deref(), Some("2026-11-30 00:00:00"));
 
         let (state, next) = next_state(
             d("2026-11-24"),

@@ -3,8 +3,10 @@
 // 本模块不直接写库，由调用方把校验后的字段交给 store 与状态机。
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use chrono::{Datelike, NaiveDate};
+use rusqlite::Connection;
 use serde_json::Value;
 
 use super::state_machine::{DATE_FMT, parse_date};
@@ -14,8 +16,8 @@ use crate::providers::{self, ProviderConfig, SearchRequest};
 use crate::settings::LlmConfig;
 use crate::tools::web_fetch;
 
-/// 可用的联网搜索源优先级（arxiv / rss 不适合赛事核验，不参与）
-const SEARCH_ORDER: [&str; 4] = ["tavily", "exa", "zhihu_global", "zhihu_site"];
+/// 可用的联网搜索源优先级：免费源优先，付费 SERP 最后兜底
+const SEARCH_ORDER: [&str; 5] = ["rss", "google_news", "zhihu_global", "zhihu_site", "brightdata"];
 
 /// 官网直抓适用的状态：临近、已锁定、即将截止
 const FETCH_STATES: [&str; 3] = ["APPROACHING", "CONFIRMED", "URGENT"];
@@ -33,33 +35,88 @@ pub struct ProbeFields {
     pub cancelled_this_year: bool,
 }
 
-/// 当前已启用且配置好密钥的联网搜索源
-pub fn available_search_sources(configs: &HashMap<String, ProviderConfig>) -> Vec<&'static str> {
+/// 当前已启用且配置好密钥的联网搜索源（has_bound_rss=false 时跳过 rss，避免未绑定源误判可用）
+pub fn available_search_sources(
+    configs: &HashMap<String, ProviderConfig>,
+    has_bound_rss: bool,
+) -> Vec<&'static str> {
     SEARCH_ORDER
         .iter()
         .copied()
         .filter(|id| {
+            if *id == "rss" && !has_bound_rss {
+                return false;
+            }
             configs
                 .get(*id)
-                .map(|cfg| cfg.enabled && !cfg.api_key.trim().is_empty())
+                .map(|cfg| {
+                    cfg.enabled
+                        && (matches!(*id, "rss" | "google_news")
+                            || !cfg.api_key.trim().is_empty())
+                })
                 .unwrap_or(false)
         })
         .collect()
 }
 
+/// 在预拉取的 RSS 文章池中按事件名精准筛选（仅命中事件名称关键词才返回，防止泛词误命中阻断后续检索）
+fn match_rss_pool(
+    pool: &[crate::items::NewItem],
+    item: &WatchlistItemRow,
+    limit: usize,
+) -> Vec<crate::items::NewItem> {
+    if pool.is_empty() {
+        return Vec::new();
+    }
+    let name_lower = item.name.trim().to_lowercase();
+    if name_lower.is_empty() {
+        return Vec::new();
+    }
+    // 提取事件名中长度 >= 2 的有效词元，过滤年份与通用虚词
+    let tokens: Vec<String> = name_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| {
+            tok.chars().count() >= 2
+                && !tok.chars().all(|c| c.is_ascii_digit())
+                && !matches!(*tok, "the" | "and" | "for" | "with" | "全国" | "中国" | "国际" | "年度")
+        })
+        .map(str::to_string)
+        .collect();
+
+    let mut matched: Vec<crate::items::NewItem> = Vec::new();
+    for entry in pool {
+        let hay = format!("{} {}", entry.title, entry.snippet).to_lowercase();
+        let hit = hay.contains(&name_lower)
+            || (tokens.len() >= 2 && tokens.iter().filter(|t| hay.contains(t.as_str())).count() >= 2)
+            || (tokens.len() == 1 && tokens[0].chars().count() >= 3 && hay.contains(&tokens[0]));
+        if hit {
+            matched.push(entry.clone());
+            if matched.len() >= limit {
+                break;
+            }
+        }
+    }
+    matched
+}
+
 /// 无任何搜索源时给用户的明确提示
 pub fn no_source_message() -> String {
-    "当前没有启用可用的联网搜索源（arXiv / RSS 不适合赛事核验）。请到「设置 · 情报源」启用并配置 Tavily、Exa 或知乎搜索后再试。".to_string()
+    "当前没有启用可用的联网搜索源。请到「设置 · 情报源」启用 Google News / 知乎 / Bright Data，或为该清单绑定 RSS 订阅源后再试。".to_string()
 }
 
 /// 核验单条。无搜索源且无官网链接时返回清晰错误，供手动核验提示、后台批次跳过。
 pub async fn probe_item(
+    db: Option<&Arc<Mutex<Connection>>>,
     cfg: &LlmConfig,
     configs: &HashMap<String, ProviderConfig>,
+    bound_feeds: &[providers::rss::RssFeed],
+    prefetched_rss: Option<&[crate::items::NewItem]>,
     item: &WatchlistItemRow,
     today: NaiveDate,
 ) -> Result<ProbeFields, String> {
-    let sources = available_search_sources(configs);
+    let has_bound_rss = !bound_feeds.is_empty()
+        || prefetched_rss.map(|p| !p.is_empty()).unwrap_or(false);
+    let sources = available_search_sources(configs, has_bound_rss);
     if sources.is_empty() && item.verified_url.is_none() {
         return Err(no_source_message());
     }
@@ -104,27 +161,78 @@ pub async fn probe_item(
         return Err(no_source_message());
     }
 
-    // 2) 联网补查：按状态差异化构造检索词（带主办方防重名、覆盖跨年届次）
+    // 2) 联网补查：按状态差异化构造检索词（带主办方防重名、覆盖跨年周期）
     let query = build_query(item, today);
     let mut search_hits = 0usize;
+    let mut attempted = 0usize;
     let mut fetched_official = false;
 
-    for source in sources.iter().take(2) {
+    let today_key = providers::quota::local_today();
+    let mut quota_skipped: Vec<&str> = Vec::new();
+
+    for source in sources.iter() {
         let Some(pcfg) = configs.get(*source) else {
             continue;
         };
-        let request = SearchRequest {
-            query: query.clone(),
-            limit: 5,
-            // 必须清空域名白名单与时间窗，避免日报配置把官网全过滤掉
-            since_secs: None,
-            domains: Vec::new(),
-            exclude_domains: Vec::new(),
-            // 知乎全网显式走全库，不用 realtime
-            search_db: Some("all".to_string()),
+        // 受配额约束的付费源（如 Bright Data）：核验前先查日/月剩余额度，耗尽则跳过保护额度
+        if providers::quota::is_metered(source) {
+            if let Some(db_arc) = db {
+                let exhausted = db_arc
+                    .lock()
+                    .ok()
+                    .map(|conn| {
+                        providers::quota::remaining_daily_monthly(&conn, source, &today_key)
+                            == Some(0)
+                    })
+                    .unwrap_or(false);
+                if exhausted {
+                    crate::logging::info(&format!(
+                        "信源 {source} 今日或本月配额已满，时刻表核验跳过「{}」",
+                        item.name
+                    ));
+                    quota_skipped.push(source);
+                    continue;
+                }
+            }
+        }
+        attempted += 1;
+        let search_result: Result<Vec<crate::items::NewItem>, String> = if *source == "rss" {
+            if let Some(pool) = prefetched_rss {
+                Ok(match_rss_pool(pool, item, 5))
+            } else {
+                let pool = super::prefetch_rss_pool(bound_feeds).await;
+                Ok(match_rss_pool(&pool, item, 5))
+            }
+        } else {
+            let request = SearchRequest {
+                query: query.clone(),
+                limit: 5,
+                // 必须清空域名白名单与时间窗，避免日报配置把官网全过滤掉
+                since_secs: None,
+                domains: Vec::new(),
+                exclude_domains: Vec::new(),
+                // 知乎全网显式走全库，不用 realtime
+                search_db: Some("all".to_string()),
+                // 时刻表摸底查找官网/公告页/历年规律，Bright Data 强制走网页模式（web），避免 tbm=nws 漏掉官网
+                search_mode: if *source == "brightdata" {
+                    Some("web".to_string())
+                } else {
+                    None
+                },
+            };
+            providers::search(source, &request, pcfg, bound_feeds).await
         };
-        match providers::search(source, &request, pcfg, &[]).await {
+
+        match search_result {
             Ok(list) => {
+                // 付费源成功返回后原子扣减 1 次配额，与情报任务/对话检索共享台账
+                if providers::quota::is_metered(source) {
+                    if let Some(db_arc) = db {
+                        if let Ok(conn) = db_arc.lock() {
+                            let _ = providers::quota::record_usage(&conn, source, &today_key, 1);
+                        }
+                    }
+                }
                 search_hits += list.len();
                 for it in list.iter() {
                     evidence.push_str(&format!("- {} | {}\n  {}\n", it.title, it.url, it.snippet));
@@ -157,10 +265,16 @@ pub async fn probe_item(
 
     // 所有搜索源都没命中：不再用已判定无新信息的旧正文重复抽取
     if search_hits == 0 {
+        if attempted == 0 && !quota_skipped.is_empty() {
+            return Err(format!(
+                "可用搜索源（{}）今日或本月配额已满，暂缓核验「{}」",
+                quota_skipped.join("、"),
+                item.name
+            ));
+        }
         return Err(format!(
             "未检索到「{}」的有效信息（已尝试 {} 个搜索源）",
-            item.name,
-            sources.len().min(2)
+            item.name, attempted
         ));
     }
 
@@ -178,7 +292,7 @@ pub async fn probe_item(
 
 // ---------- 检索词 ----------
 
-/// 按状态差异化构造搜索词；含主办方防重名；跨年时覆盖今年与次年届次。
+/// 按事件类型与状态差异化构造搜索词；含主办方/发布方防重名；跨年时覆盖今年与次年周期。
 pub fn build_query(item: &WatchlistItemRow, today: NaiveDate) -> String {
     let organizer = item.organizer.as_deref().unwrap_or("").trim().to_string();
     let years = query_years(item, today);
@@ -188,6 +302,16 @@ pub fn build_query(item: &WatchlistItemRow, today: NaiveDate) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let name = item.name.trim();
+    let cat = item.category.as_deref().unwrap_or("");
+    let is_registration_style = [name, cat].iter().any(|s| {
+        s.contains("竞赛")
+            || s.contains("比赛")
+            || s.contains("赛事")
+            || s.contains("考试")
+            || s.contains("报名")
+            || s.contains("招生")
+            || s.contains("申报")
+    });
 
     let mut parts = vec![name.to_string()];
     if !organizer.is_empty() {
@@ -195,20 +319,30 @@ pub fn build_query(item: &WatchlistItemRow, today: NaiveDate) -> String {
     }
 
     if item.state == "UNLOCATED" {
-        // 摸底：定位官网入口与往年常规月份，即使今年没发也要摸出规律
         parts.push("官网".to_string());
-        parts.push("报名时间".to_string());
-        parts.push("往年".to_string());
-        parts.push("历年".to_string());
-        parts.push("月份".to_string());
-        // 有跨年/次年线索时才补年份，避免用当年年份把往年规律搜没了
-        if years.len() > 1 || years.first() != Some(&today.year()) {
+        if is_registration_style {
+            parts.push("报名时间".to_string());
+        } else {
+            parts.push("时间".to_string());
+            parts.push("公告".to_string());
+        }
+        if item.recurring {
+            parts.push("往年".to_string());
+            parts.push("月份".to_string());
+            if years.len() > 1 || years.first() != Some(&today.year()) {
+                parts.push(year_token);
+            }
+        } else {
             parts.push(year_token);
+            parts.push("截止".to_string());
         }
     } else {
-        // 盯防：最新公告与截止变动
         parts.push(year_token);
-        parts.push("报名通知".to_string());
+        if is_registration_style {
+            parts.push("报名通知".to_string());
+        } else {
+            parts.push("最新公告".to_string());
+        }
         parts.push("截止时间".to_string());
         parts.push("最新".to_string());
     }
@@ -274,33 +408,35 @@ async fn structured_extract(
 ) -> Result<RawExtract, String> {
     let state_hint = match item.state.as_str() {
         "UNLOCATED" => {
-            "尚在摸底：重点定位官网入口与往年常规月份窗口；若只有往年已过期通知，只提取月份规律，exactDeadline 必须留空。"
+            "尚在摸底：重点定位官网/官方发布入口与常规时间窗口；若只有往年已过期通知，只提取月份规律，exactDeadline 必须留空。"
         }
-        "DORMANT" => "远期休眠：只关注是否出现新一年度报名窗口。",
-        _ => "已在窗口期：重点关注最新公告、报名开始与截止是否变动、是否延期或停办。",
+        "DORMANT" => "远期休眠：只关注是否出现新一轮时间窗口或最新公告。",
+        _ => "已在窗口期：重点关注最新公告、开始/截止/发布日期是否变动、是否延期或取消。",
     };
     let need_search_rule = if allow_need_search {
-        "若该页面明显不是本年度/最新周期的报名通知（如只是首页、旧新闻、往年通知），needSearch 置 true；否则 false。"
+        "若该页面明显不是最新周期的公告（如只是首页、旧新闻、往年通知），needSearch 置 true；否则 false。"
     } else {
         "needSearch 固定 false。"
     };
     let system = format!(
-        r#"你是赛事报名信息核验助手。只依据「证据」作答，严禁编造。
+        r#"你是重要事件与时刻表节点核验助手。只依据「证据」作答，严禁编造。
 只输出 JSON：
-{{"estimatedWindow":"每年3-4月或null","estimatedMonth":3或null,"exactStartAt":"YYYY-MM-DD或null","exactDeadline":"YYYY-MM-DD或null","verifiedUrl":"http(s)链接或null","latestUpdate":"一句话中文进展","isCancelledThisYear":false,"needSearch":false}}
+{{"estimatedWindow":"每年3-4月或2026年Q3或null","estimatedMonth":3或null,"exactStartAt":"YYYY-MM-DD或null","exactDeadline":"YYYY-MM-DD或null","verifiedUrl":"http(s)链接或null","latestUpdate":"一句话中文进展","isCancelledThisYear":false,"needSearch":false}}
 铁律：
 1. 证据没写明的日期、年份、链接一律 null，不得猜测，严禁编造。
-2. isCancelledThisYear 仅当证据明确说明本年度停办/取消才为 true；「通知尚未发布 / 还未公布」必须为 false。
-3. 若证据只有往年已过期的报名通知，不得把旧截止日填入 exactDeadline，应提取 estimatedMonth 作为每年规律并让 exactDeadline 留空。
-4. verifiedUrl 必须是证据中真实出现的链接。
-5. {state_hint}
-6. {need_search_rule}
+2. exactDeadline 代表本事件最关键的截止日、发布日或举办日；若有起止日期则 exactStartAt 填开始日、exactDeadline 填截止日。
+3. isCancelledThisYear 仅当证据明确说明本周期取消/停办才为 true；「通知尚未发布 / 还未公布」必须为 false。
+4. 若证据只有往年已过期的旧通知，不得把旧日期填入 exactDeadline，应提取 estimatedMonth 作为常规月份规律并让 exactDeadline 留空。
+5. verifiedUrl 必须是证据中真实出现的链接。
+6. {state_hint}
+7. {need_search_rule}
 只输出 JSON，不要解释。"#
     );
     let user = format!(
-        "今天日期：{}\n赛事：{}（主办方：{}）\n证据：\n{}",
+        "今天日期：{}\n事件：{}（类型：{}，主办/发布方：{}）\n证据：\n{}",
         today.format(DATE_FMT),
         item.name,
+        item.category.as_deref().unwrap_or("通用事件"),
         item.organizer.as_deref().unwrap_or("未知"),
         evidence
     );
@@ -439,11 +575,12 @@ mod tests {
             id: 1,
             watchlist_id: 1,
             name: "蓝桥杯".into(),
-            category: None,
+            category: Some("学科竞赛".into()),
             level: None,
             organizer: Some("工信部".into()),
             notes: None,
-            priority: "P0".into(),
+            priority: "focus".into(),
+            recurring: true,
             triage_reason: None,
             state: state.into(),
             estimated_window: None,

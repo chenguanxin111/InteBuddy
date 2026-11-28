@@ -3,6 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::state_machine::normalize_priority;
 use super::ItemDraft;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,8 +15,11 @@ pub struct WatchlistRow {
     pub description: Option<String>,
     pub status: String,
     pub created_at: String,
-    /// 该清单的 P0 条目数
-    pub p0_count: i64,
+    /// 该清单绑定的 RSS 订阅源 ID 列表（空数组表示不走 RSS，直接用其他搜索源）
+    #[serde(default)]
+    pub rss_feed_ids: Vec<i64>,
+    /// 该清单的重点关注条目数
+    pub focus_count: i64,
     /// 该清单总条目数
     pub item_count: i64,
 }
@@ -31,6 +35,7 @@ pub struct WatchlistItemRow {
     pub organizer: Option<String>,
     pub notes: Option<String>,
     pub priority: String,
+    pub recurring: bool,
     pub triage_reason: Option<String>,
     pub state: String,
     pub estimated_window: Option<String>,
@@ -46,7 +51,13 @@ pub struct WatchlistItemRow {
     pub updated_at: String,
 }
 
+fn parse_rss_ids(raw: Option<String>) -> Vec<i64> {
+    raw.and_then(|s| serde_json::from_str::<Vec<i64>>(&s).ok())
+        .unwrap_or_default()
+}
+
 fn map_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchlistItemRow> {
+    let raw_priority: String = row.get("priority")?;
     Ok(WatchlistItemRow {
         id: row.get("id")?,
         watchlist_id: row.get("watchlist_id")?,
@@ -55,7 +66,8 @@ fn map_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchlistItemRow> {
         level: row.get("level")?,
         organizer: row.get("organizer")?,
         notes: row.get("notes")?,
-        priority: row.get("priority")?,
+        priority: normalize_priority(&raw_priority).to_string(),
+        recurring: row.get::<_, i64>("recurring").unwrap_or(1) != 0,
         triage_reason: row.get("triage_reason")?,
         state: row.get("state")?,
         estimated_window: row.get("estimated_window")?,
@@ -72,14 +84,14 @@ fn map_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchlistItemRow> {
     })
 }
 
-const ITEM_COLUMNS: &str = "id, watchlist_id, name, category, level, organizer, notes, priority, triage_reason, state, estimated_window, estimated_month, exact_start_at, exact_deadline, verified_url, latest_update, last_checked_at, next_check_at, reminded_stage, created_at, updated_at";
+const ITEM_COLUMNS: &str = "id, watchlist_id, name, category, level, organizer, notes, priority, recurring, triage_reason, state, estimated_window, estimated_month, exact_start_at, exact_deadline, verified_url, latest_update, last_checked_at, next_check_at, reminded_stage, created_at, updated_at";
 
-/// 列出所有清单（含 P0/总条数统计）
+/// 列出所有清单（含重点关注/总条数与绑定 RSS 源）
 pub fn list_watchlists(conn: &Connection) -> rusqlite::Result<Vec<WatchlistRow>> {
     let mut stmt = conn.prepare(
-        "SELECT w.id, w.name, w.source_file, w.description, w.status, w.created_at,
+        "SELECT w.id, w.name, w.source_file, w.description, w.status, w.rss_feed_ids, w.created_at,
                 (SELECT COUNT(*) FROM watchlist_items i WHERE i.watchlist_id = w.id) AS item_count,
-                (SELECT COUNT(*) FROM watchlist_items i WHERE i.watchlist_id = w.id AND i.priority = 'P0') AS p0_count
+                (SELECT COUNT(*) FROM watchlist_items i WHERE i.watchlist_id = w.id AND i.priority IN ('focus', 'P0')) AS focus_count
          FROM watchlists w ORDER BY w.id DESC",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -89,18 +101,66 @@ pub fn list_watchlists(conn: &Connection) -> rusqlite::Result<Vec<WatchlistRow>>
             source_file: row.get("source_file")?,
             description: row.get("description")?,
             status: row.get("status")?,
+            rss_feed_ids: parse_rss_ids(row.get::<_, Option<String>>("rss_feed_ids")?),
             created_at: row.get("created_at")?,
-            p0_count: row.get("p0_count")?,
+            focus_count: row.get("focus_count")?,
             item_count: row.get("item_count")?,
         })
     })?;
     rows.collect()
 }
 
-/// 读取某清单的全部条目
+/// 读取某清单绑定的 RSS 源 ID 列表
+pub fn get_rss_feed_ids(conn: &Connection, watchlist_id: i64) -> rusqlite::Result<Vec<i64>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT rss_feed_ids FROM watchlists WHERE id = ?1",
+            params![watchlist_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(parse_rss_ids(raw))
+}
+
+/// 更新某清单绑定的 RSS 源 ID 列表（保序去重）
+pub fn update_rss_feed_ids(
+    conn: &Connection,
+    watchlist_id: i64,
+    feed_ids: &[i64],
+) -> rusqlite::Result<Vec<i64>> {
+    let mut deduped: Vec<i64> = Vec::new();
+    for &id in feed_ids {
+        if id > 0 && !deduped.contains(&id) {
+            deduped.push(id);
+        }
+    }
+    let json = serde_json::to_string(&deduped).unwrap_or_else(|_| "[]".to_string());
+    conn.execute(
+        "UPDATE watchlists SET rss_feed_ids = ?1 WHERE id = ?2",
+        params![json, watchlist_id],
+    )?;
+    Ok(deduped)
+}
+
+/// 判断清单是否仍存在且处于 active 状态（供后台批处理每批开始前校验）
+pub fn is_watchlist_active(conn: &Connection, watchlist_id: i64) -> rusqlite::Result<bool> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM watchlists WHERE id = ?1",
+            params![watchlist_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(status.as_deref() == Some("active"))
+}
+
+/// 读取某清单的全部条目（重点关注优先，同关注度按创建顺序）
 pub fn get_items(conn: &Connection, watchlist_id: i64) -> rusqlite::Result<Vec<WatchlistItemRow>> {
     let sql = format!(
-        "SELECT {ITEM_COLUMNS} FROM watchlist_items WHERE watchlist_id = ?1 ORDER BY id ASC"
+        "SELECT {ITEM_COLUMNS} FROM watchlist_items
+         WHERE watchlist_id = ?1
+         ORDER BY CASE WHEN priority IN ('focus', 'P0') THEN 0 ELSE 1 END, id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![watchlist_id], map_item)?;
@@ -113,12 +173,20 @@ pub fn create_with_items(
     name: &str,
     source_file: Option<&str>,
     description: Option<&str>,
+    rss_feed_ids: &[i64],
     items: &[ItemDraft],
 ) -> rusqlite::Result<i64> {
+    let mut deduped_rss: Vec<i64> = Vec::new();
+    for &id in rss_feed_ids {
+        if id > 0 && !deduped_rss.contains(&id) {
+            deduped_rss.push(id);
+        }
+    }
+    let rss_json = serde_json::to_string(&deduped_rss).unwrap_or_else(|_| "[]".to_string());
     let tx = conn.transaction()?;
     tx.execute(
-        "INSERT INTO watchlists (name, source_file, description, status) VALUES (?1, ?2, ?3, 'active')",
-        params![name, source_file, description],
+        "INSERT INTO watchlists (name, source_file, description, status, rss_feed_ids) VALUES (?1, ?2, ?3, 'active', ?4)",
+        params![name, source_file, description, rss_json],
     )?;
     let watchlist_id = tx.last_insert_rowid();
     for item in items {
@@ -133,11 +201,13 @@ fn insert_item_in_tx(
     watchlist_id: i64,
     item: &ItemDraft,
 ) -> rusqlite::Result<i64> {
+    let priority = normalize_priority(item.priority.as_deref().unwrap_or("normal"));
+    let recurring = if item.recurring.unwrap_or(true) { 1 } else { 0 };
     tx.execute(
         "INSERT INTO watchlist_items
-         (watchlist_id, name, category, level, organizer, notes, priority, triage_reason,
+         (watchlist_id, name, category, level, organizer, notes, priority, recurring, triage_reason,
           estimated_window, estimated_month, exact_start_at, exact_deadline, verified_url)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             watchlist_id,
             item.name,
@@ -145,7 +215,8 @@ fn insert_item_in_tx(
             item.level,
             item.organizer,
             item.notes,
-            item.priority.as_deref().unwrap_or("P1"),
+            priority,
+            recurring,
             item.triage_reason,
             item.estimated_window,
             item.estimated_month,
@@ -198,24 +269,29 @@ pub fn update_item(
     item_id: i64,
     name: Option<&str>,
     priority: Option<&str>,
+    recurring: Option<bool>,
     notes: Option<&str>,
     estimated_window: Option<&str>,
     verified_url: Option<&str>,
     triage_reason: Option<&str>,
 ) -> rusqlite::Result<()> {
+    let norm_priority = priority.map(normalize_priority);
+    let recurring_int = recurring.map(|v| if v { 1i64 } else { 0i64 });
     conn.execute(
         "UPDATE watchlist_items SET
             name = COALESCE(?1, name),
             priority = COALESCE(?2, priority),
-            notes = COALESCE(?3, notes),
-            estimated_window = COALESCE(?4, estimated_window),
-            verified_url = COALESCE(?5, verified_url),
-            triage_reason = COALESCE(?6, triage_reason),
+            recurring = COALESCE(?3, recurring),
+            notes = COALESCE(?4, notes),
+            estimated_window = COALESCE(?5, estimated_window),
+            verified_url = COALESCE(?6, verified_url),
+            triage_reason = COALESCE(?7, triage_reason),
             updated_at = datetime('now')
-         WHERE id = ?7",
+         WHERE id = ?8",
         params![
             name,
-            priority,
+            norm_priority,
+            recurring_int,
             notes,
             estimated_window,
             verified_url,
@@ -231,12 +307,13 @@ pub fn batch_update_priority(
     item_ids: &[i64],
     priority: &str,
 ) -> rusqlite::Result<usize> {
+    let norm = normalize_priority(priority);
     let tx = conn.unchecked_transaction()?;
     let mut count = 0;
     for id in item_ids {
         count += tx.execute(
             "UPDATE watchlist_items SET priority = ?1, updated_at = datetime('now') WHERE id = ?2",
-            params![priority, id],
+            params![norm, id],
         )?;
     }
     tx.commit()?;
@@ -259,17 +336,17 @@ pub fn get_item(conn: &Connection, item_id: i64) -> rusqlite::Result<Option<Watc
 
 // ---------- 1.3B 到期查询与核验写库 ----------
 
-/// 到期批量核验的排序：URGENT > APPROACHING > P0 UNLOCATED > P1 UNLOCATED > CONFIRMED > DORMANT
+/// 到期批量核验的排序：URGENT > APPROACHING > 重点关注 UNLOCATED > 普通 UNLOCATED > CONFIRMED > DORMANT
 const DUE_ORDER: &str = "CASE
         WHEN state = 'URGENT' THEN 0
         WHEN state = 'APPROACHING' THEN 1
-        WHEN state = 'UNLOCATED' AND priority = 'P0' THEN 2
+        WHEN state = 'UNLOCATED' AND priority IN ('focus', 'P0') THEN 2
         WHEN state = 'UNLOCATED' THEN 3
         WHEN state = 'CONFIRMED' THEN 4
         WHEN state = 'DORMANT' THEN 5
         ELSE 6 END";
 
-/// 取一批到期条目：P2 不排期、清单须 active、next_check_at 为空或已到期。
+/// 取一批到期条目：所有条目都参与追踪（重点关注优先）、清单须 active、next_check_at 为空或已到期。
 pub fn select_due_items(
     conn: &Connection,
     now: &str,
@@ -278,16 +355,36 @@ pub fn select_due_items(
 ) -> rusqlite::Result<Vec<WatchlistItemRow>> {
     let sql = format!(
         "SELECT {ITEM_COLUMNS} FROM watchlist_items i
-         WHERE i.priority != 'P2'
-           AND EXISTS (SELECT 1 FROM watchlists w WHERE w.id = i.watchlist_id AND w.status = 'active')
+         WHERE EXISTS (SELECT 1 FROM watchlists w WHERE w.id = i.watchlist_id AND w.status = 'active')
            AND (i.next_check_at IS NULL OR i.next_check_at <= ?1)
            AND (?3 IS NULL OR i.watchlist_id = ?3)
-         ORDER BY {DUE_ORDER}, i.next_check_at IS NOT NULL, i.next_check_at ASC, i.id ASC
+         ORDER BY {DUE_ORDER},
+                  CASE WHEN i.priority IN ('focus', 'P0') THEN 0 ELSE 1 END,
+                  i.next_check_at IS NOT NULL,
+                  i.next_check_at ASC,
+                  i.id ASC
          LIMIT ?2"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![now, limit as i64, watchlist_id], map_item)?;
     rows.collect()
+}
+
+/// 统计当前到期/待摸底条目总数（用于告知前端还剩多少项可继续摸底）
+pub fn count_due_items(
+    conn: &Connection,
+    now: &str,
+    watchlist_id: Option<i64>,
+) -> rusqlite::Result<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM watchlist_items i
+         WHERE EXISTS (SELECT 1 FROM watchlists w WHERE w.id = i.watchlist_id AND w.status = 'active')
+           AND (i.next_check_at IS NULL OR i.next_check_at <= ?1)
+           AND (?2 IS NULL OR i.watchlist_id = ?2)",
+        params![now, watchlist_id],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as usize)
 }
 
 /// 核验成功写库：非空覆盖、空值保留旧值。state / next_check_at / reminded_stage 由状态机给出。
@@ -395,7 +492,7 @@ pub fn rollover_item(
             estimated_month = COALESCE(?1, estimated_month),
             exact_start_at = NULL,
             exact_deadline = NULL,
-            latest_update = '已滚动至下一年度周期，等待新公告',
+            latest_update = '已滚动至下一周期，等待最新公告',
             state = ?2,
             next_check_at = ?3,
             reminded_stage = 0,
@@ -414,8 +511,7 @@ pub fn upcoming_deadlines(
 ) -> rusqlite::Result<Vec<WatchlistItemRow>> {
     let sql = format!(
         "SELECT {ITEM_COLUMNS} FROM watchlist_items i
-         WHERE i.priority != 'P2'
-           AND i.exact_deadline IS NOT NULL
+         WHERE i.exact_deadline IS NOT NULL
            AND i.exact_deadline >= ?1 AND i.exact_deadline <= ?2
            AND EXISTS (SELECT 1 FROM watchlists w WHERE w.id = i.watchlist_id AND w.status = 'active')
          ORDER BY i.exact_deadline ASC, i.id ASC"
@@ -425,12 +521,11 @@ pub fn upcoming_deadlines(
     rows.collect()
 }
 
-/// 读取所有非 P2、清单 active 的条目，供调度器做纯本地日历刷新
+/// 读取所有分级、清单 active 的条目，供调度器做纯本地日历刷新
 pub fn list_active_items(conn: &Connection) -> rusqlite::Result<Vec<WatchlistItemRow>> {
     let sql = format!(
         "SELECT {ITEM_COLUMNS} FROM watchlist_items i
-         WHERE i.priority != 'P2'
-           AND EXISTS (SELECT 1 FROM watchlists w WHERE w.id = i.watchlist_id AND w.status = 'active')
+         WHERE EXISTS (SELECT 1 FROM watchlists w WHERE w.id = i.watchlist_id AND w.status = 'active')
          ORDER BY i.id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -463,11 +558,12 @@ mod tests {
     fn draft(name: &str, priority: &str) -> ItemDraft {
         ItemDraft {
             name: name.to_string(),
-            category: Some("学科竞赛".to_string()),
-            level: Some("国家级".to_string()),
+            category: Some("学术会议".to_string()),
+            level: Some("顶会".to_string()),
             organizer: None,
             notes: None,
             priority: Some(priority.to_string()),
+            recurring: Some(true),
             triage_reason: Some("测试理由".to_string()),
             estimated_window: Some("每年3月".to_string()),
             estimated_month: Some(3),
@@ -482,13 +578,14 @@ mod tests {
         let mut conn = mem_db();
         let id = create_with_items(
             &mut conn,
-            "校级认定竞赛",
+            "年度重要节点",
             Some("名单.xlsx"),
             None,
+            &[1, 3, 1],
             &[
-                draft("蓝桥杯", "P0"),
-                draft("挑战杯", "P1"),
-                draft("某竞赛", "P0"),
+                draft("NeurIPS", "focus"),
+                draft("某行业峰会", "normal"),
+                draft("某关键发布", "P0"),
             ],
         )
         .unwrap();
@@ -496,18 +593,21 @@ mod tests {
         assert_eq!(lists.len(), 1);
         assert_eq!(lists[0].id, id);
         assert_eq!(lists[0].item_count, 3);
-        assert_eq!(lists[0].p0_count, 2);
+        assert_eq!(lists[0].focus_count, 2);
+        assert_eq!(lists[0].rss_feed_ids, vec![1, 3]);
         assert_eq!(lists[0].source_file.as_deref(), Some("名单.xlsx"));
     }
 
     #[test]
     fn items_crud_and_batch_priority() {
         let mut conn = mem_db();
-        let id = create_with_items(&mut conn, "清单", None, None, &[draft("A", "P1")]).unwrap();
+        let id =
+            create_with_items(&mut conn, "清单", None, None, &[], &[draft("A", "normal")]).unwrap();
         let items = get_items(&conn, id).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].state, "UNLOCATED");
-        assert_eq!(items[0].priority, "P1");
+        assert_eq!(items[0].priority, "normal");
+        assert!(items[0].recurring);
         assert_eq!(items[0].reminded_stage, 0);
 
         let item_id = items[0].id;
@@ -515,7 +615,8 @@ mod tests {
             &conn,
             item_id,
             Some("A改名"),
-            Some("P2"),
+            Some("focus"),
+            Some(false),
             Some("备注"),
             Some("每年5月"),
             Some("https://example.com"),
@@ -524,14 +625,15 @@ mod tests {
         .unwrap();
         let updated = get_item(&conn, item_id).unwrap().unwrap();
         assert_eq!(updated.name, "A改名");
-        assert_eq!(updated.priority, "P2");
+        assert_eq!(updated.priority, "focus");
+        assert!(!updated.recurring);
         assert_eq!(updated.verified_url.as_deref(), Some("https://example.com"));
 
-        batch_update_priority(&conn, &[item_id], "P0").unwrap();
-        assert_eq!(get_item(&conn, item_id).unwrap().unwrap().priority, "P0");
+        batch_update_priority(&conn, &[item_id], "normal").unwrap();
+        assert_eq!(get_item(&conn, item_id).unwrap().unwrap().priority, "normal");
 
         // 手动新增单条
-        add_item(&conn, id, &draft("B", "P2")).unwrap();
+        add_item(&conn, id, &draft("B", "focus")).unwrap();
         assert_eq!(get_items(&conn, id).unwrap().len(), 2);
 
         delete_item(&conn, item_id).unwrap();
@@ -546,7 +648,8 @@ mod tests {
             "清单",
             None,
             None,
-            &[draft("A", "P1"), draft("B", "P2")],
+            &[],
+            &[draft("A", "normal"), draft("B", "focus")],
         )
         .unwrap();
         delete_watchlist(&conn, id).unwrap();
@@ -559,7 +662,7 @@ mod tests {
     #[test]
     fn toggle_status_switches() {
         let mut conn = mem_db();
-        let id = create_with_items(&mut conn, "清单", None, None, &[]).unwrap();
+        let id = create_with_items(&mut conn, "清单", None, None, &[], &[]).unwrap();
         assert_eq!(toggle_status(&conn, id).unwrap(), "paused");
         assert_eq!(toggle_status(&conn, id).unwrap(), "active");
     }
@@ -572,15 +675,16 @@ mod tests {
             "主清单",
             None,
             None,
+            &[],
             &[
-                draft("U", "P1"),  // URGENT
-                draft("AP", "P0"), // APPROACHING
-                draft("U0", "P0"), // P0 UNLOCATED
-                draft("U1", "P1"), // P1 UNLOCATED
-                draft("C", "P0"),  // CONFIRMED
-                draft("D", "P1"),  // DORMANT
-                draft("X", "P2"),  // P2 永不排期
-                draft("F", "P0"),  // 未到期
+                draft("U", "normal"),  // URGENT
+                draft("AP", "focus"),  // APPROACHING
+                draft("U0", "focus"),  // 重点关注 UNLOCATED
+                draft("U1", "normal"), // 普通 UNLOCATED
+                draft("C", "focus"),   // CONFIRMED
+                draft("D", "normal"),  // DORMANT
+                draft("X", "normal"),  // 普通仍持续追踪
+                draft("F", "focus"),   // 未到期
             ],
         )
         .unwrap();
@@ -602,9 +706,10 @@ mod tests {
             params![list],
         )
         .unwrap();
-        // 另一个暂停清单里的 P0 也必须被过滤
+        // 另一个暂停清单里的条目也必须被过滤
         let paused =
-            create_with_items(&mut conn, "暂停清单", None, None, &[draft("P", "P0")]).unwrap();
+            create_with_items(&mut conn, "暂停清单", None, None, &[], &[draft("P", "focus")])
+                .unwrap();
         conn.execute(
             "UPDATE watchlists SET status = 'paused' WHERE id = ?1",
             params![paused],
@@ -614,12 +719,12 @@ mod tests {
         let now = "2026-11-24 10:00:00";
         let first = select_due_items(&conn, now, 5, None).unwrap();
         let names: Vec<&str> = first.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["U", "AP", "U0", "U1", "C"]);
+        assert_eq!(names, vec!["U", "AP", "U0", "U1", "X"]);
 
         let all = select_due_items(&conn, now, 20, None).unwrap();
         let all_names: Vec<&str> = all.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(all_names, vec!["U", "AP", "U0", "U1", "C", "D"]);
-        assert!(!all_names.contains(&"X"), "P2 不应排期");
+        assert_eq!(all_names, vec!["U", "AP", "U0", "U1", "X", "C", "D"]);
+        assert!(all_names.contains(&"X"), "普通条目也必须参与排期");
         assert!(!all_names.contains(&"F"), "未到期条目不应排期");
         assert!(!all_names.contains(&"P"), "暂停清单条目不应排期");
 
@@ -631,12 +736,13 @@ mod tests {
     #[test]
     fn rollover_item_resets_cycle_fields() {
         let mut conn = mem_db();
-        let list = create_with_items(&mut conn, "清单", None, None, &[draft("A", "P1")]).unwrap();
+        let list =
+            create_with_items(&mut conn, "清单", None, None, &[], &[draft("A", "normal")]).unwrap();
         let id = get_items(&conn, list).unwrap()[0].id;
         conn.execute(
             "UPDATE watchlist_items SET
                 exact_start_at = '2026-03-01', exact_deadline = '2026-03-15',
-                reminded_stage = 7, latest_update = '2026 年报名已截止'
+                reminded_stage = 7, latest_update = '2026 年已截止'
              WHERE id = ?1",
             params![id],
         )
@@ -652,14 +758,15 @@ mod tests {
         assert_eq!(item.next_check_at.as_deref(), Some("2027-02-01 00:00:00"));
         assert_eq!(
             item.latest_update.as_deref(),
-            Some("已滚动至下一年度周期，等待新公告")
+            Some("已滚动至下一周期，等待最新公告")
         );
     }
 
     #[test]
     fn rollover_item_fills_month_from_hint() {
         let mut conn = mem_db();
-        let list = create_with_items(&mut conn, "清单", None, None, &[draft("A", "P1")]).unwrap();
+        let list =
+            create_with_items(&mut conn, "清单", None, None, &[], &[draft("A", "normal")]).unwrap();
         let id = get_items(&conn, list).unwrap()[0].id;
         conn.execute(
             "UPDATE watchlist_items SET estimated_month = NULL WHERE id = ?1",
@@ -675,19 +782,20 @@ mod tests {
     }
 
     #[test]
-    fn upcoming_deadlines_filters_window_and_p2() {
+    fn upcoming_deadlines_includes_both_focus_and_normal() {
         let mut conn = mem_db();
         let list = create_with_items(
             &mut conn,
             "清单",
             None,
             None,
+            &[],
             &[
-                draft("近", "P0"),
-                draft("中", "P0"),
-                draft("远", "P0"),
-                draft("过", "P0"),
-                draft("P2", "P2"),
+                draft("近", "focus"),
+                draft("中", "focus"),
+                draft("远", "focus"),
+                draft("过", "focus"),
+                draft("普通", "normal"),
             ],
         )
         .unwrap();
@@ -696,7 +804,7 @@ mod tests {
             ("中", "2026-12-04"),
             ("远", "2026-12-20"),
             ("过", "2026-11-01"),
-            ("P2", "2026-11-27"),
+            ("普通", "2026-11-27"),
         ] {
             conn.execute(
                 "UPDATE watchlist_items SET exact_deadline = ?1 WHERE watchlist_id = ?2 AND name = ?3",
@@ -707,6 +815,6 @@ mod tests {
 
         let rows = upcoming_deadlines(&conn, "2026-11-24", "2026-12-08").unwrap();
         let names: Vec<&str> = rows.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["近", "中"]);
+        assert_eq!(names, vec!["近", "普通", "中"]);
     }
 }

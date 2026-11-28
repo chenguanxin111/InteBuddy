@@ -1,12 +1,58 @@
-// 后台调度：每 30 秒检查到期任务，执行后重算下次时间并合并通知
+// 后台调度：网络连通优先于任务触发时间；到期任务在联网后立即执行并重算下次时间
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rusqlite::{Connection, params};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::AppState;
+
+/// 并发探测的中国大陆 + 全球轻量连通性端点（任意一路收到 HTTP 响应即判定网络已畅通）
+const NETWORK_PROBE_ENDPOINTS: &[(&str, bool)] = &[
+    // (url, use_head)
+    ("http://connect.rom.miui.com/generate_204", false),
+    ("https://www.baidu.com/favicon.ico", true),
+    ("https://www.cloudflare.com/cdn-cgi/trace", true),
+];
+
+fn probe_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(4))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("InteBuddy/0.1 (connectivity-check)")
+            .build()
+            .expect("构建网络连通性探测客户端失败")
+    })
+}
+
+/// 轻量网络连通性检查：并发探测多路国内外端点，任意一路连通即立即返回 true。
+/// 仅在有到期任务或到期时刻表条目时调用，空闲周期零网络开销。
+pub async fn is_network_online() -> bool {
+    let client = probe_client().clone();
+    let mut join_set = tokio::task::JoinSet::new();
+    for &(url, use_head) in NETWORK_PROBE_ENDPOINTS {
+        let client = client.clone();
+        join_set.spawn(async move {
+            let req = if use_head {
+                client.head(url)
+            } else {
+                client.get(url)
+            };
+            req.send().await.is_ok()
+        });
+    }
+    while let Some(joined) = join_set.join_next().await {
+        if matches!(joined, Ok(true)) {
+            join_set.abort_all();
+            return true;
+        }
+    }
+    false
+}
 
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move { run(app).await });
@@ -20,14 +66,16 @@ async fn run(app: AppHandle) {
         }
     }
 
-    let mut ticker = tokio::time::interval(Duration::from_secs(30));
+    let mut offline_waiting = false;
     loop {
-        ticker.tick().await;
-        tick(&app).await;
+        tick(&app, &mut offline_waiting).await;
+        // 有到期任务在等网时缩短轮询间隔至 10 秒，连上网后尽快补跑；常态每 30 秒检查一次
+        let wait_secs = if offline_waiting { 10 } else { 30 };
+        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
     }
 }
 
-async fn tick(app: &AppHandle) {
+async fn tick(app: &AppHandle, offline_waiting: &mut bool) {
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
     let (ids, cfg, scheduler) = {
@@ -42,14 +90,39 @@ async fn tick(app: &AppHandle) {
     };
 
     if ids.is_empty() {
+        *offline_waiting = false;
         return;
+    }
+
+    // 网络畅通优先级高于任务触发时间：离线时不消耗触发计划、不推进 next_run_at，待联网后立即补跑
+    if !is_network_online().await {
+        if !*offline_waiting {
+            crate::logging::info(&format!(
+                "检测到 {} 个到期监控任务，当前网络未连通，将等待网络畅通后再自动执行",
+                ids.len()
+            ));
+            *offline_waiting = true;
+        }
+        return;
+    }
+    if *offline_waiting {
+        crate::logging::info(&format!(
+            "网络已连通，开始补执行 {} 个待触发的监控任务",
+            ids.len()
+        ));
+        *offline_waiting = false;
     }
 
     let db: Arc<std::sync::Mutex<Connection>> = app.state::<AppState>().db.clone();
     let mut ready = 0usize;
     let mut last_brief: Option<i64> = None;
 
-    for id in ids {
+    for (index, id) in ids.into_iter().enumerate() {
+        if index > 0 && !is_network_online().await {
+            crate::logging::info("监控任务批执行期间检测到网络断开，剩余任务保留计划等待恢复联网");
+            *offline_waiting = true;
+            break;
+        }
         if crate::runner::is_task_running(id) {
             crate::logging::info(&format!("任务 #{id} 正在执行中，跳过本轮重复触发"));
             continue;
@@ -64,7 +137,17 @@ async fn tick(app: &AppHandle) {
                 crate::logging::info(&format!("任务 #{id} 正在执行中，跳过本轮重复触发"));
                 continue;
             }
-            Err(e) => crate::logging::warn(&format!("定时任务 #{id} 执行失败: {e}")),
+            Err(e) => {
+                crate::logging::warn(&format!("定时任务 #{id} 执行失败: {e}"));
+                // 若失败时网络已断，不推进 next_run_at，等恢复联网后再补执行
+                if e != crate::runner::TASK_CANCELLED_MSG && !is_network_online().await {
+                    crate::logging::info(&format!(
+                        "任务 #{id} 执行期间网络中断，保留触发计划待联网后重试"
+                    ));
+                    *offline_waiting = true;
+                    break;
+                }
+            }
         }
 
         if let Ok(conn) = db.lock() {
@@ -130,21 +213,46 @@ pub(crate) fn notify(app: &AppHandle, count: usize, brief_id: Option<i64>) {
     }
 }
 
+/// 单任务执行完成通知（用于手动执行完成后弹窗提醒，点击直达对应简报）
+pub(crate) fn notify_single(app: &AppHandle, task_name: &str, included: usize, brief_id: i64) {
+    use tauri_plugin_notification::NotificationExt;
+
+    let body = if included > 0 {
+        format!("「{task_name}」简报已生成（入选 {included} 条），点击查看")
+    } else {
+        format!("「{task_name}」执行完成，本期暂无新增入选内容")
+    };
+
+    let builder = app
+        .notification()
+        .builder()
+        .title("InteBuddy")
+        .body(body)
+        .extra("briefId", brief_id);
+
+    if let Err(e) = builder.show() {
+        crate::logging::warn(&format!("单任务完成通知发送失败: {e}"));
+    } else {
+        crate::logging::info(&format!("已发送单任务完成通知（简报 #{brief_id}）"));
+    }
+}
+
 // ---------- 1.3B 追踪清单调度：900 秒独立 tick ----------
 
-/// 启动追踪清单调度：先等 60 秒避开冷启动，再按 15 分钟运行
+/// 启动追踪清单调度：先等 60 秒避开冷启动，常态每 15 分钟运行；离线待核验时 30 秒重试探测
 pub fn spawn_watchlist(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
-        let mut ticker = tokio::time::interval(Duration::from_secs(900));
+        let mut offline_waiting = false;
         loop {
-            ticker.tick().await;
-            watchlist_tick(&app).await;
+            watchlist_tick(&app, &mut offline_waiting).await;
+            let wait_secs = if offline_waiting { 30 } else { 900 };
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
         }
     });
 }
 
-async fn watchlist_tick(app: &AppHandle) {
+async fn watchlist_tick(app: &AppHandle, offline_waiting: &mut bool) {
     use crate::watchlist::{self, probe};
 
     let (db, lock) = {
@@ -162,25 +270,68 @@ async fn watchlist_tick(app: &AppHandle) {
         return;
     };
 
-    let (cfg, configs, items) = {
+    let (cfg, configs, items, bound_rss_map) = {
         let Ok(conn) = db.lock() else { return };
         let cfg = crate::settings::load_llm(&conn);
         let configs = crate::providers::load_configs(&conn);
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let items = watchlist::store::select_due_items(&conn, &now, 5, None).unwrap_or_default();
-        (cfg, configs, items)
+        let mut bound_rss_map: std::collections::HashMap<i64, Vec<crate::providers::rss::RssFeed>> =
+            std::collections::HashMap::new();
+        for item in &items {
+            bound_rss_map
+                .entry(item.watchlist_id)
+                .or_insert_with(|| watchlist::bound_rss_feeds_for_watchlist(&conn, item.watchlist_id));
+        }
+        (cfg, configs, items, bound_rss_map)
     };
 
+    let has_any_bound_rss = bound_rss_map.values().any(|feeds| !feeds.is_empty());
     if items.is_empty() {
+        *offline_waiting = false;
         crate::logging::info("追踪清单本轮无到期条目");
     } else if cfg.api_key.trim().is_empty() {
+        *offline_waiting = false;
         crate::logging::warn("未配置大模型 API Key，跳过追踪清单自动核验");
-    } else if probe::available_search_sources(&configs).is_empty() {
+    } else if probe::available_search_sources(&configs, has_any_bound_rss).is_empty() {
+        *offline_waiting = false;
         // 没配置联网搜索源时只记一条警告，不逐条刷屏
         crate::logging::warn("未启用可用联网搜索源，跳过追踪清单自动核验");
+    } else if !is_network_online().await {
+        // 离线时不执行核验也不触发 6 小时失败退避，待网络连通后尽快补核验
+        if !*offline_waiting {
+            crate::logging::info(&format!(
+                "时刻表有 {} 项待核验，当前网络未连通，将等待网络畅通后再自动核验",
+                items.len()
+            ));
+            *offline_waiting = true;
+        }
     } else {
+        if *offline_waiting {
+            crate::logging::info(&format!(
+                "网络已连通，开始补核验 {} 项到期时刻表条目",
+                items.len()
+            ));
+            *offline_waiting = false;
+        }
+        // 批内按清单一次性预拉绑定 RSS 源，5 条共享缓存避免重复抓取
+        let mut rss_pools: std::collections::HashMap<i64, Vec<crate::items::NewItem>> =
+            std::collections::HashMap::new();
+        if configs.get("rss").map(|c| c.enabled).unwrap_or(false) {
+            for (wl_id, feeds) in &bound_rss_map {
+                if !feeds.is_empty() {
+                    rss_pools.insert(*wl_id, watchlist::prefetch_rss_pool(feeds).await);
+                }
+            }
+        }
         let total = items.len();
         for (index, item) in items.into_iter().enumerate() {
+            if index > 0 && !is_network_online().await {
+                crate::logging::info("时刻表核验期间网络断开，暂停本批等待恢复联网");
+                *offline_waiting = true;
+                break;
+            }
+            let rss_pool = rss_pools.get(&item.watchlist_id).map(|v| v.as_slice());
             emit_watchlist_progress(
                 app,
                 item.watchlist_id,
@@ -191,7 +342,15 @@ async fn watchlist_tick(app: &AppHandle) {
                 "正在核验",
                 false,
             );
-            match watchlist::probe_and_persist(&db, &cfg, &configs, item.clone()).await {
+            match watchlist::probe_and_persist_with_rss_pool(
+                &db,
+                &cfg,
+                &configs,
+                item.clone(),
+                rss_pool,
+            )
+            .await
+            {
                 Ok(outcome) => {
                     crate::logging::info(&format!("追踪核验 #{} 完成: {}", item.id, outcome.state));
                     emit_watchlist_progress(
@@ -207,6 +366,14 @@ async fn watchlist_tick(app: &AppHandle) {
                 }
                 Err(e) => {
                     crate::logging::warn(&format!("追踪核验 #{} 失败: {e}", item.id));
+                    if !is_network_online().await {
+                        crate::logging::info(&format!(
+                            "追踪核验 #{} 期间网络中断，不触发退避，待联网后重试",
+                            item.id
+                        ));
+                        *offline_waiting = true;
+                        break;
+                    }
                     watchlist::backoff_failed(&db, item.id);
                     emit_watchlist_progress(
                         app,
@@ -245,9 +412,6 @@ fn remind_watchlist(
     };
 
     for item in items {
-        if item.priority == "P2" {
-            continue;
-        }
         let Some(deadline) = state_machine::parse_date(item.exact_deadline.as_deref()) else {
             continue;
         };
@@ -279,21 +443,21 @@ fn notify_watchlist_deadline(
         return;
     }
     let body = if days == 0 {
-        format!("「{}」今天报名截止，请立即处理", item.name)
+        format!("「{}」今天到期/截止，请立即处理", item.name)
     } else {
-        format!("「{}」距报名截止还有 {} 天，请尽快处理", item.name, days)
+        format!("「{}」距目标截止日还有 {} 天，请尽快处理", item.name, days)
     };
     let builder = app
         .notification()
         .builder()
-        .title("InteBuddy · 赛事提醒")
+        .title("InteBuddy · 时刻表提醒")
         .body(body)
         .extra("watchlistId", item.watchlist_id)
         .extra("itemId", item.id);
     if let Err(e) = builder.show() {
-        crate::logging::warn(&format!("赛事提醒发送失败: {e}"));
+        crate::logging::warn(&format!("时刻表提醒发送失败: {e}"));
     } else {
-        crate::logging::info(&format!("已发送赛事提醒 #{}", item.id));
+        crate::logging::info(&format!("已发送时刻表提醒 #{}", item.id));
     }
 }
 

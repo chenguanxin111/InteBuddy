@@ -9,30 +9,64 @@ pub const CHUNK_THRESHOLD: usize = 30;
 /// 每批行数
 pub const CHUNK_SIZE: usize = 25;
 
-const EXTRACT_SYSTEM: &str = r#"你是赛事清单结构化助手。输入是一段赛事名单文本（可能带表头）与用户个人背景。
+const EXTRACT_SYSTEM: &str = r#"你是通用时刻表与重要事件节点结构化助手。输入是一段事件/日程/节点名单文本（可能带表头，场景不限，如学术会议、产品发布、财报披露、行业大会、考试或竞赛报名、政策/项目申报、游戏影视发售、演出赛事等）与用户个人背景。
 只输出 JSON：
-{"items":[{"name":"竞赛名称","category":"类别","level":"级别","organizer":"主办方","estimatedWindow":"每年3-4月","estimatedMonth":3,"notes":"备注","priority":"P0","triageReason":"一句中文分级理由"}]}
+{"items":[{"name":"事件名称","category":"事件类型","level":"级别或标签（可选）","organizer":"主办方或发布方","estimatedWindow":"每年3-4月或2026年Q3","estimatedMonth":3,"notes":"备注","priority":"focus","recurring":true,"triageReason":"一句中文关注理由"}]}
 
 规则：
-1. 每一行有效赛事抽取一项，忽略空行与纯表头行；name 必填，其余可空字符串/null。
-2. estimatedMonth 为 1-12 整数或 null；estimatedWindow 为往年大致时间窗文字或 null。
-3. priority 严格按个人背景判断：P0=高度匹配（重点盯防）、P1=一般相关、P2=基本不匹配（暂不关注）。
-4. triageReason 用一句简短中文说明为何给这个分级，须结合个人背景。
-5. 严禁编造输入中不存在的赛事；只输出 JSON，不要解释或代码块标记。"#;
+1. 每一行有效事件抽取一项，忽略空行与纯表头行；name 必填，其余可空字符串/null。
+2. estimatedMonth 为 1-12 整数或 null；estimatedWindow 为大致时间窗文字或 null。
+3. priority 采用二元关注模型（所有条目都会一视同仁持续追踪，仅巡检频次和排序不同）：
+   - "focus"：与用户背景高度契合、或影响重大的「重点关注」事件（一般占 20%-40%，也可按用户明确要求标注）
+   - "normal"：常规「普通追踪」事件
+4. recurring 为布尔值：按年/定期循环举办的事件（如年度大会、年度财报季、年度考试/竞赛）为 true；单次事件（如某型号单次发布会、某款游戏发售、某次临时申报）为 false；无法判断时默认 true。
+5. triageReason 用一句简短中文说明为何标为重点关注或普通追踪。
+6. 严禁编造输入中不存在的事件；只输出 JSON，不要解释或代码块标记。"#;
 
-const REFINE_SYSTEM: &str = r#"你在帮用户微调一份赛事追踪清单草稿。输入包含：用户画像、上传文件时的背景说明、最近几轮对话历史、当前条目的精简信息（索引、名称、类别、级别、主办方、预计窗口、备注、当前分级、理由）与用户最新一句话。
-你要结合画像和历史准确理解指代（如"刚才提到的那两个"）与条件（如"国家级赛事""上半年报名的"）。
+const REFINE_SYSTEM: &str = r#"你在帮用户微调一份通用时刻表追踪清单草稿。输入包含：用户画像、上传文件时的背景说明、最近几轮对话历史、当前条目的精简信息（索引、名称、类型、级别、主办方、预计窗口、备注、当前关注度、理由）与用户最新一句话。
+你要结合画像和历史准确理解指代（如"刚才提到的那两个"）与条件（如"国际顶会""上半年截止的"）。
 只输出 JSON：
-{"reply":"一句中文回复，自然说明改了什么","updates":[{"index":0,"priority":"P0","triageReason":"新理由","notes":"可选新备注","estimatedWindow":"可选新窗口"}],"removeIndices":[2]}
+{"reply":"一句中文回复，自然说明改了什么","updates":[{"index":0,"priority":"focus","triageReason":"新理由","notes":"可选新备注","estimatedWindow":"可选新窗口"}],"removeIndices":[2]}
 
 规则：
-1. 若用户只是提问/探讨（如"为什么把蓝桥杯标成P1""结合我的专业为什么这个是P1"），reply 正常回答，updates 与 removeIndices 必须为空数组。
-2. 若用户要求调整分级、备注、时间窗或删除条目，updates 只列需要改动的条目索引及要改的字段（不需要改的字段省略）；removeIndices 只列要删除的索引。绝对不要输出所有条目。
-3. index 必须来自输入条目，禁止编造；priority 只能是 P0/P1/P2；notes 与 estimatedWindow 可选。
-4. reply 里用一句话说明本次改动（如"已把国家级赛事提到 P0，移除 1 项"），纯探讨时正常作答即可。
+1. 若用户只是提问/探讨（如"为什么把这个标成重点关注"），reply 正常回答，updates 与 removeIndices 必须为空数组。
+2. 若用户要求调整重点关注状态、备注、时间窗或删除条目，updates 只列需要改动的条目索引及要改的字段（不需要改的字段省略）；removeIndices 只列要删除的索引。绝对不要输出所有条目。
+3. index 必须来自输入条目，禁止编造；priority 只能是 "focus"（重点关注）或 "normal"（普通追踪）；notes 与 estimatedWindow 可选。
+4. reply 里用一句话说明本次改动（如"已将 3 项设为重点关注，移除 1 项"），纯探讨时正常作答即可。
 5. 只输出 JSON，不要解释或代码块标记。"#;
 
-/// 严格校验模型返回的补丁：过滤越界 index、非法分级（忽略整条），可选字段仅在合法时保留。
+const RSS_SELECT_SYSTEM: &str = r#"你是时刻表清单情报源规划助手。给定一份新建时刻表清单的名称、背景与样本事件列表，以及用户当前已启用的 RSS 订阅源目录（含 id、name、tags）。
+请判断哪些 RSS 订阅源会发布该清单事件的最新公告、发售/发布消息或日程变动。
+只输出 JSON：
+{"feedIds":[1,5],"reason":"一句中文说明为何选这些源（或为何不选）"}
+
+规则：
+1. 只从输入提供的 availableFeeds 中挑选确实相关的 id，最多选 6 个；严禁编造不存在的 id。
+2. 宁缺毋滥：若清单属于小众/高校/内部/定向申报类，现有 RSS 目录里没有匹配领域的源，必须返回 {"feedIds":[]}，不要强行凑无关分类（如把娱乐/体育源绑给学术/科技清单）。
+3. 只输出 JSON，不要解释或代码块标记。"#;
+
+/// 校验并解析优先级字符串：仅接受 focus/normal 及历史兼容的 P0/P1/P2/重点/普通，其余视为非法
+fn parse_valid_priority(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("focus")
+        || trimmed.eq_ignore_ascii_case("p0")
+        || trimmed == "重点"
+        || trimmed == "重点关注"
+    {
+        Some("focus".to_string())
+    } else if trimmed.eq_ignore_ascii_case("normal")
+        || trimmed.eq_ignore_ascii_case("p1")
+        || trimmed.eq_ignore_ascii_case("p2")
+        || trimmed == "普通"
+        || trimmed == "普通追踪"
+    {
+        Some("normal".to_string())
+    } else {
+        None
+    }
+}
+
+/// 严格校验模型返回的补丁：过滤越界 index、非法关注度（忽略整条），可选字段仅在合法时保留。
 /// 供单测与 refine_watchlist_draft 调用，确保脏数据不污染前端状态。
 pub fn validate_refine_result(raw: RefineResult, item_count: usize) -> RefineResult {
     let mut updates: Vec<DraftUpdate> = Vec::new();
@@ -45,19 +79,18 @@ pub fn validate_refine_result(raw: RefineResult, item_count: usize) -> RefineRes
             ));
             continue;
         }
-        // 分级可选：填了就必须是合法值，非法则整条忽略；不填表示只改备注/窗口/理由
+        // 关注度可选：填了就必须是合法值，非法则整条忽略；不填表示只改其它字段
         let priority = match u.priority {
-            Some(p) => {
-                let p = p.trim().to_uppercase();
-                if !matches!(p.as_str(), "P0" | "P1" | "P2") {
+            Some(p) => match parse_valid_priority(&p) {
+                Some(norm) => Some(norm),
+                None => {
                     crate::logging::warn(&format!(
-                        "微调补丁 index {} 分级非法「{p}」，已忽略该条",
+                        "微调补丁 index {} 关注度非法「{p}」，已忽略该条",
                         u.index
                     ));
                     continue;
                 }
-                Some(p)
-            }
+            },
             None => None,
         };
         if !used.insert(u.index) {
@@ -141,7 +174,12 @@ pub fn parse_extract_json(content: &str) -> Vec<PreviewItem> {
             if name.is_empty() {
                 return None;
             }
-            let priority = normalize_priority(&as_string(v.get("priority")));
+            let priority = super::state_machine::normalize_priority(&as_string(v.get("priority")))
+                .to_string();
+            let recurring = v
+                .get("recurring")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(true);
             let month = v
                 .get("estimatedMonth")
                 .and_then(|m| m.as_i64())
@@ -161,6 +199,7 @@ pub fn parse_extract_json(content: &str) -> Vec<PreviewItem> {
                 estimated_window: optional_string(v.get("estimatedWindow")),
                 estimated_month: month,
                 priority,
+                recurring,
                 triage_reason: optional_string(v.get("triageReason")),
             })
         })
@@ -238,12 +277,73 @@ fn optional_string(v: Option<&Value>) -> Option<String> {
     }
 }
 
-fn normalize_priority(s: &str) -> String {
-    match s.trim().to_uppercase().as_str() {
-        "P0" => "P0".to_string(),
-        "P2" => "P2".to_string(),
-        _ => "P1".to_string(),
+/// 创建时刻表清单时，由 Agent 根据清单名称、样本条目与用户已启用的 RSS 目录，自动挑选最相关的 RSS 源 ID。
+/// 任何异常或无匹配源时安全回退空列表，绝不阻塞清单创建。
+pub async fn select_rss_feeds_for_watchlist(
+    cfg: &crate::settings::LlmConfig,
+    watchlist_name: &str,
+    background: &str,
+    items: &[PreviewItem],
+    available_feeds: &[crate::providers::rss::RssFeed],
+) -> Vec<i64> {
+    if available_feeds.is_empty() || items.is_empty() || cfg.api_key.trim().is_empty() {
+        return Vec::new();
     }
+    let valid_ids: std::collections::HashSet<i64> = available_feeds.iter().map(|f| f.id).collect();
+    let sample_items: Vec<Value> = items
+        .iter()
+        .take(15)
+        .map(|it| {
+            serde_json::json!({
+                "name": it.name,
+                "category": it.category,
+                "organizer": it.organizer,
+            })
+        })
+        .collect();
+    let feed_catalog: Vec<Value> = available_feeds
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "id": f.id,
+                "name": f.name,
+                "tags": f.tags,
+            })
+        })
+        .collect();
+    let user = serde_json::json!({
+        "watchlistName": watchlist_name,
+        "background": background,
+        "sampleItems": sample_items,
+        "availableFeeds": feed_catalog,
+    })
+    .to_string();
+
+    let Ok(content) = crate::llm::json_completion(cfg, RSS_SELECT_SYSTEM, &user).await else {
+        return Vec::new();
+    };
+    let text = strip_fences(&content);
+    let value: Value = serde_json::from_str(text)
+        .or_else(|_| match (text.find('{'), text.rfind('}')) {
+            (Some(s), Some(e)) if e > s => serde_json::from_str(&text[s..=e]),
+            _ => Ok(Value::Null),
+        })
+        .unwrap_or(Value::Null);
+
+    let mut picked: Vec<i64> = Vec::new();
+    if let Some(arr) = value.get("feedIds").and_then(|v| v.as_array()) {
+        for raw in arr {
+            if let Some(id) = raw.as_i64() {
+                if valid_ids.contains(&id) && !picked.contains(&id) {
+                    picked.push(id);
+                    if picked.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    picked
 }
 
 // ---------- 分块 ----------
@@ -372,7 +472,7 @@ pub async fn extract_async(
     }
     if ok == 0 {
         return Err(format!(
-            "全部 {failed} 个批次均抽取失败，未得到任何赛事条目；请检查模型配置或换一份清单再试"
+            "全部 {failed} 个批次均抽取失败，未得到任何事件条目；请检查模型配置或换一份清单再试"
         ));
     }
     Ok((all, ok, failed))
@@ -471,11 +571,11 @@ mod tests {
 ```"#;
         let items = parse_extract_json(raw);
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].priority, "P0");
+        assert_eq!(items[0].priority, "focus");
         assert_eq!(items[0].estimated_month, Some(3));
         assert_eq!(items[1].name, "挑战杯");
         assert_eq!(items[1].estimated_month, None);
-        assert_eq!(items[1].priority, "P1");
+        assert_eq!(items[1].priority, "normal");
     }
 
     #[test]
@@ -572,9 +672,9 @@ mod tests {
         let v = validate_refine_result(raw, 3);
         assert_eq!(v.updates.len(), 2);
         assert_eq!(v.updates[0].index, 0);
-        assert_eq!(v.updates[0].priority.as_deref(), Some("P0"));
+        assert_eq!(v.updates[0].priority.as_deref(), Some("focus"));
         assert_eq!(v.updates[1].index, 2);
-        assert_eq!(v.updates[1].priority.as_deref(), Some("P1"));
+        assert_eq!(v.updates[1].priority.as_deref(), Some("normal"));
         assert_eq!(v.updates[1].notes.as_deref(), Some("备注"));
         assert!(v.updates[1].triage_reason.is_none());
         assert_eq!(v.remove_indices, vec![1]);

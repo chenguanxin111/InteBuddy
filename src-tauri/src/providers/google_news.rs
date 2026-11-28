@@ -34,7 +34,9 @@ const RESOLVE_TIMEOUT_SECS: u64 = 8;
 const RESOLVE_CONNECT_TIMEOUT_SECS: u64 = 5;
 const BATCHEXECUTE_URL: &str = "https://news.google.com/_/DotsSplashUi/data/batchexecute";
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) InteBuddy/0.1 Safari/537.36";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// 绕过欧盟/代理节点可能触发的 Google Consent 拦截页
+const GOOGLE_CONSENT_COOKIE: &str = "SOCS=CAESHAgBEhJnd3NfMjAyNDA4MTUtMF9SQzEaAmVuIAEaBgiA_LyaBg";
 
 enum GoogleNewsError {
     Retryable(String),
@@ -382,40 +384,77 @@ async fn resolve_google_news_online(source_url: &str, article_id: &str) -> Resul
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(RESOLVE_CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(RESOLVE_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::limited(3))
+        .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .map_err(|e| format!("创建 Google 新闻解析客户端失败: {e}"))?;
 
-    let page_url = params_page_url(source_url, article_id)?;
-    let page = client
-        .get(page_url)
-        .header(
-            reqwest::header::ACCEPT,
-            "text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.5",
-        )
-        .send()
-        .await
-        .map_err(|e| format!("请求 Google 新闻文章页失败: {e}"))?;
-    if !page.status().is_success() {
-        return Err(format!(
-            "Google 新闻文章页返回 HTTP {}",
-            page.status().as_u16()
-        ));
+    // 先试 /articles/（Web 标准页），再回退 /rss/articles/，避免部分节点 /rss/articles/ 不输出签名属性
+    let candidate_pages = [
+        params_page_url(source_url, article_id, "https://news.google.com/articles/")?,
+        params_page_url(source_url, article_id, "https://news.google.com/rss/articles/")?,
+    ];
+
+    let mut sig_pair: Option<(String, String)> = None;
+    let mut last_err = String::new();
+    for page_url in candidate_pages {
+        let page = match client
+            .get(&page_url)
+            .header(
+                reqwest::header::ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+            .header(reqwest::header::COOKIE, GOOGLE_CONSENT_COOKIE)
+            .send()
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                last_err = format!("请求 Google 新闻文章页失败: {e}");
+                continue;
+            }
+        };
+
+        // 如果 Google 直接 HTTP 302 跳转到了原媒体站，直接返回最终 URL
+        let final_url = page.url().to_string();
+        if let Some(host) = page.url().host_str() {
+            if !host.to_ascii_lowercase().ends_with("google.com") {
+                return Ok(final_url);
+            }
+        }
+
+        if !page.status().is_success() {
+            last_err = format!("Google 新闻文章页返回 HTTP {}", page.status().as_u16());
+            continue;
+        }
+
+        let html = match page.text().await {
+            Ok(text) => text,
+            Err(e) => {
+                last_err = format!("读取 Google 新闻文章页失败: {e}");
+                continue;
+            }
+        };
+
+        if let (Some(ts), Some(sg)) = (
+            extract_attr(&html, "data-n-a-ts"),
+            extract_attr(&html, "data-n-a-sg"),
+        ) {
+            sig_pair = Some((ts, sg));
+            break;
+        }
+        last_err = "Google 新闻文章页缺少 data-n-a-ts / data-n-a-sg".to_string();
     }
 
-    let html = page
-        .text()
-        .await
-        .map_err(|e| format!("读取 Google 新闻文章页失败: {e}"))?;
-    let timestamp = extract_attr(&html, "data-n-a-ts")
-        .ok_or_else(|| "Google 新闻文章页缺少 data-n-a-ts".to_string())?;
-    let signature = extract_attr(&html, "data-n-a-sg")
-        .ok_or_else(|| "Google 新闻文章页缺少 data-n-a-sg".to_string())?;
+    let (timestamp, signature) = sig_pair.ok_or(last_err)?;
     let payload = build_resolve_payload(article_id, &timestamp, &signature)?;
 
     let response = client
         .post(BATCHEXECUTE_URL)
         .header(reqwest::header::REFERER, "https://news.google.com/")
+        .header(reqwest::header::ORIGIN, "https://news.google.com")
+        .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+        .header(reqwest::header::COOKIE, GOOGLE_CONSENT_COOKIE)
         .form(&[("f.req", payload)])
         .send()
         .await
@@ -435,9 +474,9 @@ async fn resolve_google_news_online(source_url: &str, article_id: &str) -> Resul
         .ok_or_else(|| "Google 新闻解析结果中没有真实链接".to_string())
 }
 
-fn params_page_url(source_url: &str, article_id: &str) -> Result<String, String> {
+fn params_page_url(source_url: &str, article_id: &str, base: &str) -> Result<String, String> {
     let (hl, gl, ceid) = locale_from_source(source_url);
-    let mut url = reqwest::Url::parse("https://news.google.com/rss/articles/")
+    let mut url = reqwest::Url::parse(base)
         .map_err(|e| format!("构造 Google 新闻文章页 URL 失败: {e}"))?;
     url.path_segments_mut()
         .map_err(|_| "构造 Google 新闻文章页 URL 失败".to_string())?
@@ -528,9 +567,31 @@ fn parse_batchexecute_response(text: &str) -> Option<String> {
         Some(index) => &text[index + 4..],
         None => text,
     };
-    let body = body.trim_start();
-    let rows: serde_json::Value = serde_json::from_str(body).ok()?;
 
+    // Google batchexecute 真实响应是带字节长度前缀的多行分段 JSON 帧：
+    //   1234
+    //   [["wrb.fr","Fbv4je","[\"garturlres\",\"https://...\",1]",...]]
+    //   54
+    //   [["di",31]]
+    // 逐行尝试解析每帧 JSON；同时保留整段 JSON 兼容。
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('[') {
+            continue;
+        }
+        if let Ok(rows) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(url) = extract_url_from_batch_rows(&rows) {
+                return Some(url);
+            }
+        }
+    }
+
+    let trimmed = body.trim_start();
+    let rows: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    extract_url_from_batch_rows(&rows)
+}
+
+fn extract_url_from_batch_rows(rows: &serde_json::Value) -> Option<String> {
     for row in rows.as_array()? {
         let Some(row) = row.as_array() else {
             continue;
@@ -832,6 +893,13 @@ mod tests {
         assert_eq!(
             parse_batchexecute_response(body).as_deref(),
             Some("https://tech.cnr.cn/techgd/20261127/t20261127_527885591.shtml")
+        );
+
+        // 真实 Google batchexecute 带字节长度前缀的多行分段响应
+        let chunked = ")]}'\n\n142\n[[\"wrb.fr\",\"Fbv4je\",\"[\\\"garturlres\\\",\\\"https://www.reuters.com/technology/demo-2026\\\",1]\",null,null,null,\"0\"]]\n25\n[[\"di\",42]]\n";
+        assert_eq!(
+            parse_batchexecute_response(chunked).as_deref(),
+            Some("https://www.reuters.com/technology/demo-2026")
         );
     }
 }

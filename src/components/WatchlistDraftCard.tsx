@@ -1,5 +1,6 @@
 import { useState } from "react";
-import type { ChatMessage, PreviewItem, Priority } from "../types";
+import type { ChatMessage, PreviewItem } from "../types";
+import { isFocusPriority } from "../types";
 
 type Props = {
   message: ChatMessage;
@@ -17,7 +18,15 @@ type Props = {
 
 function clipIcon() {
   return (
-    <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
       <path d="M9 4h9a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7Z" />
       <path d="M9 4v3H6M9 12h6M9 16h4" />
     </svg>
@@ -25,24 +34,30 @@ function clipIcon() {
 }
 
 export default function WatchlistDraftCard({
-  message, expanded, refining, onToggle, onPatchItem, onRemoveItem, onRename,
-  onConfirm, onDiscard, onContinueRefine, onExitRefine,
+  message,
+  expanded,
+  refining,
+  onToggle,
+  onPatchItem,
+  onRemoveItem,
+  onRename,
+  onConfirm,
+  onDiscard,
+  onContinueRefine,
+  onExitRefine,
 }: Props) {
   const draft = message.watchlistDraft;
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   if (!draft) return null;
-  const counts = {
-    P0: draft.items.filter((i) => i.priority === "P0").length,
-    P1: draft.items.filter((i) => i.priority === "P1").length,
-    P2: draft.items.filter((i) => i.priority === "P2").length,
-  };
+  const focusCount = draft.items.filter((i) => isFocusPriority(i.priority)).length;
+  const normalCount = draft.items.length - focusCount;
 
   if (draft.confirmed) {
-    return <div className="wl-draft-card done">✓ 已导入追踪清单：{draft.name}</div>;
+    return <div className="wl-draft-card done">✓ 已导入时刻表清单：{draft.name}</div>;
   }
   if (draft.discarded) {
-    return <div className="wl-draft-card discarded">已放弃该追踪计划草稿</div>;
+    return <div className="wl-draft-card discarded">已放弃该时刻表草稿</div>;
   }
 
   function commitName() {
@@ -72,22 +87,29 @@ export default function WatchlistDraftCard({
             <button
               className="wl-draft-name-btn"
               title="点击修改清单名称"
-              onClick={() => { setNameDraft(draft!.name); setEditingName(true); }}
+              onClick={() => {
+                setNameDraft(draft.name);
+                setEditingName(true);
+              }}
             >
-              追踪计划草稿 · {draft.name}
+              时刻表草稿 · {draft.name}
             </button>
           )}
         </span>
         <span className="wl-draft-toggle">{expanded ? "收起 ▴" : "展开预览 ▾"}</span>
       </div>
       <div className="wl-draft-summary">
-        共 {draft.items.length} 项 · <b className="pri-P0">P0 {counts.P0}</b> / <b className="pri-P1">P1 {counts.P1}</b> / <b className="pri-P2">P2 {counts.P2}</b>
+        共 {draft.items.length} 项 · <b>重点关注 {focusCount}</b> / 普通追踪 {normalCount}
+        <span className="wl-draft-note">（全部持续追踪，确认后自动摸底前两批）</span>
       </div>
 
       {expanded ? (
         <div className="wl-draft-table">
           {draft.items.map((item, index) => {
-            const meta = [item.level, item.estimatedWindow].filter(Boolean).join(" · ");
+            const focused = isFocusPriority(item.priority);
+            const meta = [item.category, item.level, item.estimatedWindow]
+              .filter(Boolean)
+              .join(" · ");
             return (
               <div className="wl-draft-row" key={`${item.name}-${index}`}>
                 <span className="wl-draft-idx">{index + 1}</span>
@@ -95,33 +117,49 @@ export default function WatchlistDraftCard({
                   <span className="wl-draft-name">{item.name}</span>
                   {meta ? <span className="wl-draft-meta">{meta}</span> : null}
                 </div>
-                <select
-                  className={`wl-pri-select pri-${item.priority}`}
-                  value={item.priority}
-                  onChange={(e) => onPatchItem(index, { priority: e.target.value as Priority })}
-                  title="点击调整分级"
+                <button
+                  type="button"
+                  className={`wl-focus-toggle${focused ? " on" : ""}`}
+                  onClick={() =>
+                    onPatchItem(index, { priority: focused ? "normal" : "focus" })
+                  }
+                  title={focused ? "点击取消重点关注" : "点击设为重点关注"}
                 >
-                  <option value="P0">P0</option>
-                  <option value="P1">P1</option>
-                  <option value="P2">P2</option>
-                </select>
-                <button className="wl-remove" title="删除该行" onClick={() => onRemoveItem(index)}>×</button>
+                  {focused ? "★ 重点" : "☆ 普通"}
+                </button>
+                <button
+                  className="wl-remove"
+                  title="删除该行"
+                  onClick={() => onRemoveItem(index)}
+                >
+                  ×
+                </button>
               </div>
             );
           })}
         </div>
       ) : null}
 
-      <div className="wl-draft-hint">直接发消息即可探讨或调整这份草稿，例如「为什么标 P1」「把大创提到 P0」</div>
+      <div className="wl-draft-hint">
+        直接发消息即可探讨或调整这份草稿，例如「把前三个设为重点关注」「去掉已经结束的条目」
+      </div>
 
       <div className="wl-draft-actions">
-        <button className="primary" onClick={() => onConfirm(message)}>确认导入</button>
+        <button className="primary" onClick={() => onConfirm(message)}>
+          确认导入
+        </button>
         {refining ? (
-          <button className="ghost" onClick={onExitRefine}>退出探讨</button>
+          <button className="ghost" onClick={onExitRefine}>
+            退出探讨
+          </button>
         ) : (
-          <button className="ghost" onClick={onContinueRefine}>继续探讨</button>
+          <button className="ghost" onClick={onContinueRefine}>
+            继续探讨
+          </button>
         )}
-        <button className="ghost" onClick={() => onDiscard(message)}>放弃</button>
+        <button className="ghost" onClick={() => onDiscard(message)}>
+          放弃
+        </button>
       </div>
     </div>
   );

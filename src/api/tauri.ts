@@ -6,6 +6,7 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AnnotationRow,
   ApplyRssProposalResult,
+  AutostartSettings,
   BriefSettings,
   ChatAttachmentPayload,
   ChatDeltaEvent,
@@ -91,6 +92,9 @@ export const listFilteredItems = (briefId: number) =>
 export const restoreFilteredItem = (briefId: number, itemId: number) =>
   invoke<BriefView | null>("restore_filtered_item", { briefId, itemId });
 export const runTaskNow = (id: number) => invoke<RunSummary>("run_task_now", { id });
+export const stopTaskRun = (id: number) => invoke<boolean>("stop_task_run", { id });
+export const getActiveRunTraces = () =>
+  invoke<Record<string, RunProgressEvent[]>>("get_active_run_traces");
 
 /** 提交反馈：后端毫秒级写库后立即返回一句即时结果，品味提炼在后台异步进行 */
 export const submitFeedback = (
@@ -271,6 +275,11 @@ export const getBriefSettings = () =>
 export const saveBriefSettings = (explorationEnabled: boolean) =>
   invoke<void>("save_brief_settings", { explorationEnabled });
 
+export const getAutostartSettings = () =>
+  invoke<AutostartSettings>("get_autostart_settings");
+export const saveAutostartSettings = (enabled: boolean) =>
+  invoke<void>("save_autostart_settings", { enabled });
+
 export const chatTurn = (text: string, context: ChatContext[]) =>
   invoke<ChatResult>("chat_turn", {
     text,
@@ -278,6 +287,18 @@ export const chatTurn = (text: string, context: ChatContext[]) =>
   });
 export const refineDraft = (draft: Draft, instruction: string) =>
   invoke<Draft>("refine_draft", { draft, instruction });
+
+// ---------- 附件解析 ----------
+export type ParsedAttachment = {
+  text: string;
+  rowCount: number;
+};
+
+/** 用 raw IPC 传原始字节，避免大文件 base64 撑爆 JSON 通道 */
+export const parseAttachment = (bytes: Uint8Array, ext: string) =>
+  invoke<ParsedAttachment>("parse_attachment", bytes, {
+    headers: { "x-file-ext": ext },
+  });
 
 // ---------- 1.3 追踪清单 ----------
 export const parseWatchlistInput = (args: {
@@ -295,8 +316,13 @@ export const createWatchlistWithItems = (args: {
   name: string;
   sourceFile?: string | null;
   description?: string | null;
+  rssFeedIds?: number[];
   items: ItemDraft[];
+  autoProbe?: boolean;
 }) => invoke<number>("create_watchlist_with_items", args);
+export const updateWatchlistRssFeeds = (watchlistId: number, rssFeedIds: number[]) =>
+  invoke<number[]>("update_watchlist_rss_feeds", { watchlistId, rssFeedIds });
+export const stopWatchlistProbe = () => invoke<boolean>("stop_watchlist_probe");
 export const deleteWatchlist = (watchlistId: number) =>
   invoke<void>("delete_watchlist", { watchlistId });
 export const toggleWatchlistStatus = (watchlistId: number) =>
@@ -305,6 +331,7 @@ export const updateWatchlistItem = (args: {
   itemId: number;
   name?: string | null;
   priority?: string | null;
+  recurring?: boolean | null;
   notes?: string | null;
   estimatedWindow?: string | null;
   verifiedUrl?: string | null;

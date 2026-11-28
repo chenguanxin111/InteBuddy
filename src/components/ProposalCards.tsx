@@ -1,11 +1,13 @@
 import type { ReactNode } from "react";
 import { useState } from "react";
-import type { CopilotProposal, CopilotProposalStatus, WatchlistTriagePriority } from "../types";
+import type { CopilotProposal, CopilotProposalStatus } from "../types";
+import { isFocusPriority, priorityLabel } from "../types";
 
 /** 确认前允许用户微调的内容 */
 export type ProposalConfirmOverride =
   | { kind: "preference_update"; ruleText: string }
   | { kind: "profile_update"; updatedProfile: string }
+  | { kind: "watchlist_create"; name: string; itemIndexes: number[]; rssFeedIds?: number[] }
   | { kind: "watchlist_triage"; itemIds: number[] }
   | { kind: "rss_feeds"; urls: string[]; attachToTask: boolean };
 
@@ -23,11 +25,9 @@ const STATUS_TEXT: Record<CopilotProposalStatus, string> = {
   discarded: "已放弃",
 };
 
-const PRIORITY_CLASS: Record<WatchlistTriagePriority, string> = {
-  P0: "pri-P0",
-  P1: "pri-P1",
-  P2: "pri-P2",
-};
+function priorityClass(priority?: string | null): string {
+  return isFocusPriority(priority) ? "pri-focus" : "pri-normal";
+}
 
 function strokeIcon(paths: ReactNode): ReactNode {
   return (
@@ -228,6 +228,114 @@ function ProfileProposalCard({
   );
 }
 
+function WatchlistCreateCard({
+  proposal,
+  busy,
+  onConfirm,
+  onDiscard,
+}: {
+  proposal: Extract<CopilotProposal, { kind: "watchlist_create" }>;
+  busy?: boolean;
+  onConfirm: (override: ProposalConfirmOverride) => void;
+  onDiscard: () => void;
+}) {
+  const payload = proposal.payload;
+  const [name, setName] = useState(payload.name);
+  const [removed, setRemoved] = useState<number[]>([]);
+  const locked = proposal.status !== "pending";
+  const visible = payload.items
+    .map((item, index) => ({ item, index }))
+    .filter(({ index }) => !removed.includes(index));
+  const focusCount = visible.filter(({ item }) => isFocusPriority(item.priority)).length;
+  const normalCount = visible.length - focusCount;
+  const rssNames = payload.rssFeedNames ?? [];
+
+  return (
+    <CardShell
+      status={proposal.status}
+      icon={ICON.triage}
+      title="新建时刻表清单"
+      extra={<span className="prop-count">共 {visible.length} 项</span>}
+      footer={
+        <>
+          <button
+            type="button"
+            className="primary"
+            onClick={() =>
+              onConfirm({
+                kind: "watchlist_create",
+                name: name.trim(),
+                itemIndexes: visible.map(({ index }) => index),
+                rssFeedIds: payload.rssFeedIds ?? [],
+              })
+            }
+            disabled={!name.trim() || visible.length === 0 || busy}
+          >
+            确认创建（{visible.length} 项）
+          </button>
+          <button type="button" className="ghost" onClick={onDiscard}>
+            放弃
+          </button>
+        </>
+      }
+    >
+      {payload.summary ? <p className="prop-summary">{payload.summary}</p> : null}
+      {locked ? (
+        <p className="prop-readonly">{name}</p>
+      ) : (
+        <input
+          className="prop-input"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          placeholder="清单名称"
+        />
+      )}
+      <p className="prop-summary">
+        共 {visible.length} 项 · <b>重点关注 {focusCount}</b> / 普通追踪 {normalCount}
+        （全量追踪，确认后自动后台摸底前 2 批共 10 项）
+      </p>
+      {rssNames.length > 0 ? (
+        <p className="prop-summary">绑定 RSS 源：{rssNames.join("、")}</p>
+      ) : null}
+      <ul className="prop-triage-list">
+        {visible.map(({ item, index }) => (
+          <li className="prop-triage-row" key={`${item.name}-${index}`}>
+            <div className="prop-triage-main">
+              <div className="prop-triage-name">
+                <span>{item.name}</span>
+                {item.category || item.level ? (
+                  <span className="prop-triage-wl">
+                    {[item.category, item.level].filter(Boolean).join(" · ")}
+                  </span>
+                ) : null}
+              </div>
+              <div className="prop-pri-compare">
+                <span className={`prop-pri ${priorityClass(item.priority)}`}>
+                  {isFocusPriority(item.priority) ? "★ 重点关注" : "普通追踪"}
+                </span>
+              </div>
+              {item.triageReason ? (
+                <p className="prop-triage-reason">{item.triageReason}</p>
+              ) : null}
+            </div>
+            {!locked ? (
+              <button
+                type="button"
+                className="prop-remove"
+                title="移除这一项"
+                onClick={() => setRemoved((current) => [...current, index])}
+              >
+                {ICON.close}
+              </button>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {visible.length === 0 ? <p className="prop-empty">已移除全部条目</p> : null}
+    </CardShell>
+  );
+}
+
 function WatchlistTriageCard({
   proposal,
   busy,
@@ -248,7 +356,7 @@ function WatchlistTriageCard({
     <CardShell
       status={proposal.status}
       icon={ICON.triage}
-      title="竞赛分级调整建议"
+      title="时刻表关注度调整建议"
       extra={<span className="prop-count">共 {visible.length} 项</span>}
       footer={
         <>
@@ -281,12 +389,12 @@ function WatchlistTriageCard({
                 <span className="prop-triage-wl">{item.watchlistName}</span>
               </div>
               <div className="prop-pri-compare">
-                <span className={`prop-pri ${PRIORITY_CLASS[item.oldPriority]}`}>
-                  {item.oldPriority}
+                <span className={`prop-pri ${priorityClass(item.oldPriority)}`}>
+                  {priorityLabel(item.oldPriority)}
                 </span>
                 <span className="prop-pri-arrow">→</span>
-                <span className={`prop-pri ${PRIORITY_CLASS[item.newPriority]}`}>
-                  {item.newPriority}
+                <span className={`prop-pri ${priorityClass(item.newPriority)}`}>
+                  {priorityLabel(item.newPriority)}
                 </span>
               </div>
               {item.reason ? <p className="prop-triage-reason">{item.reason}</p> : null}
@@ -435,6 +543,17 @@ export default function ProposalCards({ proposal, busy, onConfirm, onDiscard }: 
   if (proposal.kind === "profile_update") {
     return (
       <ProfileProposalCard
+        proposal={proposal}
+        busy={busy}
+        onConfirm={(override) => onConfirm(proposal, override)}
+        onDiscard={() => onDiscard(proposal)}
+      />
+    );
+  }
+
+  if (proposal.kind === "watchlist_create") {
+    return (
+      <WatchlistCreateCard
         proposal={proposal}
         busy={busy}
         onConfirm={(override) => onConfirm(proposal, override)}

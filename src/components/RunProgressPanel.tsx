@@ -7,6 +7,9 @@ type Props = {
   running: boolean;
   /** 历史简报回放模式：采用更轻量的外观，默认全部步骤收起明细 */
   historical?: boolean;
+  /** 运行中支持手动中止 */
+  onStop?: () => void;
+  stopping?: boolean;
 };
 
 const STEP_LABELS: Record<RunStep, string> = {
@@ -90,7 +93,13 @@ function StatusIcon({ status }: { status: RunStepStatus }) {
   );
 }
 
-export default function RunProgressPanel({ steps, running, historical = false }: Props) {
+export default function RunProgressPanel({
+  steps,
+  running,
+  historical = false,
+  onStop,
+  stopping = false,
+}: Props) {
   const [collapsed, setCollapsed] = useState(false);
   // 记录用户手动点击过展开/收起的步骤，覆盖运行态的默认自动展开
   const [manualOpen, setManualOpen] = useState<Record<string, boolean>>({});
@@ -139,35 +148,51 @@ export default function RunProgressPanel({ steps, running, historical = false }:
         historical ? " is-historical" : ""
       }`}
     >
-      <button
-        type="button"
-        className="rp-head"
-        onClick={() => setCollapsed((value) => !value)}
-        aria-expanded={!collapsed}
-      >
-        <span className={`rp-head-dot ${running ? "pulse" : ""}`} />
-        <span className="rp-head-title">{headerTitle}</span>
-        <span className="rp-head-detail">{latest.detail}</span>
-        {totalElapsed ? (
-          <span className="rp-head-elapsed" title="本轮累计耗时">
-            {totalElapsed}
-          </span>
-        ) : null}
-        <svg
-          className={`rp-chevron ${collapsed ? "collapsed" : ""}`}
-          viewBox="0 0 16 16"
-          aria-hidden="true"
+      <div className="rp-head-row">
+        <button
+          type="button"
+          className="rp-head"
+          onClick={() => setCollapsed((value) => !value)}
+          aria-expanded={!collapsed}
         >
-          <path
-            d="M4 6l4 4 4-4"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      </button>
+          <span className={`rp-head-dot ${running ? "pulse" : ""}`} />
+          <span className="rp-head-title">{headerTitle}</span>
+          <span className="rp-head-detail">{latest.detail}</span>
+          {totalElapsed ? (
+            <span className="rp-head-elapsed" title="本轮累计耗时">
+              {totalElapsed}
+            </span>
+          ) : null}
+          <svg
+            className={`rp-chevron ${collapsed ? "collapsed" : ""}`}
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+          >
+            <path
+              d="M4 6l4 4 4-4"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </button>
+        {running && onStop ? (
+          <button
+            type="button"
+            className="rp-stop-btn"
+            onClick={onStop}
+            disabled={stopping}
+            title="中止本次任务执行"
+          >
+            <svg viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+              <rect x="2.5" y="2.5" width="7" height="7" rx="1.2" />
+            </svg>
+            <span>{stopping ? "中止中…" : "中止"}</span>
+          </button>
+        ) : null}
+      </div>
 
       {!historical ? (
         <div className="rp-bar" title={`${percent}%`}>

@@ -3073,6 +3073,7 @@ body.chat-resizing {
 .wl-draft-toggle { color: #6b8f7e; font-size: 11px; white-space: nowrap; flex: 0 0 auto; }
 .wl-draft-summary { padding: 9px 12px; color: #5c574d; }
 .wl-draft-summary b { font-weight: 700; }
+.wl-draft-note { color: #8a8377; font-size: 11px; }
 .pri-P0 { color: #b0412f; }
 .pri-P1 { color: #9a6a19; }
 .pri-P2 { color: #4e7260; }
