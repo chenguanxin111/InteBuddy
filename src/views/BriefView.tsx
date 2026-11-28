@@ -99,8 +99,13 @@ export default function BriefView({
   const [annotatedItem, setAnnotatedItem] = useState<BriefItem | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [showSavedTrace, setShowSavedTrace] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setShowSavedTrace(false);
+  }, [brief?.id]);
 
   useEffect(() => {
     if (!exportMenuOpen && !moreMenuOpen) return;
@@ -146,6 +151,10 @@ export default function BriefView({
 
   const pageTitle =
     selectionKind === "task" ? task?.name ?? brief?.taskName ?? "情报简报" : "今日总览";
+  const savedTrace =
+    !running && runProgress.length === 0 && brief?.runTrace && brief.runTrace.length > 0
+      ? brief.runTrace
+      : [];
 
   return (
     <section className="brief-view">
@@ -469,8 +478,25 @@ export default function BriefView({
                     </span>
                   </>
                 ) : null}
+                {savedTrace.length > 0 ? (
+                  <>
+                    <span className="meta-dot">·</span>
+                    <button
+                      type="button"
+                      className={`brief-trace-toggle${showSavedTrace ? " open" : ""}`}
+                      onClick={() => setShowSavedTrace((v) => !v)}
+                      aria-expanded={showSavedTrace}
+                    >
+                      执行轨迹（{savedTrace.length} 步）{showSavedTrace ? "▴" : "▾"}
+                    </button>
+                  </>
+                ) : null}
               </div>
             </header>
+
+            {showSavedTrace && savedTrace.length > 0 ? (
+              <RunProgressPanel steps={savedTrace} running={false} historical />
+            ) : null}
 
             {exportMsg ? (
               <p className="status">

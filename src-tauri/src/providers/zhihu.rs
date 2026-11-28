@@ -20,7 +20,10 @@ pub async fn search_site(
     since_secs: Option<i64>,
     secret: &str,
 ) -> Result<Vec<NewItem>, String> {
-    let mut params = vec![("Query", query.to_string()), ("Count", count.min(10).to_string())];
+    let mut params = vec![
+        ("Query", query.to_string()),
+        ("Count", count.min(10).to_string()),
+    ];
     let items = request(SITE, &mut params, "zhihu_site", secret).await?;
     Ok(keep_recent(items, since_secs))
 }
@@ -122,7 +125,10 @@ async fn request(
         .map_err(|e| format!("请求知乎失败: {e}"))?;
 
     let status = res.status();
-    let text = res.text().await.map_err(|e| format!("读取知乎响应失败: {e}"))?;
+    let text = res
+        .text()
+        .await
+        .map_err(|e| format!("读取知乎响应失败: {e}"))?;
     if !status.is_success() {
         return Err(format!("知乎返回 {}：{}", status, truncate(&text, 160)));
     }
@@ -260,7 +266,10 @@ fn to_item(raw: &Value, source: &str) -> Option<NewItem> {
     }
 
     let author = strip(&text(raw, &["AuthorName", "author"]));
-    let snippet = strip(&text(raw, &["ContentText", "Headline", "Summary", "snippet"]));
+    let snippet = strip(&text(
+        raw,
+        &["ContentText", "Headline", "Summary", "snippet"],
+    ));
     let content_id = text(raw, &["ContentID", "ContentId", "contentId"]);
 
     let edit_secs = raw
@@ -272,10 +281,7 @@ fn to_item(raw: &Value, source: &str) -> Option<NewItem> {
         .map(|d| d.to_rfc3339())
         .unwrap_or_default();
 
-    let votes = raw
-        .get("VoteUpCount")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let votes = raw.get("VoteUpCount").and_then(|v| v.as_i64()).unwrap_or(0);
     let comments = raw
         .get("CommentCount")
         .and_then(|v| v.as_i64())
@@ -388,8 +394,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "调用真实知乎直答，消耗每日额度"]
     async fn deep_dive_returns_content() {
-        let secret = crate::config::secret("ZHIHU_ACCESS_SECRET")
-            .expect("测试需要 ZHIHU_ACCESS_SECRET");
+        let secret =
+            crate::config::secret("ZHIHU_ACCESS_SECRET").expect("测试需要 ZHIHU_ACCESS_SECRET");
         let (content, model) = deep_dive(
             "大模型推理成本持续下降",
             "近期多家厂商下调推理服务价格，行业竞争加剧。",

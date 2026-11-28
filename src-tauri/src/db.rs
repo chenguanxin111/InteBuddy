@@ -27,12 +27,21 @@ pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
     let _ = conn.execute("ALTER TABLE tasks ADD COLUMN freq_days TEXT", []);
     let _ = conn.execute("ALTER TABLE briefs ADD COLUMN run_id INTEGER", []);
     // 2.2B：对话消息上的确认提案（老库平滑升级，已存在时忽略错误）
-    let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN proposals_json TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE chat_messages ADD COLUMN proposals_json TEXT",
+        [],
+    );
     // 3.1A：任务级自然语言品味记忆（NULL=全局，非空=任务专属；老库平滑升级，已存在时忽略错误）
     let _ = conn.execute("ALTER TABLE preferences ADD COLUMN task_id INTEGER", []);
     let _ = conn.execute("ALTER TABLE preferences ADD COLUMN rule_text TEXT", []);
-    let _ = conn.execute("ALTER TABLE preferences ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE preferences ADD COLUMN paused INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute(
+        "ALTER TABLE preferences ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE preferences ADD COLUMN paused INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     let _ = conn.execute("ALTER TABLE feedbacks ADD COLUMN task_id INTEGER", []);
     // 3.2A：结构化监控规格（自然语言目标 + 关注维度），老库平滑升级，已存在时忽略错误
     let _ = conn.execute(
@@ -40,6 +49,8 @@ pub fn init(app: &AppHandle) -> Result<Connection, Box<dyn std::error::Error>> {
         [],
     );
     let _ = conn.execute("ALTER TABLE tasks ADD COLUMN angles TEXT", []);
+    // 执行过程可观测性：runs 表持久化本轮 Agent 动态轨迹（老库平滑升级，已存在时忽略错误）
+    let _ = conn.execute("ALTER TABLE runs ADD COLUMN trace_json TEXT", []);
 
     // 修正历史预置源地址（例如 36 氪 v1 的非 www 地址会返回 HTML 挑战页）
     let _ = crate::providers::rss::migrate_legacy_urls(&conn);

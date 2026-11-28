@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::AppState;
@@ -116,11 +116,7 @@ pub(crate) fn notify(app: &AppHandle, count: usize, brief_id: Option<i64>) {
         format!("{count} 份新简报已生成，点击查看最新一份")
     };
 
-    let mut builder = app
-        .notification()
-        .builder()
-        .title("InteBuddy")
-        .body(body);
+    let mut builder = app.notification().builder().title("InteBuddy").body(body);
 
     // 把简报 ID 带进通知，点击时据此跳转到对应简报
     if let Some(id) = brief_id {
@@ -185,16 +181,43 @@ async fn watchlist_tick(app: &AppHandle) {
     } else {
         let total = items.len();
         for (index, item) in items.into_iter().enumerate() {
-            emit_watchlist_progress(app, item.watchlist_id, item.id, index, total, &item.name, "正在核验", false);
+            emit_watchlist_progress(
+                app,
+                item.watchlist_id,
+                item.id,
+                index,
+                total,
+                &item.name,
+                "正在核验",
+                false,
+            );
             match watchlist::probe_and_persist(&db, &cfg, &configs, item.clone()).await {
                 Ok(outcome) => {
                     crate::logging::info(&format!("追踪核验 #{} 完成: {}", item.id, outcome.state));
-                    emit_watchlist_progress(app, item.watchlist_id, item.id, index + 1, total, &item.name, "核验完成", index + 1 == total);
+                    emit_watchlist_progress(
+                        app,
+                        item.watchlist_id,
+                        item.id,
+                        index + 1,
+                        total,
+                        &item.name,
+                        "核验完成",
+                        index + 1 == total,
+                    );
                 }
                 Err(e) => {
                     crate::logging::warn(&format!("追踪核验 #{} 失败: {e}", item.id));
                     watchlist::backoff_failed(&db, item.id);
-                    emit_watchlist_progress(app, item.watchlist_id, item.id, index + 1, total, &item.name, "核验失败，6 小时后重试", index + 1 == total);
+                    emit_watchlist_progress(
+                        app,
+                        item.watchlist_id,
+                        item.id,
+                        index + 1,
+                        total,
+                        &item.name,
+                        "核验失败，6 小时后重试",
+                        index + 1 == total,
+                    );
                 }
             }
         }
@@ -205,7 +228,11 @@ async fn watchlist_tick(app: &AppHandle) {
 }
 
 /// 阶梯提醒：只有严格升级才发；静默时段不发也不消耗阶梯
-fn remind_watchlist(app: &AppHandle, db: &std::sync::Arc<std::sync::Mutex<Connection>>, today: chrono::NaiveDate) {
+fn remind_watchlist(
+    app: &AppHandle,
+    db: &std::sync::Arc<std::sync::Mutex<Connection>>,
+    today: chrono::NaiveDate,
+) {
     use crate::watchlist::{state_machine, store};
 
     let (items, quiet) = {
@@ -242,7 +269,11 @@ fn remind_watchlist(app: &AppHandle, db: &std::sync::Arc<std::sync::Mutex<Connec
     }
 }
 
-fn notify_watchlist_deadline(app: &AppHandle, item: &crate::watchlist::store::WatchlistItemRow, days: i64) {
+fn notify_watchlist_deadline(
+    app: &AppHandle,
+    item: &crate::watchlist::store::WatchlistItemRow,
+    days: i64,
+) {
     use tauri_plugin_notification::NotificationExt;
     if days < 0 {
         return;

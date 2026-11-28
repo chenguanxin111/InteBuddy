@@ -4,15 +4,14 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 
 use crate::providers::rss;
 use crate::tools::web_fetch::strip_html;
 
-const USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) InteBuddy/0.1 Safari/537.36";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) InteBuddy/0.1 Safari/537.36";
 
 /// 单次探测与验证超时（秒）
 const FETCH_TIMEOUT_SECS: u64 = 8;
@@ -70,231 +69,600 @@ const CATALOG: &[CatalogEntry] = &[
         site_url: "https://sspai.com",
         feed_url: "https://sspai.com/feed",
         tags: &["数码", "效率", "软件"],
-        keywords: &["少数派", "sspai", "软件", "效率", "工具", "数码", "ai工具", "苹果", "windows", "科技"],
+        keywords: &[
+            "少数派",
+            "sspai",
+            "软件",
+            "效率",
+            "工具",
+            "数码",
+            "ai工具",
+            "苹果",
+            "windows",
+            "科技",
+        ],
     },
     CatalogEntry {
         name: "爱范儿",
         site_url: "https://www.ifanr.com",
         feed_url: "https://www.ifanr.com/feed",
         tags: &["科技", "智能硬件", "消费电子"],
-        keywords: &["爱范儿", "ifanr", "科技", "消费电子", "硬件", "智能硬件", "ai", "手机", "汽车", "机器人"],
+        keywords: &[
+            "爱范儿",
+            "ifanr",
+            "科技",
+            "消费电子",
+            "硬件",
+            "智能硬件",
+            "ai",
+            "手机",
+            "汽车",
+            "机器人",
+        ],
     },
     CatalogEntry {
         name: "IT之家",
         site_url: "https://www.ithome.com",
         feed_url: "https://www.ithome.com/rss/",
         tags: &["科技快讯", "硬件", "半导体"],
-        keywords: &["it之家", "ithome", "数码", "硬件", "芯片", "半导体", "存储", "显卡", "gpu", "手机", "ai", "科技"],
+        keywords: &[
+            "it之家",
+            "ithome",
+            "数码",
+            "硬件",
+            "芯片",
+            "半导体",
+            "存储",
+            "显卡",
+            "gpu",
+            "手机",
+            "ai",
+            "科技",
+        ],
     },
     CatalogEntry {
         name: "极客公园",
         site_url: "https://www.geekpark.net",
         feed_url: "https://www.geekpark.net/rss",
         tags: &["科技", "AI", "产品"],
-        keywords: &["极客公园", "geekpark", "科技", "产品", "ai", "大模型", "机器人", "具身智能", "商业", "创业"],
+        keywords: &[
+            "极客公园",
+            "geekpark",
+            "科技",
+            "产品",
+            "ai",
+            "大模型",
+            "机器人",
+            "具身智能",
+            "商业",
+            "创业",
+        ],
     },
     CatalogEntry {
         name: "阮一峰的网络日志",
         site_url: "https://www.ruanyifeng.com/blog/",
         feed_url: "https://www.ruanyifeng.com/blog/atom.xml",
         tags: &["工程", "开源", "科技周刊"],
-        keywords: &["阮一峰", "ruanyifeng", "开源", "编程", "工程", "前端", "周刊", "科技", "ai", "开发者"],
+        keywords: &[
+            "阮一峰",
+            "ruanyifeng",
+            "开源",
+            "编程",
+            "工程",
+            "前端",
+            "周刊",
+            "科技",
+            "ai",
+            "开发者",
+        ],
     },
     CatalogEntry {
         name: "美团技术团队",
         site_url: "https://tech.meituan.com",
         feed_url: "https://tech.meituan.com/feed/",
         tags: &["工程博客", "架构", "算法"],
-        keywords: &["美团", "meituan", "工程", "架构", "后端", "算法", "大模型", "推荐系统", "系统", "开源"],
+        keywords: &[
+            "美团",
+            "meituan",
+            "工程",
+            "架构",
+            "后端",
+            "算法",
+            "大模型",
+            "推荐系统",
+            "系统",
+            "开源",
+        ],
     },
     CatalogEntry {
         name: "InfoQ 中文",
         site_url: "https://www.infoq.cn",
         feed_url: "https://www.infoq.cn/feed",
         tags: &["软件架构", "AI", "工程"],
-        keywords: &["infoq", "架构", "工程", "大模型", "ai", "云原生", "开源", "研发", "编程"],
+        keywords: &[
+            "infoq",
+            "架构",
+            "工程",
+            "大模型",
+            "ai",
+            "云原生",
+            "开源",
+            "研发",
+            "编程",
+        ],
     },
     CatalogEntry {
         name: "Hugging Face Blog",
         site_url: "https://huggingface.co/blog",
         feed_url: "https://huggingface.co/blog/feed.xml",
         tags: &["AI", "开源模型", "LLM"],
-        keywords: &["huggingface", "hf", "ai", "llm", "大模型", "开源", "开源模型", "多模态", "微调", "推理", "agent"],
+        keywords: &[
+            "huggingface",
+            "hf",
+            "ai",
+            "llm",
+            "大模型",
+            "开源",
+            "开源模型",
+            "多模态",
+            "微调",
+            "推理",
+            "agent",
+        ],
     },
     CatalogEntry {
         name: "OpenAI News",
         site_url: "https://openai.com/news/",
         feed_url: "https://openai.com/news/rss.xml",
         tags: &["AI", "大模型", "一手官方"],
-        keywords: &["openai", "gpt", "chatgpt", "ai", "llm", "大模型", "人工智能", "agent", "推理"],
+        keywords: &[
+            "openai",
+            "gpt",
+            "chatgpt",
+            "ai",
+            "llm",
+            "大模型",
+            "人工智能",
+            "agent",
+            "推理",
+        ],
     },
     CatalogEntry {
         name: "Google DeepMind Blog",
         site_url: "https://deepmind.google/discover/blog/",
         feed_url: "https://deepmind.google/blog/rss.xml",
         tags: &["AI", "前沿科研", "机器人"],
-        keywords: &["deepmind", "google", "gemini", "ai", "llm", "大模型", "科研", "robotics", "机器人", "具身智能"],
+        keywords: &[
+            "deepmind",
+            "google",
+            "gemini",
+            "ai",
+            "llm",
+            "大模型",
+            "科研",
+            "robotics",
+            "机器人",
+            "具身智能",
+        ],
     },
     CatalogEntry {
         name: "MIT Technology Review",
         site_url: "https://www.technologyreview.com",
         feed_url: "https://www.technologyreview.com/feed/",
         tags: &["前沿科技", "AI", "半导体"],
-        keywords: &["mit", "technology review", "科技", "前沿", "ai", "llm", "芯片", "semiconductor", "机器人", "robotics", "生物"],
+        keywords: &[
+            "mit",
+            "technology review",
+            "科技",
+            "前沿",
+            "ai",
+            "llm",
+            "芯片",
+            "semiconductor",
+            "机器人",
+            "robotics",
+            "生物",
+        ],
     },
     CatalogEntry {
         name: "IEEE Spectrum Robotics",
         site_url: "https://spectrum.ieee.org/topic/robotics/",
         feed_url: "https://spectrum.ieee.org/feeds/topic/robotics.rss",
         tags: &["机器人", "具身智能", "IEEE"],
-        keywords: &["ieee", "robotics", "robot", "机器人", "具身智能", "人形机器人", "自动化", "机械臂", "控制"],
+        keywords: &[
+            "ieee",
+            "robotics",
+            "robot",
+            "机器人",
+            "具身智能",
+            "人形机器人",
+            "自动化",
+            "机械臂",
+            "控制",
+        ],
     },
     CatalogEntry {
         name: "The Robot Report",
         site_url: "https://www.therobotreport.com",
         feed_url: "https://www.therobotreport.com/feed/",
         tags: &["机器人", "具身智能", "产业"],
-        keywords: &["robot", "robotics", "机器人", "人形机器人", "具身智能", "工业机器人", "自动化", "传感器"],
+        keywords: &[
+            "robot",
+            "robotics",
+            "机器人",
+            "人形机器人",
+            "具身智能",
+            "工业机器人",
+            "自动化",
+            "传感器",
+        ],
     },
     CatalogEntry {
         name: "Tom's Hardware",
         site_url: "https://www.tomshardware.com",
         feed_url: "https://www.tomshardware.com/feeds/all",
         tags: &["硬件", "半导体", "芯片"],
-        keywords: &["tomshardware", "hardware", "semiconductor", "chip", "gpu", "cpu", "dram", "nand", "ssd", "hbm", "芯片", "半导体", "存储", "硬件"],
+        keywords: &[
+            "tomshardware",
+            "hardware",
+            "semiconductor",
+            "chip",
+            "gpu",
+            "cpu",
+            "dram",
+            "nand",
+            "ssd",
+            "hbm",
+            "芯片",
+            "半导体",
+            "存储",
+            "硬件",
+        ],
     },
     CatalogEntry {
         name: "Semiconductor Engineering",
         site_url: "https://semiengineering.com",
         feed_url: "https://semiengineering.com/feed/",
         tags: &["半导体", "芯片", "存储"],
-        keywords: &["semiconductor", "semi", "chip", "dram", "nand", "hbm", "packaging", "eda", "foundry", "半导体", "芯片", "存储", "存储芯片", "封装", "光刻"],
+        keywords: &[
+            "semiconductor",
+            "semi",
+            "chip",
+            "dram",
+            "nand",
+            "hbm",
+            "packaging",
+            "eda",
+            "foundry",
+            "半导体",
+            "芯片",
+            "存储",
+            "存储芯片",
+            "封装",
+            "光刻",
+        ],
     },
     CatalogEntry {
         name: "Hacker News Frontpage",
         site_url: "https://news.ycombinator.com",
         feed_url: "https://hnrss.org/frontpage",
         tags: &["科技", "开源", "极客"],
-        keywords: &["hacker news", "hn", "开源", "编程", "科技", "创业", "ai", "llm", "工程", "硬件", "安全"],
+        keywords: &[
+            "hacker news",
+            "hn",
+            "开源",
+            "编程",
+            "科技",
+            "创业",
+            "ai",
+            "llm",
+            "工程",
+            "硬件",
+            "安全",
+        ],
     },
     CatalogEntry {
         name: "arXiv cs.AI",
         site_url: "https://arxiv.org/list/cs.AI/recent",
         feed_url: "https://rss.arxiv.org/rss/cs.AI",
         tags: &["AI", "学术论文", "arXiv"],
-        keywords: &["arxiv", "cs.ai", "ai", "人工智能", "大模型", "llm", "agent", "论文", "学术", "科研"],
+        keywords: &[
+            "arxiv",
+            "cs.ai",
+            "ai",
+            "人工智能",
+            "大模型",
+            "llm",
+            "agent",
+            "论文",
+            "学术",
+            "科研",
+        ],
     },
     CatalogEntry {
         name: "arXiv cs.CL",
         site_url: "https://arxiv.org/list/cs.CL/recent",
         feed_url: "https://rss.arxiv.org/rss/cs.CL",
         tags: &["LLM", "NLP", "arXiv"],
-        keywords: &["arxiv", "cs.cl", "llm", "nlp", "大模型", "语言模型", "人工智能", "ai", "论文", "学术"],
+        keywords: &[
+            "arxiv",
+            "cs.cl",
+            "llm",
+            "nlp",
+            "大模型",
+            "语言模型",
+            "人工智能",
+            "ai",
+            "论文",
+            "学术",
+        ],
     },
     CatalogEntry {
         name: "arXiv cs.RO",
         site_url: "https://arxiv.org/list/cs.RO/recent",
         feed_url: "https://rss.arxiv.org/rss/cs.RO",
         tags: &["机器人", "具身智能", "arXiv"],
-        keywords: &["arxiv", "cs.ro", "robotics", "robot", "vla", "机器人", "具身智能", "论文", "学术", "机械臂"],
+        keywords: &[
+            "arxiv",
+            "cs.ro",
+            "robotics",
+            "robot",
+            "vla",
+            "机器人",
+            "具身智能",
+            "论文",
+            "学术",
+            "机械臂",
+        ],
     },
     CatalogEntry {
         name: "Lilian Weng Blog",
         site_url: "https://lilianweng.github.io",
         feed_url: "https://lilianweng.github.io/index.xml",
         tags: &["AI", "深度博客", "Agent"],
-        keywords: &["lilian weng", "ai", "llm", "agent", "深度学习", "大模型", "强化学习", "技术博客", "论文"],
+        keywords: &[
+            "lilian weng",
+            "ai",
+            "llm",
+            "agent",
+            "深度学习",
+            "大模型",
+            "强化学习",
+            "技术博客",
+            "论文",
+        ],
     },
     CatalogEntry {
         name: "Simon Willison Weblog",
         site_url: "https://simonwillison.net",
         feed_url: "https://simonwillison.net/atom/everything/",
         tags: &["AI", "工程博客", "开源"],
-        keywords: &["simon willison", "ai", "llm", "大模型", "开源", "工程", "sqlite", "python", "工具", "agent"],
+        keywords: &[
+            "simon willison",
+            "ai",
+            "llm",
+            "大模型",
+            "开源",
+            "工程",
+            "sqlite",
+            "python",
+            "工具",
+            "agent",
+        ],
     },
     CatalogEntry {
         name: "GitHub Blog",
         site_url: "https://github.blog",
         feed_url: "https://github.blog/feed/",
         tags: &["开源", "工程", "开发者"],
-        keywords: &["github", "开源", "工程", "开发", "copilot", "编程", "软件", "安全", "ai"],
+        keywords: &[
+            "github", "开源", "工程", "开发", "copilot", "编程", "软件", "安全", "ai",
+        ],
     },
     CatalogEntry {
         name: "Cloudflare Blog",
         site_url: "https://blog.cloudflare.com",
         feed_url: "https://blog.cloudflare.com/rss/",
         tags: &["工程架构", "基础设施", "安全"],
-        keywords: &["cloudflare", "工程", "网络", "安全", "架构", "云原生", "基础设施", "ai", "系统"],
+        keywords: &[
+            "cloudflare",
+            "工程",
+            "网络",
+            "安全",
+            "架构",
+            "云原生",
+            "基础设施",
+            "ai",
+            "系统",
+        ],
     },
     CatalogEntry {
         name: "NVIDIA Blog",
         site_url: "https://blogs.nvidia.com",
         feed_url: "https://blogs.nvidia.com/feed/",
         tags: &["GPU", "算力", "AI", "自动驾驶"],
-        keywords: &["nvidia", "英伟达", "gpu", "算力", "芯片", "半导体", "自动驾驶", "无人驾驶", "智驾", "机器人", "具身智能", "ai"],
+        keywords: &[
+            "nvidia",
+            "英伟达",
+            "gpu",
+            "算力",
+            "芯片",
+            "半导体",
+            "自动驾驶",
+            "无人驾驶",
+            "智驾",
+            "机器人",
+            "具身智能",
+            "ai",
+        ],
     },
     CatalogEntry {
         name: "Electrek",
         site_url: "https://electrek.co",
         feed_url: "https://electrek.co/feed/",
         tags: &["新能源车", "自动驾驶", "电池"],
-        keywords: &["electrek", "ev", "新能源车", "电动车", "特斯拉", "tesla", "fsd", "自动驾驶", "无人驾驶", "智驾", "电池", "固态电池"],
+        keywords: &[
+            "electrek",
+            "ev",
+            "新能源车",
+            "电动车",
+            "特斯拉",
+            "tesla",
+            "fsd",
+            "自动驾驶",
+            "无人驾驶",
+            "智驾",
+            "电池",
+            "固态电池",
+        ],
     },
     CatalogEntry {
         name: "InsideEVs",
         site_url: "https://insideevs.com",
         feed_url: "https://insideevs.com/rss/news/all/",
         tags: &["电动汽车", "自动驾驶", "车企"],
-        keywords: &["insideevs", "ev", "电动汽车", "新能源车", "自动驾驶", "无人驾驶", "智驾", "车企", "电池", "充电"],
+        keywords: &[
+            "insideevs",
+            "ev",
+            "电动汽车",
+            "新能源车",
+            "自动驾驶",
+            "无人驾驶",
+            "智驾",
+            "车企",
+            "电池",
+            "充电",
+        ],
     },
     CatalogEntry {
         name: "arXiv cs.CV",
         site_url: "https://arxiv.org/list/cs.CV/recent",
         feed_url: "https://rss.arxiv.org/rss/cs.CV",
         tags: &["计算机视觉", "多模态", "自动驾驶", "arXiv"],
-        keywords: &["arxiv", "cs.cv", "cv", "计算机视觉", "视觉", "感知", "自动驾驶", "无人驾驶", "激光雷达", "多模态", "论文", "学术"],
+        keywords: &[
+            "arxiv",
+            "cs.cv",
+            "cv",
+            "计算机视觉",
+            "视觉",
+            "感知",
+            "自动驾驶",
+            "无人驾驶",
+            "激光雷达",
+            "多模态",
+            "论文",
+            "学术",
+        ],
     },
     CatalogEntry {
         name: "TechCrunch",
         site_url: "https://techcrunch.com",
         feed_url: "https://techcrunch.com/feed/",
         tags: &["科技商业", "创投", "AI", "自动驾驶"],
-        keywords: &["techcrunch", "科技", "商业", "创投", "融资", "ai", "llm", "自动驾驶", "无人驾驶", "robotaxi", "机器人", "创业"],
+        keywords: &[
+            "techcrunch",
+            "科技",
+            "商业",
+            "创投",
+            "融资",
+            "ai",
+            "llm",
+            "自动驾驶",
+            "无人驾驶",
+            "robotaxi",
+            "机器人",
+            "创业",
+        ],
     },
     CatalogEntry {
         name: "The Verge",
         site_url: "https://www.theverge.com",
         feed_url: "https://www.theverge.com/rss/index.xml",
         tags: &["科技", "消费电子", "AI", "汽车"],
-        keywords: &["verge", "科技", "消费电子", "硬件", "ai", "汽车", "电动车", "自动驾驶", "苹果", "手机"],
+        keywords: &[
+            "verge",
+            "科技",
+            "消费电子",
+            "硬件",
+            "ai",
+            "汽车",
+            "电动车",
+            "自动驾驶",
+            "苹果",
+            "手机",
+        ],
     },
     CatalogEntry {
         name: "Ars Technica",
         site_url: "https://arstechnica.com",
         feed_url: "https://feeds.arstechnica.com/arstechnica/index",
         tags: &["深度科技", "硬件", "航天", "AI"],
-        keywords: &["ars technica", "科技", "硬件", "芯片", "半导体", "ai", "安全", "航天", "汽车", "自动驾驶", "科学"],
+        keywords: &[
+            "ars technica",
+            "科技",
+            "硬件",
+            "芯片",
+            "半导体",
+            "ai",
+            "安全",
+            "航天",
+            "汽车",
+            "自动驾驶",
+            "科学",
+        ],
     },
     CatalogEntry {
         name: "Nature News",
         site_url: "https://www.nature.com/news",
         feed_url: "https://www.nature.com/nature.rss",
         tags: &["前沿科学", "生物医疗", "科研"],
-        keywords: &["nature", "科学", "科研", "生物", "医疗", "医药", "生命科学", "ai", "物理", "材料", "前沿科技"],
+        keywords: &[
+            "nature",
+            "科学",
+            "科研",
+            "生物",
+            "医疗",
+            "医药",
+            "生命科学",
+            "ai",
+            "物理",
+            "材料",
+            "前沿科技",
+        ],
     },
     CatalogEntry {
         name: "Kubernetes Blog",
         site_url: "https://kubernetes.io/blog/",
         feed_url: "https://kubernetes.io/feed.xml",
         tags: &["云原生", "工程架构", "开源"],
-        keywords: &["kubernetes", "k8s", "云原生", "devops", "开源", "工程", "架构", "基础设施", "容器"],
+        keywords: &[
+            "kubernetes",
+            "k8s",
+            "云原生",
+            "devops",
+            "开源",
+            "工程",
+            "架构",
+            "基础设施",
+            "容器",
+        ],
     },
     CatalogEntry {
         name: "BleepingComputer",
         site_url: "https://www.bleepingcomputer.com",
         feed_url: "https://www.bleepingcomputer.com/feed/",
         tags: &["网络安全", "漏洞", "安全"],
-        keywords: &["bleepingcomputer", "security", "cyber", "安全", "网络安全", "漏洞", "攻防", "勒索", "系统"],
+        keywords: &[
+            "bleepingcomputer",
+            "security",
+            "cyber",
+            "安全",
+            "网络安全",
+            "漏洞",
+            "攻防",
+            "勒索",
+            "系统",
+        ],
     },
     // 补充多领域实测源（科技 / 体育 / 游戏 / 政经 / 娱乐）
     CatalogEntry {
@@ -316,56 +684,107 @@ const CATALOG: &[CatalogEntry] = &[
         site_url: "https://www.bloomberg.com/technology",
         feed_url: "https://www.bloomberg.com/feeds/technology/news.rss",
         tags: &["科技", "全球", "商业"],
-        keywords: &["bloomberg", "科技", "商业", "半导体", "ai", "芯片", "财报", "融资"],
+        keywords: &[
+            "bloomberg",
+            "科技",
+            "商业",
+            "半导体",
+            "ai",
+            "芯片",
+            "财报",
+            "融资",
+        ],
     },
     CatalogEntry {
         name: "量子位",
         site_url: "https://www.qbitai.com",
         feed_url: "https://www.qbitai.com/feed",
         tags: &["科技", "中国大陆", "AI"],
-        keywords: &["量子位", "qbitai", "ai", "大模型", "人工智能", "自动驾驶", "机器人", "科技"],
+        keywords: &[
+            "量子位",
+            "qbitai",
+            "ai",
+            "大模型",
+            "人工智能",
+            "自动驾驶",
+            "机器人",
+            "科技",
+        ],
     },
     CatalogEntry {
         name: "钛媒体",
         site_url: "https://www.tmtpost.com",
         feed_url: "https://www.tmtpost.com/rss",
         tags: &["科技", "中国大陆", "商业"],
-        keywords: &["钛媒体", "tmtpost", "科技", "商业", "创投", "ai", "汽车", "半导体"],
+        keywords: &[
+            "钛媒体",
+            "tmtpost",
+            "科技",
+            "商业",
+            "创投",
+            "ai",
+            "汽车",
+            "半导体",
+        ],
     },
     CatalogEntry {
         name: "虎嗅",
         site_url: "https://www.huxiu.com",
         feed_url: "https://rsshub.rssforever.com/huxiu/article",
         tags: &["科技", "中国大陆", "商业"],
-        keywords: &["虎嗅", "huxiu", "科技", "商业", "消费", "互联网", "汽车", "财经"],
+        keywords: &[
+            "虎嗅",
+            "huxiu",
+            "科技",
+            "商业",
+            "消费",
+            "互联网",
+            "汽车",
+            "财经",
+        ],
     },
     CatalogEntry {
         name: "BBC Sport",
         site_url: "https://www.bbc.com/sport",
         feed_url: "https://feeds.bbci.co.uk/sport/rss.xml",
         tags: &["体育", "全球"],
-        keywords: &["体育", "sport", "sports", "bbc", "赛事", "足球", "网球", "f1", "奥运"],
+        keywords: &[
+            "体育", "sport", "sports", "bbc", "赛事", "足球", "网球", "f1", "奥运",
+        ],
     },
     CatalogEntry {
         name: "BBC Football",
         site_url: "https://www.bbc.com/sport/football",
         feed_url: "https://feeds.bbci.co.uk/sport/football/rss.xml",
         tags: &["体育", "全球", "足球"],
-        keywords: &["体育", "足球", "football", "soccer", "英超", "欧冠", "世界杯", "bbc"],
+        keywords: &[
+            "体育",
+            "足球",
+            "football",
+            "soccer",
+            "英超",
+            "欧冠",
+            "世界杯",
+            "bbc",
+        ],
     },
     CatalogEntry {
         name: "The Athletic",
         site_url: "https://www.nytimes.com/athletic/",
         feed_url: "https://theathletic.com/rss-feed/",
         tags: &["体育", "全球"],
-        keywords: &["体育", "sport", "nba", "nfl", "足球", "篮球", "athletic", "赛事"],
+        keywords: &[
+            "体育", "sport", "nba", "nfl", "足球", "篮球", "athletic", "赛事",
+        ],
     },
     CatalogEntry {
         name: "Yahoo Sports",
         site_url: "https://sports.yahoo.com",
         feed_url: "https://sports.yahoo.com/general/news/rss/",
         tags: &["体育", "全球"],
-        keywords: &["体育", "sports", "nba", "mlb", "nfl", "篮球", "棒球", "yahoo"],
+        keywords: &[
+            "体育", "sports", "nba", "mlb", "nfl", "篮球", "棒球", "yahoo",
+        ],
     },
     CatalogEntry {
         name: "Sky Sports",
@@ -379,14 +798,34 @@ const CATALOG: &[CatalogEntry] = &[
         site_url: "https://www.chinanews.com.cn/sports/",
         feed_url: "https://www.chinanews.com.cn/rss/sports.xml",
         tags: &["体育", "中国大陆"],
-        keywords: &["体育", "中国体育", "足球", "篮球", "乒乓球", "羽毛球", "赛事", "中新网"],
+        keywords: &[
+            "体育",
+            "中国体育",
+            "足球",
+            "篮球",
+            "乒乓球",
+            "羽毛球",
+            "赛事",
+            "中新网",
+        ],
     },
     CatalogEntry {
         name: "IGN",
         site_url: "https://www.ign.com",
         feed_url: "https://www.ign.com/rss/v2/articles/feed",
         tags: &["游戏", "全球"],
-        keywords: &["游戏", "game", "gaming", "ign", "主机", "steam", "任天堂", "ps5", "xbox", "评测"],
+        keywords: &[
+            "游戏",
+            "game",
+            "gaming",
+            "ign",
+            "主机",
+            "steam",
+            "任天堂",
+            "ps5",
+            "xbox",
+            "评测",
+        ],
     },
     CatalogEntry {
         name: "PC Gamer",
@@ -400,7 +839,15 @@ const CATALOG: &[CatalogEntry] = &[
         site_url: "https://www.eurogamer.net",
         feed_url: "https://www.eurogamer.net/feed",
         tags: &["游戏", "全球"],
-        keywords: &["游戏", "game", "gaming", "eurogamer", "主机", "独立游戏", "评测"],
+        keywords: &[
+            "游戏",
+            "game",
+            "gaming",
+            "eurogamer",
+            "主机",
+            "独立游戏",
+            "评测",
+        ],
     },
     CatalogEntry {
         name: "Polygon",
@@ -456,14 +903,32 @@ const CATALOG: &[CatalogEntry] = &[
         site_url: "https://www.bloomberg.com/politics",
         feed_url: "https://www.bloomberg.com/feeds/politics/news.rss",
         tags: &["政经", "全球", "政治"],
-        keywords: &["政经", "政治", "政策", "关税", "国际", "bloomberg", "politics"],
+        keywords: &[
+            "政经",
+            "政治",
+            "政策",
+            "关税",
+            "国际",
+            "bloomberg",
+            "politics",
+        ],
     },
     CatalogEntry {
         name: "Bloomberg Markets",
         site_url: "https://www.bloomberg.com/markets",
         feed_url: "https://www.bloomberg.com/feeds/markets/news.rss",
         tags: &["政经", "全球", "金融"],
-        keywords: &["政经", "金融", "股市", "美股", "债券", "汇率", "宏观", "bloomberg", "markets"],
+        keywords: &[
+            "政经",
+            "金融",
+            "股市",
+            "美股",
+            "债券",
+            "汇率",
+            "宏观",
+            "bloomberg",
+            "markets",
+        ],
     },
     CatalogEntry {
         name: "Politico",
@@ -477,14 +942,31 @@ const CATALOG: &[CatalogEntry] = &[
         site_url: "https://www.economist.com/business",
         feed_url: "http://www.economist.com/rss/business_rss.xml",
         tags: &["政经", "全球", "商业"],
-        keywords: &["政经", "经济", "商业", "经济学人", "economist", "宏观", "产业"],
+        keywords: &[
+            "政经",
+            "经济",
+            "商业",
+            "经济学人",
+            "economist",
+            "宏观",
+            "产业",
+        ],
     },
     CatalogEntry {
         name: "华尔街见闻",
         site_url: "https://wallstreetcn.com",
         feed_url: "https://feed.wallstreetcn.com/wallstreetcn/news/global",
         tags: &["政经", "中国大陆", "金融"],
-        keywords: &["政经", "财经", "金融", "宏观", "a股", "美股", "央行", "华尔街见闻"],
+        keywords: &[
+            "政经",
+            "财经",
+            "金融",
+            "宏观",
+            "a股",
+            "美股",
+            "央行",
+            "华尔街见闻",
+        ],
     },
     CatalogEntry {
         name: "第一财经",
@@ -498,14 +980,30 @@ const CATALOG: &[CatalogEntry] = &[
         site_url: "https://www.bbc.com/news/entertainment_and_arts",
         feed_url: "https://feeds.bbci.co.uk/news/entertainment_and_arts/rss.xml",
         tags: &["娱乐", "全球"],
-        keywords: &["娱乐", "影视", "音乐", "文化", "艺术", "entertainment", "bbc"],
+        keywords: &[
+            "娱乐",
+            "影视",
+            "音乐",
+            "文化",
+            "艺术",
+            "entertainment",
+            "bbc",
+        ],
     },
     CatalogEntry {
         name: "The Hollywood Reporter",
         site_url: "https://www.hollywoodreporter.com",
         feed_url: "https://www.hollywoodreporter.com/feed/",
         tags: &["娱乐", "全球", "影视"],
-        keywords: &["娱乐", "电影", "影视", "好莱坞", "流媒体", "hollywood", "剧集"],
+        keywords: &[
+            "娱乐",
+            "电影",
+            "影视",
+            "好莱坞",
+            "流媒体",
+            "hollywood",
+            "剧集",
+        ],
     },
     CatalogEntry {
         name: "TMZ",
@@ -519,7 +1017,15 @@ const CATALOG: &[CatalogEntry] = &[
         site_url: "https://variety.com",
         feed_url: "https://variety.com/feed/",
         tags: &["娱乐", "全球", "影视"],
-        keywords: &["娱乐", "影视", "电影", "票房", "好莱坞", "流媒体", "variety"],
+        keywords: &[
+            "娱乐",
+            "影视",
+            "电影",
+            "票房",
+            "好莱坞",
+            "流媒体",
+            "variety",
+        ],
     },
 ];
 
@@ -556,10 +1062,7 @@ fn build_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }
 
-async fn fetch_text_limited(
-    url: &str,
-    accept: &str,
-) -> Result<(String, String, String), String> {
+async fn fetch_text_limited(url: &str, accept: &str) -> Result<(String, String, String), String> {
     ensure_http_url(url)?;
     let client = build_client()?;
     let mut res = client
@@ -708,7 +1211,10 @@ fn is_generic_link_title(title: &str) -> bool {
 fn host_fallback(url: &str) -> String {
     reqwest::Url::parse(url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_start_matches("www.").to_string())
+        })
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "RSS 订阅源".to_string())
 }
@@ -1009,7 +1515,8 @@ pub async fn discover_from_url(
 
     // 1. 若目标本身就是合法 RSS/Atom，直接作为 direct 返回
     if looks_like_feed(&content_type, &body) {
-        if let Ok(mut feed) = build_validated_feed(&body, &final_url, None, None, Vec::new(), "direct")
+        if let Ok(mut feed) =
+            build_validated_feed(&body, &final_url, None, None, Vec::new(), "direct")
         {
             feed.already_subscribed = existing_set.contains(&normalize_feed_url(&feed.url));
             return Ok(vec![feed]);
@@ -1057,7 +1564,13 @@ pub async fn discover_from_url(
 }
 
 async fn verify_candidates_concurrent(
-    candidates: Vec<(String, Option<String>, Option<String>, Vec<String>, &'static str)>,
+    candidates: Vec<(
+        String,
+        Option<String>,
+        Option<String>,
+        Vec<String>,
+        &'static str,
+    )>,
     existing_set: &HashSet<String>,
     max_take: usize,
 ) -> Vec<DiscoveredFeed> {
@@ -1113,7 +1626,21 @@ fn expand_topic_tokens(topic: &str) -> (Vec<String>, Vec<String>) {
         c.is_whitespace()
             || matches!(
                 c,
-                ',' | '，' | '、' | '/' | '|' | ';' | '；' | ':' | '：' | '+' | '-' | '_' | '（' | '）' | '(' | ')'
+                ',' | '，'
+                    | '、'
+                    | '/'
+                    | '|'
+                    | ';'
+                    | '；'
+                    | ':'
+                    | '：'
+                    | '+'
+                    | '-'
+                    | '_'
+                    | '（'
+                    | '）'
+                    | '('
+                    | ')'
             )
     }) {
         let part = part.trim();
@@ -1124,15 +1651,58 @@ fn expand_topic_tokens(topic: &str) -> (Vec<String>, Vec<String>) {
 
     const SYNONYMS: &[(&[&str], &[&str])] = &[
         (
-            &["机器人", "具身智能", "人形机器人", "机械臂", "具身", "robotics", "robot"],
+            &[
+                "机器人",
+                "具身智能",
+                "人形机器人",
+                "机械臂",
+                "具身",
+                "robotics",
+                "robot",
+            ],
             &["机器人", "具身智能", "robotics", "robot", "cs.ro"],
         ),
         (
-            &["芯片", "半导体", "存储", "存储芯片", "内存", "显卡", "算力", "光刻", "晶圆", "dram", "nand", "hbm", "gpu", "cpu", "semiconductor"],
-            &["半导体", "芯片", "存储", "硬件", "semiconductor", "hardware", "chip"],
+            &[
+                "芯片",
+                "半导体",
+                "存储",
+                "存储芯片",
+                "内存",
+                "显卡",
+                "算力",
+                "光刻",
+                "晶圆",
+                "dram",
+                "nand",
+                "hbm",
+                "gpu",
+                "cpu",
+                "semiconductor",
+            ],
+            &[
+                "半导体",
+                "芯片",
+                "存储",
+                "硬件",
+                "semiconductor",
+                "hardware",
+                "chip",
+            ],
         ),
         (
-            &["大模型", "ai", "人工智能", "llm", "agent", "智能体", "多模态", "深度学习", "生成式", "算法"],
+            &[
+                "大模型",
+                "ai",
+                "人工智能",
+                "llm",
+                "agent",
+                "智能体",
+                "多模态",
+                "深度学习",
+                "生成式",
+                "算法",
+            ],
             &["ai", "llm", "大模型", "人工智能", "cs.ai", "cs.cl", "agent"],
         ),
         (
@@ -1140,7 +1710,18 @@ fn expand_topic_tokens(topic: &str) -> (Vec<String>, Vec<String>) {
             &["论文", "学术", "arxiv", "cs.ai", "cs.cl", "cs.ro"],
         ),
         (
-            &["开源", "工程", "架构", "编程", "开发", "后端", "前端", "软件", "云原生", "devops"],
+            &[
+                "开源",
+                "工程",
+                "架构",
+                "编程",
+                "开发",
+                "后端",
+                "前端",
+                "软件",
+                "云原生",
+                "devops",
+            ],
             &["开源", "工程", "架构", "编程", "软件", "github"],
         ),
         (
@@ -1148,19 +1729,71 @@ fn expand_topic_tokens(topic: &str) -> (Vec<String>, Vec<String>) {
             &["科技", "商业", "创业", "数码", "产品"],
         ),
         (
-            &["无人驾驶", "自动驾驶", "智驾", "智能驾驶", "智能汽车", "新能源车", "电动车", "车企", "robotaxi", "fsd", "autonomous", "ev"],
-            &["自动驾驶", "无人驾驶", "新能源车", "电动车", "ev", "cs.ro", "cs.cv", "nvidia", "机器人"],
+            &[
+                "无人驾驶",
+                "自动驾驶",
+                "智驾",
+                "智能驾驶",
+                "智能汽车",
+                "新能源车",
+                "电动车",
+                "车企",
+                "robotaxi",
+                "fsd",
+                "autonomous",
+                "ev",
+            ],
+            &[
+                "自动驾驶",
+                "无人驾驶",
+                "新能源车",
+                "电动车",
+                "ev",
+                "cs.ro",
+                "cs.cv",
+                "nvidia",
+                "机器人",
+            ],
         ),
         (
-            &["计算机视觉", "视觉", "感知", "激光雷达", "雷达", "多模态", "cv", "lidar", "vision"],
+            &[
+                "计算机视觉",
+                "视觉",
+                "感知",
+                "激光雷达",
+                "雷达",
+                "多模态",
+                "cv",
+                "lidar",
+                "vision",
+            ],
             &["cs.cv", "视觉", "多模态", "自动驾驶", "机器人"],
         ),
         (
-            &["安全", "网络安全", "漏洞", "攻防", "黑客", "security", "cyber"],
+            &[
+                "安全",
+                "网络安全",
+                "漏洞",
+                "攻防",
+                "黑客",
+                "security",
+                "cyber",
+            ],
             &["安全", "security", "cloudflare", "github"],
         ),
         (
-            &["生物", "医疗", "医药", "生命科学", "科学", "材料", "物理", "nature", "bio", "med"],
+            &[
+                "生物",
+                "医疗",
+                "医药",
+                "生命科学",
+                "科学",
+                "材料",
+                "物理",
+                "nature",
+                "bio",
+                "med",
+            ],
             &["生物", "科学", "nature", "科研", "前沿科技"],
         ),
     ];
@@ -1220,10 +1853,16 @@ pub fn match_catalog(topic: &str, max_candidates: usize) -> Vec<CatalogEntry> {
             }
         }
         for syn in &expanded_tokens {
-            if tags_lower.iter().any(|t| t == syn || t.contains(syn.as_str())) {
+            if tags_lower
+                .iter()
+                .any(|t| t == syn || t.contains(syn.as_str()))
+            {
                 score += 3;
             }
-            if kw_lower.iter().any(|k| k == syn || k.contains(syn.as_str())) {
+            if kw_lower
+                .iter()
+                .any(|k| k == syn || k.contains(syn.as_str()))
+            {
                 score += 2;
             }
         }
@@ -1324,8 +1963,7 @@ pub async fn discover_feeds(
         match joined {
             Ok((rank, Ok(feeds))) if !feeds.is_empty() => {
                 for mut feed in feeds {
-                    feed.already_subscribed =
-                        existing_set.contains(&normalize_feed_url(&feed.url));
+                    feed.already_subscribed = existing_set.contains(&normalize_feed_url(&feed.url));
                     collected.push((rank, feed));
                 }
             }
@@ -1389,15 +2027,31 @@ mod tests {
 </html>"#;
 
         let links = extract_feed_links(html, "https://example.com/posts/hello.html");
-        assert_eq!(links.len(), 3, "应精确提取 3 个有效且去重后的订阅链接：{links:?}");
-        assert_eq!(links[0], ("https://example.com/rss.xml".to_string(), "主站 RSS".to_string()));
+        assert_eq!(
+            links.len(),
+            3,
+            "应精确提取 3 个有效且去重后的订阅链接：{links:?}"
+        );
+        assert_eq!(
+            links[0],
+            (
+                "https://example.com/rss.xml".to_string(),
+                "主站 RSS".to_string()
+            )
+        );
         assert_eq!(
             links[1],
-            ("https://example.com/posts/blog/atom.xml".to_string(), "Blog Atom".to_string())
+            (
+                "https://example.com/posts/blog/atom.xml".to_string(),
+                "Blog Atom".to_string()
+            )
         );
         assert_eq!(
             links[2],
-            ("https://cdn.example.com/feed/latest.xml".to_string(), "协议相对".to_string())
+            (
+                "https://cdn.example.com/feed/latest.xml".to_string(),
+                "协议相对".to_string()
+            )
         );
     }
 
@@ -1407,7 +2061,9 @@ mod tests {
         assert!(!robotics.is_empty(), "机器人主题应命中内置目录");
         let urls: Vec<&str> = robotics.iter().map(|e| e.feed_url).collect();
         assert!(
-            urls.iter().any(|u| u.contains("robotics") || u.contains("cs.RO") || u.contains("therobotreport")),
+            urls.iter().any(|u| u.contains("robotics")
+                || u.contains("cs.RO")
+                || u.contains("therobotreport")),
             "应扩展命中 robotics / cs.RO 目录源：{urls:?}"
         );
 
@@ -1415,14 +2071,18 @@ mod tests {
         assert!(!chips.is_empty(), "芯片半导体主题应命中内置目录");
         let chip_urls: Vec<&str> = chips.iter().map(|e| e.feed_url).collect();
         assert!(
-            chip_urls.iter().any(|u| u.contains("semiengineering") || u.contains("tomshardware") || u.contains("ithome")),
+            chip_urls.iter().any(|u| u.contains("semiengineering")
+                || u.contains("tomshardware")
+                || u.contains("ithome")),
             "应扩展命中半导体与硬件源：{chip_urls:?}"
         );
 
         let llm = match_catalog("AI 大模型", 6);
         let llm_urls: Vec<&str> = llm.iter().map(|e| e.feed_url).collect();
         assert!(
-            llm_urls.iter().any(|u| u.contains("huggingface") || u.contains("openai") || u.contains("cs.AI")),
+            llm_urls
+                .iter()
+                .any(|u| u.contains("huggingface") || u.contains("openai") || u.contains("cs.AI")),
             "应扩展命中 AI/LLM 源：{llm_urls:?}"
         );
     }
@@ -1448,15 +2108,25 @@ mod tests {
             "sniff",
         )
         .unwrap();
-        assert_eq!(feed.name, "测试科技频道", "泛化 fallback 应回退使用频道标题");
+        assert_eq!(
+            feed.name, "测试科技频道",
+            "泛化 fallback 应回退使用频道标题"
+        );
         assert_eq!(feed.item_count, 1);
         assert_eq!(feed.latest_title, "第一篇有效文章");
         assert!(!feed.latest_published_at.is_empty());
 
         let empty_xml = r#"<rss version="2.0"><channel><title>空频道</title></channel></rss>"#;
         assert!(
-            build_validated_feed(empty_xml, "https://example.com/empty.xml", None, None, vec![], "direct")
-                .is_err(),
+            build_validated_feed(
+                empty_xml,
+                "https://example.com/empty.xml",
+                None,
+                None,
+                vec![],
+                "direct"
+            )
+            .is_err(),
             "无有效条目的空源必须拒绝"
         );
     }
@@ -1467,7 +2137,11 @@ mod tests {
         let mut seen = HashSet::new();
         for entry in CATALOG {
             assert!(entry.feed_url.starts_with("https://"));
-            assert!(seen.insert(normalize_feed_url(entry.feed_url)), "目录源不能重复：{}", entry.feed_url);
+            assert!(
+                seen.insert(normalize_feed_url(entry.feed_url)),
+                "目录源不能重复：{}",
+                entry.feed_url
+            );
         }
     }
 }

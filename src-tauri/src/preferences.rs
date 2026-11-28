@@ -1,7 +1,7 @@
 // 反馈与偏好：记录赞踩/短评，聚合同类反馈生成偏好提案，并按时间衰减生效。
 // 3.1A 起偏好支持任务级自然语言规则：task_id 隔离防串味、pinned 常驻、paused 临时暂停。
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -261,7 +261,11 @@ pub fn existing_feedback_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result
     let mut stmt = conn.prepare("SELECT 1 FROM feedbacks WHERE id = ?1")?;
     let mut existing = Vec::new();
     for id in ids {
-        if stmt.query_row(params![id], |_| Ok(())).optional()?.is_some() {
+        if stmt
+            .query_row(params![id], |_| Ok(()))
+            .optional()?
+            .is_some()
+        {
             existing.push(*id);
         }
     }
@@ -373,7 +377,12 @@ pub fn update(
                 pinned = COALESCE(?3, pinned),
                 paused = COALESCE(?4, paused)
           WHERE id = ?1",
-        params![id, rule, pinned.map(|value| value as i64), paused.map(|value| value as i64)],
+        params![
+            id,
+            rule,
+            pinned.map(|value| value as i64),
+            paused.map(|value| value as i64)
+        ],
     )?;
     Ok(affected > 0)
 }
@@ -533,10 +542,12 @@ mod tests {
         assert_eq!(proposal.evidence_count, 2);
         assert_eq!(proposal.evidence_items.len(), 2, "应写入完整 evidence 数组");
         assert_eq!(proposal.evidence_items[0].title, "t1");
-        assert!(proposal
-            .evidence_items
-            .iter()
-            .any(|entry| entry.action == "comment" && entry.comment.contains("融资")));
+        assert!(
+            proposal
+                .evidence_items
+                .iter()
+                .any(|entry| entry.action == "comment" && entry.comment.contains("融资"))
+        );
 
         // 提炼返回的 reason 必须写进 evidence JSON，供记忆页展示
         let evidence_raw: String = conn
@@ -588,7 +599,10 @@ mod tests {
         let removed = cancel_votes(&conn, 1, Some(brief_id)).unwrap();
         assert_eq!(removed, 2, "取消应删除该条目全部 up/down 残留行");
         assert!(list_brief_feedbacks(&conn, brief_id).unwrap().is_empty());
-        assert!(unaggregated_for_task(&conn, task_id).unwrap().is_empty(), "取消后未聚合集合应清空");
+        assert!(
+            unaggregated_for_task(&conn, task_id).unwrap().is_empty(),
+            "取消后未聚合集合应清空"
+        );
     }
 
     #[test]
@@ -610,7 +624,11 @@ mod tests {
 
         let states = list_brief_feedbacks(&conn, 0).unwrap();
         assert_eq!(states.len(), 2, "只汇总今天所有简报里的条目状态");
-        assert_eq!(states.iter().find(|s| s.item_id == 1).unwrap().kind, "up", "不应被昨天的 down 覆盖");
+        assert_eq!(
+            states.iter().find(|s| s.item_id == 1).unwrap().kind,
+            "up",
+            "不应被昨天的 down 覆盖"
+        );
         assert_eq!(states.iter().find(|s| s.item_id == 2).unwrap().kind, "down");
     }
 
@@ -650,7 +668,10 @@ mod tests {
         let rows = list(&conn).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].evidence_count, 2);
-        assert!(rows[0].evidence_items.is_empty(), "旧格式应解析为空证据数组");
+        assert!(
+            rows[0].evidence_items.is_empty(),
+            "旧格式应解析为空证据数组"
+        );
         assert_eq!(rows[0].rule_text, "旧规则");
     }
 
@@ -659,8 +680,24 @@ mod tests {
         let conn = memory_db();
         let task_a = insert_task(&conn, "任务A");
         let task_b = insert_task(&conn, "任务B");
-        insert_pref(&conn, "任务A专属：只看国产芯片", 0.2, Some(task_a), true, false, "datetime('now')");
-        insert_pref(&conn, "全局：少看政策通稿", -0.2, None, true, false, "datetime('now')");
+        insert_pref(
+            &conn,
+            "任务A专属：只看国产芯片",
+            0.2,
+            Some(task_a),
+            true,
+            false,
+            "datetime('now')",
+        );
+        insert_pref(
+            &conn,
+            "全局：少看政策通稿",
+            -0.2,
+            None,
+            true,
+            false,
+            "datetime('now')",
+        );
 
         let a: Vec<String> = active_for_task(&conn, task_a)
             .unwrap()
@@ -673,17 +710,42 @@ mod tests {
             .map(|p| p.target)
             .collect();
 
-        assert!(a.iter().any(|t| t.contains("任务A专属")), "任务A应看到自己的专属规则");
-        assert!(!b.iter().any(|t| t.contains("任务A专属")), "任务B绝不能串到任务A的规则");
-        assert!(a.iter().any(|t| t.contains("全局")), "全局规则应对所有任务生效");
+        assert!(
+            a.iter().any(|t| t.contains("任务A专属")),
+            "任务A应看到自己的专属规则"
+        );
+        assert!(
+            !b.iter().any(|t| t.contains("任务A专属")),
+            "任务B绝不能串到任务A的规则"
+        );
+        assert!(
+            a.iter().any(|t| t.contains("全局")),
+            "全局规则应对所有任务生效"
+        );
         assert!(b.iter().any(|t| t.contains("全局")));
     }
 
     #[test]
     fn pinned_never_decays_but_unpinned_decays() {
         let conn = memory_db();
-        insert_pref(&conn, "置顶规则", 0.2, None, true, false, "datetime('now','-40 days')");
-        insert_pref(&conn, "普通规则", 0.2, None, false, false, "datetime('now','-40 days')");
+        insert_pref(
+            &conn,
+            "置顶规则",
+            0.2,
+            None,
+            true,
+            false,
+            "datetime('now','-40 days')",
+        );
+        insert_pref(
+            &conn,
+            "普通规则",
+            0.2,
+            None,
+            false,
+            false,
+            "datetime('now','-40 days')",
+        );
 
         let active = active_for_task(&conn, 0).unwrap();
         let pinned = active.iter().find(|p| p.target == "置顶规则").unwrap();
@@ -696,8 +758,19 @@ mod tests {
     #[test]
     fn paused_preference_is_inactive_until_resumed() {
         let conn = memory_db();
-        let id = insert_pref(&conn, "临时暂停规则", 0.2, None, true, true, "datetime('now')");
-        assert!(active_for_task(&conn, 1).unwrap().is_empty(), "暂停后不参与权重");
+        let id = insert_pref(
+            &conn,
+            "临时暂停规则",
+            0.2,
+            None,
+            true,
+            true,
+            "datetime('now')",
+        );
+        assert!(
+            active_for_task(&conn, 1).unwrap().is_empty(),
+            "暂停后不参与权重"
+        );
 
         assert!(update(&conn, id, None, None, Some(false)).unwrap());
         let active = active_for_task(&conn, 1).unwrap();
@@ -710,7 +783,16 @@ mod tests {
         let conn = memory_db();
         let id = insert_pref(&conn, "旧文案", 0.2, None, false, false, "datetime('now')");
 
-        assert!(update(&conn, id, Some("新文案：多看一手基准测试"), Some(true), None).unwrap());
+        assert!(
+            update(
+                &conn,
+                id,
+                Some("新文案：多看一手基准测试"),
+                Some(true),
+                None
+            )
+            .unwrap()
+        );
         let row = &list(&conn).unwrap()[0];
         assert_eq!(row.rule_text, "新文案：多看一手基准测试");
         assert_eq!(row.target, "新文案：多看一手基准测试", "target 应同步更新");

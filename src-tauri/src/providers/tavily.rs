@@ -10,12 +10,8 @@ use crate::tools::web_fetch::strip_html;
 const ENDPOINT: &str = "https://api.tavily.com/search";
 
 /// 默认排除的低质聚合页与招聘站域名，避免污染行业情报结果
-const DEFAULT_EXCLUDE_DOMAINS: &[&str] = &[
-    "tavily.com",
-    "jobleads.com",
-    "indeed.com",
-    "glassdoor.com",
-];
+const DEFAULT_EXCLUDE_DOMAINS: &[&str] =
+    &["tavily.com", "jobleads.com", "indeed.com", "glassdoor.com"];
 
 pub async fn search(
     query: &str,
@@ -33,7 +29,14 @@ pub async fn search(
         return Err("Tavily 检索词为空".to_string());
     }
 
-    let body = build_body(query, limit, since_secs, domains, exclude_domains, search_depth);
+    let body = build_body(
+        query,
+        limit,
+        since_secs,
+        domains,
+        exclude_domains,
+        search_depth,
+    );
 
     let client = reqwest::Client::builder()
         .user_agent("InteBuddy/0.1 (local personal agent)")
@@ -137,9 +140,7 @@ fn build_body_at(
         if d.is_empty() {
             continue;
         }
-        let in_whitelist = domains
-            .iter()
-            .any(|w| w.trim().eq_ignore_ascii_case(&d));
+        let in_whitelist = domains.iter().any(|w| w.trim().eq_ignore_ascii_case(&d));
         if !in_whitelist && !merged_exclude.contains(&d) {
             merged_exclude.push(d);
         }
@@ -236,7 +237,10 @@ mod tests {
         );
         assert_eq!(body["topic"], "news");
         assert_eq!(body["days"], 10);
-        assert!(body.get("start_date").is_none(), "短窗 news 模式使用 days，不混用 start_date");
+        assert!(
+            body.get("start_date").is_none(),
+            "短窗 news 模式使用 days，不混用 start_date"
+        );
         assert_eq!(body["include_domains"][0], "example.com");
         assert_eq!(body["search_depth"], "advanced");
         let excludes: Vec<&str> = body["exclude_domains"]

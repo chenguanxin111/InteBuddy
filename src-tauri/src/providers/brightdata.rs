@@ -278,8 +278,8 @@ pub fn parse_response(
     search_mode: &str,
     now: DateTime<Utc>,
 ) -> Result<Vec<NewItem>, String> {
-    let parsed: Value =
-        serde_json::from_str(raw_json).map_err(|e| format!("Bright Data 响应不是合法 JSON: {e}"))?;
+    let parsed: Value = serde_json::from_str(raw_json)
+        .map_err(|e| format!("Bright Data 响应不是合法 JSON: {e}"))?;
     let root = unwrap_payload_root(parsed);
 
     let is_web = search_mode.trim().eq_ignore_ascii_case("web");
@@ -304,9 +304,7 @@ pub fn parse_response(
         for entry in entries {
             let title = str_field(entry, &["title", "headline"]).to_string();
             let link = str_field(entry, &["link", "url"]).to_string();
-            if title.is_empty()
-                || !(link.starts_with("http://") || link.starts_with("https://"))
-            {
+            if title.is_empty() || !(link.starts_with("http://") || link.starts_with("https://")) {
                 continue;
             }
             let url_norm = normalize_url(&link);
@@ -465,15 +463,8 @@ mod tests {
         assert!(zh_news.contains("num=20"));
         assert!(zh_news.contains("site%3Areuters.com+OR+site%3Atechcrunch.com"));
 
-        let en_web = build_google_url(
-            "Waymo Robotaxi",
-            5,
-            Some(now - 3600),
-            &[],
-            "web",
-            now,
-        )
-        .unwrap();
+        let en_web =
+            build_google_url("Waymo Robotaxi", 5, Some(now - 3600), &[], "web", now).unwrap();
         assert!(en_web.contains("hl=en"));
         assert!(en_web.contains("gl=us"));
         assert!(!en_web.contains("tbm=nws"));

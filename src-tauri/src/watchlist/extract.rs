@@ -39,7 +39,10 @@ pub fn validate_refine_result(raw: RefineResult, item_count: usize) -> RefineRes
     let mut used = std::collections::HashSet::new();
     for u in raw.updates {
         if u.index >= item_count {
-            crate::logging::warn(&format!("微调补丁 index {} 越界（共 {item_count} 项），已忽略", u.index));
+            crate::logging::warn(&format!(
+                "微调补丁 index {} 越界（共 {item_count} 项），已忽略",
+                u.index
+            ));
             continue;
         }
         // 分级可选：填了就必须是合法值，非法则整条忽略；不填表示只改备注/窗口/理由
@@ -47,7 +50,10 @@ pub fn validate_refine_result(raw: RefineResult, item_count: usize) -> RefineRes
             Some(p) => {
                 let p = p.trim().to_uppercase();
                 if !matches!(p.as_str(), "P0" | "P1" | "P2") {
-                    crate::logging::warn(&format!("微调补丁 index {} 分级非法「{p}」，已忽略该条", u.index));
+                    crate::logging::warn(&format!(
+                        "微调补丁 index {} 分级非法「{p}」，已忽略该条",
+                        u.index
+                    ));
                     continue;
                 }
                 Some(p)
@@ -60,9 +66,18 @@ pub fn validate_refine_result(raw: RefineResult, item_count: usize) -> RefineRes
         updates.push(DraftUpdate {
             index: u.index,
             priority,
-            triage_reason: u.triage_reason.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            notes: u.notes.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            estimated_window: u.estimated_window.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            triage_reason: u
+                .triage_reason
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            notes: u
+                .notes
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            estimated_window: u
+                .estimated_window
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         });
     }
     let mut remove_indices: Vec<usize> = raw
@@ -99,10 +114,18 @@ pub fn parse_extract_json(content: &str) -> Vec<PreviewItem> {
     let text = strip_fences(content);
     let value: Value = serde_json::from_str(text)
         .or_else(|_| {
-            let start = text.find('{').ok_or_else(|| serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData, "no json object")))?;
-            let end = text.rfind('}').ok_or_else(|| serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData, "no json end")))?;
+            let start = text.find('{').ok_or_else(|| {
+                serde_json::Error::io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "no json object",
+                ))
+            })?;
+            let end = text.rfind('}').ok_or_else(|| {
+                serde_json::Error::io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "no json end",
+                ))
+            })?;
             serde_json::from_str(&text[start..=end])
         })
         .unwrap_or(Value::Null);
@@ -119,13 +142,16 @@ pub fn parse_extract_json(content: &str) -> Vec<PreviewItem> {
                 return None;
             }
             let priority = normalize_priority(&as_string(v.get("priority")));
-            let month = v.get("estimatedMonth").and_then(|m| m.as_i64()).and_then(|m| {
-                if (1..=12).contains(&m) {
-                    Some(m as i32)
-                } else {
-                    None
-                }
-            });
+            let month = v
+                .get("estimatedMonth")
+                .and_then(|m| m.as_i64())
+                .and_then(|m| {
+                    if (1..=12).contains(&m) {
+                        Some(m as i32)
+                    } else {
+                        None
+                    }
+                });
             Some(PreviewItem {
                 name,
                 category: optional_string(v.get("category")),
@@ -182,7 +208,11 @@ pub fn parse_refine_json(content: &str) -> RefineResult {
     let remove_indices: Vec<usize> = value
         .get("removeIndices")
         .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64().map(|n| n as usize))
+                .collect()
+        })
         .unwrap_or_default();
     RefineResult {
         reply,
@@ -341,7 +371,9 @@ pub async fn extract_async(
         }
     }
     if ok == 0 {
-        return Err(format!("全部 {failed} 个批次均抽取失败，未得到任何赛事条目；请检查模型配置或换一份清单再试"));
+        return Err(format!(
+            "全部 {failed} 个批次均抽取失败，未得到任何赛事条目；请检查模型配置或换一份清单再试"
+        ));
     }
     Ok((all, ok, failed))
 }
@@ -499,11 +531,41 @@ mod tests {
         let raw = RefineResult {
             reply: "done".to_string(),
             updates: vec![
-                DraftUpdate { index: 0, priority: Some("p0".to_string()), triage_reason: None, notes: None, estimated_window: None },
-                DraftUpdate { index: 9, priority: Some("P0".to_string()), triage_reason: None, notes: None, estimated_window: None }, // 越界
-                DraftUpdate { index: 1, priority: Some("P9".to_string()), triage_reason: None, notes: None, estimated_window: None }, // 非法
-                DraftUpdate { index: 2, priority: Some(" P1 ".to_string()), triage_reason: Some("  ".to_string()), notes: Some("备注".to_string()), estimated_window: None },
-                DraftUpdate { index: 2, priority: Some("P2".to_string()), triage_reason: None, notes: None, estimated_window: None }, // 重复 index
+                DraftUpdate {
+                    index: 0,
+                    priority: Some("p0".to_string()),
+                    triage_reason: None,
+                    notes: None,
+                    estimated_window: None,
+                },
+                DraftUpdate {
+                    index: 9,
+                    priority: Some("P0".to_string()),
+                    triage_reason: None,
+                    notes: None,
+                    estimated_window: None,
+                }, // 越界
+                DraftUpdate {
+                    index: 1,
+                    priority: Some("P9".to_string()),
+                    triage_reason: None,
+                    notes: None,
+                    estimated_window: None,
+                }, // 非法
+                DraftUpdate {
+                    index: 2,
+                    priority: Some(" P1 ".to_string()),
+                    triage_reason: Some("  ".to_string()),
+                    notes: Some("备注".to_string()),
+                    estimated_window: None,
+                },
+                DraftUpdate {
+                    index: 2,
+                    priority: Some("P2".to_string()),
+                    triage_reason: None,
+                    notes: None,
+                    estimated_window: None,
+                }, // 重复 index
             ],
             remove_indices: vec![1, 9, 1], // 9 越界，1 重复
         };

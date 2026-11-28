@@ -1,7 +1,7 @@
 // 供应商三级配额管理台账：月度总额度 / 每日软上限 / 单次任务每源上限
 // 数据存于 provider_usage 表，策略覆写存于 settings 表（0 表示不限制）。
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::settings;
 
@@ -148,11 +148,7 @@ pub fn usage_on_day(conn: &Connection, provider_id: &str, today: &str) -> QuotaU
 }
 
 /// 返回日剩余与月剩余中的较小值；均不限制时返回 None
-pub fn remaining_daily_monthly(
-    conn: &Connection,
-    provider_id: &str,
-    today: &str,
-) -> Option<u32> {
+pub fn remaining_daily_monthly(conn: &Connection, provider_id: &str, today: &str) -> Option<u32> {
     let usage = usage_on_day(conn, provider_id, today);
     match (usage.daily_remaining, usage.monthly_remaining) {
         (Some(d), Some(m)) => Some(d.min(m)),
@@ -266,9 +262,15 @@ mod tests {
         assert_eq!(usage.monthly_remaining, Some(1));
 
         // 日剩余 2、月剩余 1、单任务剩余 3 -> 取最小值 1
-        assert_eq!(remaining_for_task(&conn, "tavily", "2026-11-27", 0), Some(1));
+        assert_eq!(
+            remaining_for_task(&conn, "tavily", "2026-11-27", 0),
+            Some(1)
+        );
         // 单任务已用 3 -> 剩余 0
-        assert_eq!(remaining_for_task(&conn, "tavily", "2026-11-27", 3), Some(0));
+        assert_eq!(
+            remaining_for_task(&conn, "tavily", "2026-11-27", 3),
+            Some(0)
+        );
 
         // 0 表示不限制
         save_policy(&conn, "tavily", Some(0), Some(0), Some(0)).unwrap();

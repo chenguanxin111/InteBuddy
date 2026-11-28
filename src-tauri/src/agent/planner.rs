@@ -188,8 +188,12 @@ pub fn arxiv_english_phrases(query: &str) -> Vec<String> {
 
 /// 精简 google_news 检索词：去除布尔连接符与多余引号，保留 2-4 个核心词段，避免长串 AND 导致空结果或风控
 pub fn sanitize_google_news_query(raw: &str) -> String {
-    let cleaned = raw
-        .replace(['"', '\'', '“', '”', '(', ')', '（', '）', ',', '，', '、', ';', '；'], " ");
+    let cleaned = raw.replace(
+        [
+            '"', '\'', '“', '”', '(', ')', '（', '）', ',', '，', '、', ';', '；',
+        ],
+        " ",
+    );
     let terms: Vec<&str> = cleaned
         .split_whitespace()
         .filter(|token| {
@@ -322,12 +326,7 @@ pub fn normalize_plan(
                 } else {
                     task.keywords.clone()
                 };
-                terms
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                terms.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
             };
             if default_query.trim().is_empty() {
                 continue;
@@ -512,7 +511,11 @@ pub fn compute_provider_budgets(
             };
             let mut comm_max_left = combined_cap;
             for &id in &active_community {
-                let per_cap = if active_community.len() >= 2 { 1 } else { comm_max_left };
+                let per_cap = if active_community.len() >= 2 {
+                    1
+                } else {
+                    comm_max_left
+                };
                 let cap = hard_caps[id].min(per_cap).min(comm_max_left);
                 maxes.insert(id, cap);
                 comm_max_left = comm_max_left.saturating_sub(cap);
@@ -690,9 +693,8 @@ pub fn rebalance_plan_queries(
     for q in queries {
         let max_q = max_map.get(q.provider_id.as_str()).copied().unwrap_or(0);
         let cur = counts.get(&q.provider_id).copied().unwrap_or(0);
-        let comm_blocked = has_non_community_budget
-            && is_community_source(&q.provider_id)
-            && comm_total >= 2;
+        let comm_blocked =
+            has_non_community_budget && is_community_source(&q.provider_id) && comm_total >= 2;
         if cur < max_q && !comm_blocked {
             *counts.entry(q.provider_id.clone()).or_insert(0) += 1;
             if is_community_source(&q.provider_id) {
@@ -849,14 +851,19 @@ pub async fn plan_queries(
                 normalized.queries =
                     rebalance_plan_queries(normalized.queries, available, &budgets);
                 if normalized.queries.is_empty() {
-                    crate::logging::warn("查询规划降级：模型返回合法 JSON 但校验后没有任何有效子查询（全为假 id 或不合法信源）");
+                    crate::logging::warn(
+                        "查询规划降级：模型返回合法 JSON 但校验后没有任何有效子查询（全为假 id 或不合法信源）",
+                    );
                     (fallback(), true)
                 } else {
                     (normalized, false)
                 }
             }
             Err(e) => {
-                crate::logging::warn(&format!("查询规划降级：模型输出 JSON 解析失败 - {e}；原始输出片段：{}", truncate_plan(&content, 500)));
+                crate::logging::warn(&format!(
+                    "查询规划降级：模型输出 JSON 解析失败 - {e}；原始输出片段：{}",
+                    truncate_plan(&content, 500)
+                ));
                 (fallback(), true)
             }
         },
@@ -987,7 +994,8 @@ mod tests {
             "缺少 4-6 路多视角查询与 angle 标注规则"
         );
         assert!(
-            PLANNER_PROMPT.contains("recentBriefTitles") && PLANNER_PROMPT.contains("today")
+            PLANNER_PROMPT.contains("recentBriefTitles")
+                && PLANNER_PROMPT.contains("today")
                 && PLANNER_PROMPT.contains("避免重复检索"),
             "缺少参考当前日期与上期标题的历史防重规则"
         );
@@ -1030,9 +1038,17 @@ mod tests {
             {"providerId":"tavily","query":"f"},
             {"providerId":"arxiv","query":"GPT-5 release"}
         ]}"#;
-        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &sample_providers());
+        let plan = normalize_plan(
+            parse_plan(raw).unwrap(),
+            &sample_task(),
+            &sample_providers(),
+        );
         assert_eq!(plan.queries.len(), 5);
-        assert!(plan.queries.iter().all(|q| q.provider_id != "unknown_source"));
+        assert!(
+            plan.queries
+                .iter()
+                .all(|q| q.provider_id != "unknown_source")
+        );
         assert!(plan.queries.iter().all(|q| q.provider_id != "exa"));
     }
 
@@ -1047,7 +1063,11 @@ mod tests {
             {"providerId":"tavily","query":"f"},
             {"providerId":"tavily","query":"g"}
         ]}"#;
-        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &sample_providers());
+        let plan = normalize_plan(
+            parse_plan(raw).unwrap(),
+            &sample_task(),
+            &sample_providers(),
+        );
         assert_eq!(plan.queries.len(), 6, "子查询上限应提升到 6 路");
     }
 
@@ -1073,7 +1093,11 @@ mod tests {
         let raw = r#"{"rationale":"测试","queries":[
             {"providerId":"zhihu_global","query":"存储芯片","domains":["zhihu.com","evil.com"]}
         ]}"#;
-        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &domain_providers());
+        let plan = normalize_plan(
+            parse_plan(raw).unwrap(),
+            &sample_task(),
+            &domain_providers(),
+        );
         assert!(
             plan.queries[0].domains.is_empty(),
             "zhihu_global 必须清空模型编造的 domains，执行时仅用用户自配域名"
@@ -1085,7 +1109,11 @@ mod tests {
         let raw = r#"{"rationale":"测试","queries":[
             {"providerId":"tavily","query":"存储芯片","domains":["a.com","b.com","c.com","d.com","https://bad.com","bad domain.com","no-dot"]}
         ]}"#;
-        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &domain_providers());
+        let plan = normalize_plan(
+            parse_plan(raw).unwrap(),
+            &sample_task(),
+            &domain_providers(),
+        );
         assert_eq!(
             plan.queries[0].domains,
             vec!["a.com", "b.com", "c.com"],
@@ -1105,10 +1133,15 @@ mod tests {
         let phrases = arxiv_english_phrases("large language model");
         assert_eq!(phrases, vec!["large language model"]);
 
-        let phrases = arxiv_english_phrases("large language model, machine learning OR deep neural networks");
+        let phrases =
+            arxiv_english_phrases("large language model, machine learning OR deep neural networks");
         assert_eq!(
             phrases,
-            vec!["large language model", "machine learning", "deep neural networks"]
+            vec![
+                "large language model",
+                "machine learning",
+                "deep neural networks"
+            ]
         );
 
         let phrases = arxiv_english_phrases("大模型 large language model 研究");
@@ -1120,7 +1153,11 @@ mod tests {
         let raw = r#"{"rationale":"测试","queries":[
             {"providerId":"arxiv","query":"large language model"}
         ]}"#;
-        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &sample_providers());
+        let plan = normalize_plan(
+            parse_plan(raw).unwrap(),
+            &sample_task(),
+            &sample_providers(),
+        );
         let q = arxiv_query_of(&plan).unwrap();
         assert_eq!(q, "all:\"large language model\"");
         assert!(!q.contains("all:\"large\""));
@@ -1132,7 +1169,11 @@ mod tests {
         let raw = r#"{"rationale":"测试","queries":[
             {"providerId":"arxiv","query":"固态电池 2026 量产 GPT-5 release"}
         ]}"#;
-        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &sample_providers());
+        let plan = normalize_plan(
+            parse_plan(raw).unwrap(),
+            &sample_task(),
+            &sample_providers(),
+        );
         let q = arxiv_query_of(&plan).unwrap();
         assert_eq!(q, "all:\"GPT-5 release\"");
         assert!(!q.contains("固态电池"));
@@ -1140,8 +1181,11 @@ mod tests {
         let chinese_only = r#"{"rationale":"测试","queries":[
             {"providerId":"arxiv","query":"固态电池 量产"}
         ]}"#;
-        let plan =
-            normalize_plan(parse_plan(chinese_only).unwrap(), &sample_task(), &sample_providers());
+        let plan = normalize_plan(
+            parse_plan(chinese_only).unwrap(),
+            &sample_task(),
+            &sample_providers(),
+        );
         let q = arxiv_query_of(&plan).unwrap();
         assert!(q.contains("open source model"));
 
@@ -1154,7 +1198,10 @@ mod tests {
             &no_english_task,
             &sample_providers(),
         );
-        assert!(arxiv_query_of(&plan).is_none(), "无英文关键词时不应产生 arXiv 查询");
+        assert!(
+            arxiv_query_of(&plan).is_none(),
+            "无英文关键词时不应产生 arXiv 查询"
+        );
     }
 
     #[test]
@@ -1189,7 +1236,11 @@ mod tests {
         let raw = r#"{"rationale":"测试","queries":[
             {"providerId":"tavily","query":"大模型 发布"}
         ]}"#;
-        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &sample_providers());
+        let plan = normalize_plan(
+            parse_plan(raw).unwrap(),
+            &sample_task(),
+            &sample_providers(),
+        );
         assert_eq!(plan.queries.len(), 2);
         assert!(arxiv_query_of(&plan).is_some(), "漏掉的 arXiv 应被自动补全");
         let arxiv = arxiv_query_of(&plan).unwrap();
@@ -1201,7 +1252,11 @@ mod tests {
         let raw = r#"{"rationale":"测试","queries":[
             {"providerId":"arxiv","query":"GPT-5","domains":["openai.com"]}
         ]}"#;
-        let plan = normalize_plan(parse_plan(raw).unwrap(), &sample_task(), &sample_providers());
+        let plan = normalize_plan(
+            parse_plan(raw).unwrap(),
+            &sample_task(),
+            &sample_providers(),
+        );
         assert!(plan.queries[0].domains.is_empty());
     }
 
@@ -1220,7 +1275,11 @@ mod tests {
             sample_item("arxiv", "短摘要", "https://arxiv.org/abs/1"),
             sample_item("tavily", "短摘要", "not-a-url"),
             sample_item("tavily", &"完整摘要".repeat(30), "https://example.com/a"),
-            sample_item("tavily", "摘要被截断，后面还有更多内容……", "https://example.com/b"),
+            sample_item(
+                "tavily",
+                "摘要被截断，后面还有更多内容……",
+                "https://example.com/b",
+            ),
             sample_item("tavily", "短摘要", "https://example.com/c"),
         ];
         let picked = pick_enrichment_candidates(&candidates, 3);
@@ -1233,7 +1292,11 @@ mod tests {
         let mut candidates: Vec<Candidate> = (0..10)
             .map(|i| sample_item("tavily", &long, &format!("https://example.com/{i}")))
             .collect();
-        candidates.push(sample_item("tavily", "短摘要", "https://example.com/beyond-ten"));
+        candidates.push(sample_item(
+            "tavily",
+            "短摘要",
+            "https://example.com/beyond-ten",
+        ));
         let picked = pick_enrichment_candidates(&candidates, 3);
         assert!(picked.is_empty(), "超过前 10 条的候选不应被选中");
     }
@@ -1300,8 +1363,10 @@ mod tests {
         rem.insert("brightdata".to_string(), Some(1));
         rem.insert("tavily".to_string(), Some(3));
         let budgets = compute_provider_budgets(&mixed, &rem, 6);
-        let by_id: HashMap<&str, &ProviderBudget> =
-            budgets.iter().map(|b| (b.provider_id.as_str(), b)).collect();
+        let by_id: HashMap<&str, &ProviderBudget> = budgets
+            .iter()
+            .map(|b| (b.provider_id.as_str(), b))
+            .collect();
         assert_eq!(by_id["brightdata"].max_queries, 1, "应受剩余配额 1 裁剪");
         assert!(by_id["tavily"].max_queries <= 3);
         assert_eq!(by_id["rss"].max_queries, 1);
@@ -1360,11 +1425,21 @@ mod tests {
         let balanced = rebalance_plan_queries(skewed, &available, &budgets);
         let count_of = |id: &str| balanced.iter().filter(|q| q.provider_id == id).count();
         assert_eq!(count_of("tavily"), 2, "tavily 不得超出 max_queries=2");
-        assert_eq!(count_of("brightdata"), 2, "溢出查询应优先均衡分摊到 brightdata");
+        assert_eq!(
+            count_of("brightdata"),
+            2,
+            "溢出查询应优先均衡分摊到 brightdata"
+        );
         assert_eq!(count_of("zhihu_global"), 1, "剩余 1 路可落到中文兼容源");
         assert_eq!(count_of("arxiv"), 0, "绝不把纯中文查询重分配给 arxiv");
-        let zhihu_q = balanced.iter().find(|q| q.provider_id == "zhihu_global").unwrap();
-        assert!(zhihu_q.domains.is_empty(), "重分配到 zhihu_global 时必须清空 domains");
+        let zhihu_q = balanced
+            .iter()
+            .find(|q| q.provider_id == "zhihu_global")
+            .unwrap();
+        assert!(
+            zhihu_q.domains.is_empty(),
+            "重分配到 zhihu_global 时必须清空 domains"
+        );
     }
 
     #[test]
@@ -1392,7 +1467,10 @@ mod tests {
             1
         );
         assert_eq!(
-            balanced.iter().filter(|q| q.provider_id == "tavily").count(),
+            balanced
+                .iter()
+                .filter(|q| q.provider_id == "tavily")
+                .count(),
             1,
             "溢出的 arXiv 论文查询不得被重分配给 tavily"
         );

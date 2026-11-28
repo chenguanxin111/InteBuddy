@@ -3,8 +3,7 @@
 
 use serde::Serialize;
 
-const USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) InteBuddy/0.1 Safari/537.36";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) InteBuddy/0.1 Safari/537.36";
 
 /// 单页最多读取 2MB，防止大文件把内存撑爆
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -29,7 +28,10 @@ pub async fn fetch_webpage(url: &str, max_chars: usize) -> Result<FetchedPage, S
 
     let mut res = client
         .get(url)
-        .header("Accept", "text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.5")
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.5",
+        )
         .send()
         .await
         .map_err(|e| format!("抓取网页失败: {e}"))?;
@@ -150,15 +152,7 @@ fn strip_main_block(html: &str) -> String {
 fn strip_html_inner(html: &str, keep_header: bool) -> String {
     let mut cleaned = html.to_string();
     for tag in [
-        "script",
-        "style",
-        "nav",
-        "footer",
-        "head",
-        "svg",
-        "noscript",
-        "aside",
-        "form",
+        "script", "style", "nav", "footer", "head", "svg", "noscript", "aside", "form",
     ] {
         cleaned = remove_block(&cleaned, tag);
     }
@@ -436,7 +430,10 @@ mod tests {
         assert!(!is_supported_content_type("application/pdf"));
         assert!(!is_supported_content_type("image/png"));
         assert!(!is_supported_content_type("application/octet-stream"));
-        assert!(!is_supported_content_type(""), "缺少 Content-Type 时无法确认类型，应拒绝");
+        assert!(
+            !is_supported_content_type(""),
+            "缺少 Content-Type 时无法确认类型，应拒绝"
+        );
     }
 
     #[test]
@@ -515,7 +512,10 @@ mod tests {
 </body></html>"#
         );
         let text = extract_main_text(&html, 3000);
-        assert!(text.contains("关键数据和完整分析"), "应选中最长的 article: {text}");
+        assert!(
+            text.contains("关键数据和完整分析"),
+            "应选中最长的 article: {text}"
+        );
         assert!(!text.contains("顶部广告"), "不应选中短广告 article: {text}");
     }
 
@@ -529,7 +529,13 @@ mod tests {
 </article></body></html>"#
         );
         let text = extract_main_text(&html, 3000);
-        assert!(text.contains("文章大标题"), "article 内 header 标题应保留: {text}");
-        assert!(text.contains("2026-11-25"), "article 内时间信息应保留: {text}");
+        assert!(
+            text.contains("文章大标题"),
+            "article 内 header 标题应保留: {text}"
+        );
+        assert!(
+            text.contains("2026-11-25"),
+            "article 内时间信息应保留: {text}"
+        );
     }
 }

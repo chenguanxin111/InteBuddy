@@ -84,8 +84,8 @@ pub fn parse_text(bytes: &[u8]) -> Result<ParsedDocument, String> {
 pub fn parse_spreadsheet(bytes: &[u8]) -> Result<ParsedDocument, String> {
     let cursor = Cursor::new(bytes.to_vec());
     use calamine::Reader;
-    let mut workbook = calamine::open_workbook_auto_from_rs(cursor)
-        .map_err(|e| format!("读取表格失败：{e}"))?;
+    let mut workbook =
+        calamine::open_workbook_auto_from_rs(cursor).map_err(|e| format!("读取表格失败：{e}"))?;
     let sheet_names = workbook.sheet_names().to_vec();
     let sheet_count = sheet_names.len();
     let mut lines: Vec<String> = Vec::new();
@@ -148,10 +148,10 @@ pub fn extract_docx_text(xml: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
 
     // 表格状态
-    let mut table_depth: usize = 0;    // 当前是否在表格内（嵌套表格计数）
-    let mut in_row = false;            // 是否在 <w:tr> 内
+    let mut table_depth: usize = 0; // 当前是否在表格内（嵌套表格计数）
+    let mut in_row = false; // 是否在 <w:tr> 内
     let mut row_cells: Vec<String> = Vec::new(); // 当前行的单元格文本
-    let mut cell = String::new();      // 当前单元格/段落累积文本
+    let mut cell = String::new(); // 当前单元格/段落累积文本
     let mut in_text = false;
 
     fn flush_line(buf: &mut String, out: &mut Vec<String>) {
@@ -174,20 +174,18 @@ pub fn extract_docx_text(xml: &str) -> Vec<String> {
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(ref e)) => {
-                match local_name(e).as_str() {
-                    "tbl" => table_depth += 1,
-                    "tr" => {
-                        in_row = true;
-                        row_cells.clear();
-                    }
-                    "tc" => cell.clear(),
-                    "t" => in_text = true,
-                    "tab" => cell.push('\t'),
-                    "br" | "cr" => cell.push(' '),
-                    _ => {}
+            Ok(Event::Start(ref e)) => match local_name(e).as_str() {
+                "tbl" => table_depth += 1,
+                "tr" => {
+                    in_row = true;
+                    row_cells.clear();
                 }
-            }
+                "tc" => cell.clear(),
+                "t" => in_text = true,
+                "tab" => cell.push('\t'),
+                "br" | "cr" => cell.push(' '),
+                _ => {}
+            },
             Ok(Event::Empty(ref e)) => {
                 match local_name(e).as_str() {
                     "t" => {} // 空文本节点
@@ -324,7 +322,8 @@ mod tests {
             zip.start_file("xl/workbook.xml", options).unwrap();
             let workbook_xml = "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"竞赛\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
             zip.write_all(workbook_xml.as_bytes()).unwrap();
-            zip.start_file("xl/_rels/workbook.xml.rels", options).unwrap();
+            zip.start_file("xl/_rels/workbook.xml.rels", options)
+                .unwrap();
             zip.write_all(br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#).unwrap();
             zip.start_file("xl/worksheets/sheet1.xml", options).unwrap();
             let sheet_xml = "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>名称</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>级别</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>蓝桥杯</t></is></c><c r=\"B2\" t=\"inlineStr\"><is><t>国家级</t></is></c></row></sheetData></worksheet>";
@@ -332,8 +331,16 @@ mod tests {
             zip.finish().unwrap();
         }
         let doc = parse_document("竞赛.xlsx", &buf).unwrap();
-        assert!(doc.lines.iter().any(|l| l.contains("名称") && l.contains("级别")));
-        assert!(doc.lines.iter().any(|l| l.contains("蓝桥杯") && l.contains("国家级")));
+        assert!(
+            doc.lines
+                .iter()
+                .any(|l| l.contains("名称") && l.contains("级别"))
+        );
+        assert!(
+            doc.lines
+                .iter()
+                .any(|l| l.contains("蓝桥杯") && l.contains("国家级"))
+        );
         assert!(doc.text.contains("蓝桥杯"));
     }
 

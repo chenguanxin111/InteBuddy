@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS runs (
   status      TEXT NOT NULL DEFAULT 'running',         -- running / success / partial / failed
   started_at  TEXT NOT NULL DEFAULT (datetime('now')),
   finished_at TEXT,
-  error       TEXT
+  error       TEXT,
+  trace_json  TEXT                                     -- JSON 数组：本轮 Agent 执行轨迹与结构化明细
 );
 
 CREATE TABLE IF NOT EXISTS run_items (

@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 
 use crate::llm::{self, ChatContext, ToolCall};
 use crate::runner;
 use crate::settings::LlmConfig;
-use crate::watchlist::store::{list_all_active_items, list_watchlists, WatchlistItemRow};
+use crate::watchlist::store::{WatchlistItemRow, list_all_active_items, list_watchlists};
 use crate::{logging, providers, settings, tasks, tools};
 
 /// 单轮对话最多执行 6 轮工具调用；第 7 次调用强制不带 tools，直接基于证据总结
@@ -376,13 +376,7 @@ pub async fn run(
                 }
             };
             emit_step(
-                app,
-                request_id,
-                session_id,
-                &mut steps,
-                &step_id,
-                &label,
-                status,
+                app, request_id, session_id, &mut steps, &step_id, &label, status,
             );
             // 工具结果（含结构化错误）一律回喂给模型，绝不中断整轮对话
             messages.push(json!({
@@ -571,7 +565,10 @@ fn load_task_catalog(db: &Arc<Mutex<Connection>>) -> String {
 /// 画像读取结构化 UserProfile 拼出的完整背景文本，保持全系统单一真相。
 fn load_profile_and_sources(db: &Arc<Mutex<Connection>>) -> (String, String) {
     let Ok(conn) = db.lock() else {
-        return ("（读取画像失败）".to_string(), "（读取信源失败）".to_string());
+        return (
+            "（读取画像失败）".to_string(),
+            "（读取信源失败）".to_string(),
+        );
     };
     let profile_text = settings::get_user_profile(&conn).full_text();
     let profile = if profile_text.trim().is_empty() {
@@ -601,7 +598,8 @@ fn load_rss_catalog(db: &Arc<Mutex<Connection>>) -> String {
         return "（读取 RSS 列表失败）".to_string();
     };
     if feeds.is_empty() {
-        return "（暂无已启用的 RSS 订阅源，探讨新任务时可主动调用 discover_rss 为用户推荐）".to_string();
+        return "（暂无已启用的 RSS 订阅源，探讨新任务时可主动调用 discover_rss 为用户推荐）"
+            .to_string();
     }
     feeds
         .iter()
@@ -1023,7 +1021,9 @@ async fn execute_tool(
             tool_propose_preference_update(db, args, proposals, request_id)
         }
         "propose_profile_update" => tool_propose_profile_update(db, args, proposals, request_id),
-        "propose_watchlist_triage" => tool_propose_watchlist_triage(db, args, proposals, request_id),
+        "propose_watchlist_triage" => {
+            tool_propose_watchlist_triage(db, args, proposals, request_id)
+        }
         "propose_rss_feeds" => {
             tool_propose_rss_feeds(db, args, proposals, request_id, verified_rss).await
         }
@@ -1169,8 +1169,10 @@ async fn tool_search_intel(db: &Arc<Mutex<Connection>>, args: &Value) -> Result<
     let (configs, available_ids, quota_ok_ids, exhausted_ids) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let configs = providers::load_configs(&conn);
-        let available_ids: Vec<String> =
-            providers::available(&conn).into_iter().map(|item| item.id).collect();
+        let available_ids: Vec<String> = providers::available(&conn)
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
         let mut quota_ok_ids = Vec::new();
         let mut exhausted_ids = Vec::new();
         for id in &available_ids {
@@ -1195,7 +1197,10 @@ async fn tool_search_intel(db: &Arc<Mutex<Connection>>, args: &Value) -> Result<
     let sources = match plan_sources(provider.as_deref(), &quota_ok_ids) {
         Ok(sources) => sources,
         Err(message) => {
-            let final_msg = if provider.is_none() && !available_ids.is_empty() && !exhausted_ids.is_empty() {
+            let final_msg = if provider.is_none()
+                && !available_ids.is_empty()
+                && !exhausted_ids.is_empty()
+            {
                 format!(
                     "当前可用联网情报源（{}）今日或本月配额均已用满，请明日再试或在设置页调整配额上限。",
                     exhausted_ids.join("、")
@@ -1400,7 +1405,11 @@ async fn tool_query_watchlist(db: &Arc<Mutex<Connection>>, args: &Value) -> Resu
                 a.exact_deadline
                     .is_none()
                     .cmp(&b.exact_deadline.is_none())
-                    .then_with(|| a.exact_deadline.as_deref().cmp(&b.exact_deadline.as_deref()))
+                    .then_with(|| {
+                        a.exact_deadline
+                            .as_deref()
+                            .cmp(&b.exact_deadline.as_deref())
+                    })
             })
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -1531,7 +1540,9 @@ fn tool_propose_task_change(
         let available = providers::available(&conn);
         let draft = if action == "update" {
             let Some(id) = task_id else {
-                return Ok(json!({ "error": "修改任务必须提供 task_id，请从系统提示词的任务清单中取精确 id" }));
+                return Ok(
+                    json!({ "error": "修改任务必须提供 task_id，请从系统提示词的任务清单中取精确 id" }),
+                );
             };
             match tasks::load_draft(&conn, id).map_err(|e| e.to_string())? {
                 Some(draft) => draft,
@@ -1592,7 +1603,10 @@ fn tool_propose_task_change(
     if action == "update" {
         // 修改任务时若显式换了信源：只保留当前可用源；全部不可用时保留原信源并提示
         if let Some(value) = arg_str_vec(args, "sources").filter(|values| !values.is_empty()) {
-            let allowed: Vec<&str> = available.iter().map(|provider| provider.id.as_str()).collect();
+            let allowed: Vec<&str> = available
+                .iter()
+                .map(|provider| provider.id.as_str())
+                .collect();
             let filtered: Vec<String> = value
                 .into_iter()
                 .filter(|source| allowed.contains(&source.as_str()))
@@ -1710,9 +1724,11 @@ fn tool_propose_preference_update(
         };
         let conn = db.lock().map_err(|e| e.to_string())?;
         let name: Option<String> = conn
-            .query_row("SELECT name FROM tasks WHERE id = ?1", rusqlite::params![id], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT name FROM tasks WHERE id = ?1",
+                rusqlite::params![id],
+                |row| row.get(0),
+            )
             .optional()
             .map_err(|e| e.to_string())?;
         match name {
@@ -2216,7 +2232,11 @@ async fn tool_control_task(
             }))
         }
         _ => {
-            let target = if action == "pause" { "paused" } else { "active" };
+            let target = if action == "pause" {
+                "paused"
+            } else {
+                "active"
+            };
             if status == target {
                 return Ok(json!({
                     "taskId": task_id,
@@ -2304,7 +2324,10 @@ mod tests {
     #[test]
     fn parse_args_tolerates_invalid_json() {
         assert_eq!(parse_args(""), json!({}));
-        assert_eq!(parse_args("{\"query\":\"固态电池\"}"), json!({"query": "固态电池"}));
+        assert_eq!(
+            parse_args("{\"query\":\"固态电池\"}"),
+            json!({"query": "固态电池"})
+        );
         assert_eq!(parse_args("not-json"), json!({"_raw": "not-json"}));
     }
 
@@ -2357,26 +2380,36 @@ mod tests {
 
     #[test]
     fn warning_label_marks_structured_failures() {
-        assert!(tool_warning_label("fetch_webpage", &json!({ "error": "抓取失败" }))
-            .unwrap()
-            .contains("抓取失败"));
-        assert!(tool_warning_label(
-            "search_intel",
-            &json!({ "count": 0, "message": "没有可用源", "results": [], "errors": [] })
-        )
-        .is_some());
-        assert!(tool_warning_label(
-            "search_intel",
-            &json!({ "count": 0, "results": [], "errors": ["tavily: 超时"] })
-        )
-        .is_some());
+        assert!(
+            tool_warning_label("fetch_webpage", &json!({ "error": "抓取失败" }))
+                .unwrap()
+                .contains("抓取失败")
+        );
+        assert!(
+            tool_warning_label(
+                "search_intel",
+                &json!({ "count": 0, "message": "没有可用源", "results": [], "errors": [] })
+            )
+            .is_some()
+        );
+        assert!(
+            tool_warning_label(
+                "search_intel",
+                &json!({ "count": 0, "results": [], "errors": ["tavily: 超时"] })
+            )
+            .is_some()
+        );
         // 正常结果不应被误标为失败
-        assert!(tool_warning_label(
-            "search_intel",
-            &json!({ "count": 3, "results": [{}, {}, {}], "errors": [] })
-        )
-        .is_none());
-        assert!(tool_warning_label("query_watchlist", &json!({ "count": 0, "items": [] })).is_none());
+        assert!(
+            tool_warning_label(
+                "search_intel",
+                &json!({ "count": 3, "results": [{}, {}, {}], "errors": [] })
+            )
+            .is_none()
+        );
+        assert!(
+            tool_warning_label("query_watchlist", &json!({ "count": 0, "items": [] })).is_none()
+        );
     }
 
     #[tokio::test]
@@ -2580,7 +2613,10 @@ mod tests {
         assert!(result.get("error").is_none(), "不应报错：{result}");
         assert_eq!(proposals.len(), 1);
         let draft = &proposals[0].payload["draft"];
-        assert_eq!(draft["goal"], "盯住 HBM 与 DDR5 价格与扩产信号，排除营销通稿");
+        assert_eq!(
+            draft["goal"],
+            "盯住 HBM 与 DDR5 价格与扩产信号，排除营销通稿"
+        );
         assert_eq!(
             draft["angles"],
             json!(["产能与扩产", "价格趋势", "技术路线"])
@@ -2782,11 +2818,7 @@ mod tests {
         assert!(proposals.is_empty());
     }
 
-    fn seed_task(
-        db: &Arc<Mutex<Connection>>,
-        blocks: Vec<String>,
-        freq_days: Vec<i64>,
-    ) -> i64 {
+    fn seed_task(db: &Arc<Mutex<Connection>>, blocks: Vec<String>, freq_days: Vec<i64>) -> i64 {
         let mut conn = db.lock().unwrap();
         let draft = llm::TaskDraft {
             name: "存储芯片动向".to_string(),

@@ -123,7 +123,7 @@ use rusqlite::Connection;
 
 use crate::providers::ProviderConfig;
 use crate::settings::LlmConfig;
-use state_machine::{parse_date, TimeInfo};
+use state_machine::{TimeInfo, parse_date};
 
 /// 单条核验结果（返回给前端展示）
 #[derive(Debug, Clone, Serialize)]
@@ -156,10 +156,13 @@ pub async fn probe_and_persist(
         && parse_date(item.exact_deadline.as_deref())
             .map(|d| d < today)
             .unwrap_or(false);
-    let effective_deadline = fields
-        .exact_deadline
-        .clone()
-        .or_else(|| if old_deadline_is_stale { None } else { item.exact_deadline.clone() });
+    let effective_deadline = fields.exact_deadline.clone().or_else(|| {
+        if old_deadline_is_stale {
+            None
+        } else {
+            item.exact_deadline.clone()
+        }
+    });
 
     let info = TimeInfo {
         estimated_month,
@@ -168,11 +171,13 @@ pub async fn probe_and_persist(
         cancelled_this_year: fields.cancelled_this_year,
         just_probed: true,
     };
-    let (new_state, next_check_at) = state_machine::next_state(today, &item.priority, &item.state, &info);
+    let (new_state, next_check_at) =
+        state_machine::next_state(today, &item.priority, &item.state, &info);
 
     // 官方延期使截止日回到 7 天外时重置提醒阶梯
     let new_deadline = parse_date(effective_deadline.as_deref());
-    let reminded = state_machine::stage_after_new_deadline(today, new_deadline, item.reminded_stage);
+    let reminded =
+        state_machine::stage_after_new_deadline(today, new_deadline, item.reminded_stage);
 
     let checked_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     {
@@ -209,7 +214,9 @@ pub async fn probe_and_persist(
 /// 核验失败：按 now + 6h 退避（保留时分秒），绝不改动已有字段。
 pub fn backoff_failed(db: &Arc<Mutex<Connection>>, item_id: i64) {
     let now = Local::now();
-    let retry = (now + Duration::hours(6)).format("%Y-%m-%d %H:%M:%S").to_string();
+    let retry = (now + Duration::hours(6))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
     let checked_at = now.format("%Y-%m-%d %H:%M:%S").to_string();
     if let Ok(conn) = db.lock() {
         let _ = store::mark_check_failed(&conn, item_id, &retry, &checked_at);
@@ -234,9 +241,16 @@ pub fn refresh_schedule(db: &Arc<Mutex<Connection>>, today: NaiveDate) {
             if let Some(d) = deadline {
                 if (today - d).num_days() > 14 {
                     let month_hint = item.estimated_month.or(old_month);
-                    let (state, next) = state_machine::rollover_state(today, &item.priority, month_hint);
+                    let (state, next) =
+                        state_machine::rollover_state(today, &item.priority, month_hint);
                     if let Ok(conn) = db.lock() {
-                        let _ = store::rollover_item(&conn, item.id, &state, next.as_deref(), month_hint);
+                        let _ = store::rollover_item(
+                            &conn,
+                            item.id,
+                            &state,
+                            next.as_deref(),
+                            month_hint,
+                        );
                     }
                     continue;
                 }

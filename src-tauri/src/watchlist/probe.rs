@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use chrono::{Datelike, NaiveDate};
 use serde_json::Value;
 
-use super::state_machine::{parse_date, DATE_FMT};
+use super::state_machine::{DATE_FMT, parse_date};
 use super::store::WatchlistItemRow;
 use crate::llm;
 use crate::providers::{self, ProviderConfig, SearchRequest};
@@ -110,7 +110,9 @@ pub async fn probe_item(
     let mut fetched_official = false;
 
     for source in sources.iter().take(2) {
-        let Some(pcfg) = configs.get(*source) else { continue };
+        let Some(pcfg) = configs.get(*source) else {
+            continue;
+        };
         let request = SearchRequest {
             query: query.clone(),
             limit: 5,
@@ -125,15 +127,14 @@ pub async fn probe_item(
             Ok(list) => {
                 search_hits += list.len();
                 for it in list.iter() {
-                    evidence.push_str(&format!(
-                        "- {} | {}\n  {}\n",
-                        it.title, it.url, it.snippet
-                    ));
+                    evidence.push_str(&format!("- {} | {}\n  {}\n", it.title, it.url, it.snippet));
                 }
                 // 对高可信官网结果最多补抓 1 条正文
                 if !fetched_official {
                     if let Some(pick) = list.iter().find(|it| looks_official(&it.url, item)) {
-                        if trusted_url.is_none() || trusted_url.as_deref() != Some(pick.url.as_str()) {
+                        if trusted_url.is_none()
+                            || trusted_url.as_deref() != Some(pick.url.as_str())
+                        {
                             if let Ok(page) = web_fetch::fetch_webpage(&pick.url, 2500).await {
                                 trusted_url = Some(page.final_url.clone());
                                 evidence.push_str(&format!(
@@ -166,7 +167,13 @@ pub async fn probe_item(
     // 3) 结构化 + 代码校验
     let raw = structured_extract(cfg, item, today, &evidence, false).await?;
     let base_url = trusted_url.as_deref().or(item.verified_url.as_deref());
-    Ok(validate(raw.fields, item, today, &evidence, base_url.unwrap_or("")))
+    Ok(validate(
+        raw.fields,
+        item,
+        today,
+        &evidence,
+        base_url.unwrap_or(""),
+    ))
 }
 
 // ---------- 检索词 ----------
@@ -266,7 +273,9 @@ async fn structured_extract(
     allow_need_search: bool,
 ) -> Result<RawExtract, String> {
     let state_hint = match item.state.as_str() {
-        "UNLOCATED" => "尚在摸底：重点定位官网入口与往年常规月份窗口；若只有往年已过期通知，只提取月份规律，exactDeadline 必须留空。",
+        "UNLOCATED" => {
+            "尚在摸底：重点定位官网入口与往年常规月份窗口；若只有往年已过期通知，只提取月份规律，exactDeadline 必须留空。"
+        }
         "DORMANT" => "远期休眠：只关注是否出现新一年度报名窗口。",
         _ => "已在窗口期：重点关注最新公告、报名开始与截止是否变动、是否延期或停办。",
     };
@@ -316,7 +325,10 @@ fn parse_extract(content: &str) -> RawExtract {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
         },
-        need_search: value.get("needSearch").and_then(|v| v.as_bool()).unwrap_or(false),
+        need_search: value
+            .get("needSearch")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
     }
 }
 
@@ -539,7 +551,9 @@ mod tests {
 
     #[test]
     fn parse_extract_handles_fences_and_null() {
-        let raw = parse_extract("```json\n{\"estimatedMonth\":3,\"exactDeadline\":null,\"needSearch\":true}\n```");
+        let raw = parse_extract(
+            "```json\n{\"estimatedMonth\":3,\"exactDeadline\":null,\"needSearch\":true}\n```",
+        );
         assert_eq!(raw.fields.estimated_month, Some(3));
         assert_eq!(raw.fields.exact_deadline, None);
         assert!(raw.need_search);

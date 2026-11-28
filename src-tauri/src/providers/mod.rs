@@ -10,8 +10,8 @@ pub mod rss;
 pub mod tavily;
 pub mod zhihu;
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use rusqlite::Connection;
@@ -464,7 +464,11 @@ pub fn save_config(
     daily_quota_limit: Option<u32>,
     per_task_limit: Option<u32>,
 ) -> rusqlite::Result<()> {
-    settings::set(conn, &enabled_key(id), if enabled { "true" } else { "false" })?;
+    settings::set(
+        conn,
+        &enabled_key(id),
+        if enabled { "true" } else { "false" },
+    )?;
 
     if let Some(key) = api_key {
         let key = key.trim();
@@ -678,10 +682,7 @@ pub fn normalize_date(raw: &str) -> String {
     }
     // 有些订阅源会写错星期几，忽略逗号前的星期再试一次
     if let Some((_, rest)) = raw.split_once(',') {
-        if let Ok(dt) = chrono::DateTime::parse_from_str(
-            rest.trim(),
-            "%d %b %Y %H:%M:%S %z",
-        ) {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(rest.trim(), "%d %b %Y %H:%M:%S %z") {
             return dt.with_timezone(&chrono::Utc).to_rfc3339();
         }
     }
@@ -836,7 +837,10 @@ mod tests {
         };
 
         assert_eq!(ids(&conn), vec!["arxiv".to_string()]);
-        assert!(!ids(&conn).contains(&"rss".to_string()), "没有订阅源时 RSS 不应算可用信源");
+        assert!(
+            !ids(&conn).contains(&"rss".to_string()),
+            "没有订阅源时 RSS 不应算可用信源"
+        );
         assert!(!ids(&conn).contains(&"tavily".to_string()));
 
         // 添加并启用一条订阅源后，RSS 才进入可用清单
@@ -845,7 +849,10 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(ids(&conn).contains(&"rss".to_string()), "启用订阅源后 RSS 应可用");
+        assert!(
+            ids(&conn).contains(&"rss".to_string()),
+            "启用订阅源后 RSS 应可用"
+        );
 
         save_config(
             &conn,
@@ -872,8 +879,12 @@ mod tests {
     fn zhihu_dive_counter_resets_across_days() {
         let conn = memory_db();
         assert_eq!(zhihu_dive_used(&conn), 0);
-        settings::set(&conn, ZHIHU_DIVE_DAY_KEY, &chrono::Local::now().format("%Y-%m-%d").to_string())
-            .unwrap();
+        settings::set(
+            &conn,
+            ZHIHU_DIVE_DAY_KEY,
+            &chrono::Local::now().format("%Y-%m-%d").to_string(),
+        )
+        .unwrap();
         settings::set(&conn, ZHIHU_DIVE_COUNT_KEY, "7").unwrap();
         assert_eq!(zhihu_dive_used(&conn), 7);
         assert_eq!(record_zhihu_dive(&conn).unwrap(), 8);
@@ -885,7 +896,11 @@ mod tests {
     fn split_list_accepts_chinese_and_english_separators() {
         assert_eq!(
             split_list("a.com，b.com; c.com"),
-            vec!["a.com".to_string(), "b.com".to_string(), "c.com".to_string()]
+            vec![
+                "a.com".to_string(),
+                "b.com".to_string(),
+                "c.com".to_string()
+            ]
         );
     }
 

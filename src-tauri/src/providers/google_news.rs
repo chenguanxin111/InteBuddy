@@ -1,13 +1,13 @@
 // Google 新闻 RSS 适配器：零密钥实时新闻源
 // 支持中英文自动路由、时间窗参数 + 本地兜底、提取真实媒体名（<source>）、
-// 离线解包经典 Google News 跳转链接，以及严格的连接/读流超时与有限重试机制。
+// 离线解包经典 Google News 跳转链接、在线解析新版跳转链接，以及严格的连接/读流超时与有限重试机制。
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::events::Event;
 
 use super::{fingerprint, is_recent, normalize_date, normalize_url};
 use crate::items::NewItem;
@@ -29,8 +29,12 @@ const RETRY_BUDGET_SECS: u64 = 32;
 /// 单次 RSS 响应体上限 2MB
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-const USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) InteBuddy/0.1 Safari/537.36";
+/// 新版 Google News 跳转链接在线解析超时（秒）
+const RESOLVE_TIMEOUT_SECS: u64 = 8;
+const RESOLVE_CONNECT_TIMEOUT_SECS: u64 = 5;
+const BATCHEXECUTE_URL: &str = "https://news.google.com/_/DotsSplashUi/data/batchexecute";
+
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) InteBuddy/0.1 Safari/537.36";
 
 enum GoogleNewsError {
     Retryable(String),
@@ -74,21 +78,19 @@ pub async fn search(
         }
         attempts_done += 1;
 
-        let result = match tokio::time::timeout(
-            remaining,
-            fetch_once(&client, &url, limit, since_secs),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                last_error = format!(
-                    "Google 新闻请求超过 {}s 重试预算，已放弃",
-                    RETRY_BUDGET_SECS
-                );
-                break;
-            }
-        };
+        let result =
+            match tokio::time::timeout(remaining, fetch_once(&client, &url, limit, since_secs))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    last_error = format!(
+                        "Google 新闻请求超过 {}s 重试预算，已放弃",
+                        RETRY_BUDGET_SECS
+                    );
+                    break;
+                }
+            };
 
         match result {
             Ok(items) => return Ok(items),
@@ -226,10 +228,7 @@ fn when_clause(since_secs: Option<i64>, now_secs: i64) -> Option<&'static str> {
 
 /// 构造 Google News RSS 搜索 URL：含中文自动走 zh-CN，纯英文走 en-US，并附加时间窗指令
 pub fn build_search_url(query: &str, since_secs: Option<i64>, now_secs: i64) -> String {
-    let cleaned = query
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let cleaned = query.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut full_query = cleaned.clone();
     if !full_query.to_ascii_lowercase().contains("when:") {
         if let Some(when) = when_clause(since_secs, now_secs) {
@@ -283,7 +282,9 @@ pub fn decode_google_news_url(raw: &str) -> String {
 
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(token.trim_end_matches('='))
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(token.trim_end_matches('=')));
+        .or_else(|_| {
+            base64::engine::general_purpose::STANDARD_NO_PAD.decode(token.trim_end_matches('='))
+        });
     let Ok(bytes) = decoded else {
         return trimmed.to_string();
     };
@@ -299,7 +300,10 @@ fn extract_embedded_http_url(bytes: &[u8]) -> Option<String> {
     for needle in [b"https://".as_slice(), b"http://".as_slice()] {
         let mut start = 0;
         while start + needle.len() <= bytes.len() {
-            let Some(rel) = bytes[start..].windows(needle.len()).position(|w| w == needle) else {
+            let Some(rel) = bytes[start..]
+                .windows(needle.len())
+                .position(|w| w == needle)
+            else {
                 break;
             };
             let pos = start + rel;
@@ -321,6 +325,239 @@ fn extract_embedded_http_url(bytes: &[u8]) -> Option<String> {
                 }
             }
             start = pos + 1;
+        }
+    }
+    None
+}
+
+/// 将 Google News 跳转链接解析成真实媒体 URL。
+/// 经典 token 可离线解包；新版 `AU_yqL` token 需要先取签名，再调用 Google 的
+/// batchexecute 接口。任何一步失败都回退原链接，避免拖垮精读流程。
+pub async fn resolve_google_news_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let offline = decode_google_news_url(trimmed);
+    if offline != trimmed {
+        return offline;
+    }
+
+    let Some(article_id) = google_news_article_id(trimmed) else {
+        return trimmed.to_string();
+    };
+
+    match resolve_google_news_online(trimmed, &article_id).await {
+        Ok(url) => url,
+        Err(err) => {
+            crate::logging::warn(&format!("Google 新闻链接解析失败: {err}"));
+            trimmed.to_string()
+        }
+    }
+}
+
+fn google_news_article_id(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host.ends_with("news.google.com") {
+        return None;
+    }
+
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let id = *segments.last()?;
+    let parent = *segments.get(segments.len().checked_sub(2)?)?;
+    if matches!(parent, "articles" | "read") && !id.is_empty() {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+async fn resolve_google_news_online(source_url: &str, article_id: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(RESOLVE_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(RESOLVE_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .map_err(|e| format!("创建 Google 新闻解析客户端失败: {e}"))?;
+
+    let page_url = params_page_url(source_url, article_id)?;
+    let page = client
+        .get(page_url)
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.5",
+        )
+        .send()
+        .await
+        .map_err(|e| format!("请求 Google 新闻文章页失败: {e}"))?;
+    if !page.status().is_success() {
+        return Err(format!(
+            "Google 新闻文章页返回 HTTP {}",
+            page.status().as_u16()
+        ));
+    }
+
+    let html = page
+        .text()
+        .await
+        .map_err(|e| format!("读取 Google 新闻文章页失败: {e}"))?;
+    let timestamp = extract_attr(&html, "data-n-a-ts")
+        .ok_or_else(|| "Google 新闻文章页缺少 data-n-a-ts".to_string())?;
+    let signature = extract_attr(&html, "data-n-a-sg")
+        .ok_or_else(|| "Google 新闻文章页缺少 data-n-a-sg".to_string())?;
+    let payload = build_resolve_payload(article_id, &timestamp, &signature)?;
+
+    let response = client
+        .post(BATCHEXECUTE_URL)
+        .header(reqwest::header::REFERER, "https://news.google.com/")
+        .form(&[("f.req", payload)])
+        .send()
+        .await
+        .map_err(|e| format!("请求 Google 新闻解析接口失败: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Google 新闻解析接口返回 HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+
+    let text = response
+        .text()
+        .await
+        .map_err(|e| format!("读取 Google 新闻解析结果失败: {e}"))?;
+    parse_batchexecute_response(&text)
+        .ok_or_else(|| "Google 新闻解析结果中没有真实链接".to_string())
+}
+
+fn params_page_url(source_url: &str, article_id: &str) -> Result<String, String> {
+    let (hl, gl, ceid) = locale_from_source(source_url);
+    let mut url = reqwest::Url::parse("https://news.google.com/rss/articles/")
+        .map_err(|e| format!("构造 Google 新闻文章页 URL 失败: {e}"))?;
+    url.path_segments_mut()
+        .map_err(|_| "构造 Google 新闻文章页 URL 失败".to_string())?
+        .push(article_id);
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("hl", &hl);
+        pairs.append_pair("gl", &gl);
+        pairs.append_pair("ceid", &ceid);
+    }
+    Ok(url.to_string())
+}
+
+fn locale_from_source(source_url: &str) -> (String, String, String) {
+    let mut hl = "en-US".to_string();
+    let mut gl = "US".to_string();
+    let mut ceid = "US:en".to_string();
+    if let Ok(url) = reqwest::Url::parse(source_url) {
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "hl" => hl = value.into_owned(),
+                "gl" => gl = value.into_owned(),
+                "ceid" => ceid = value.into_owned(),
+                _ => {}
+            }
+        }
+    }
+    (hl, gl, ceid)
+}
+
+fn extract_attr(html: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = html.find(&needle)? + needle.len();
+    let end = html[start..].find('"')?;
+    Some(html[start..start + end].to_string())
+}
+
+fn build_resolve_payload(
+    article_id: &str,
+    timestamp: &str,
+    signature: &str,
+) -> Result<String, String> {
+    let context = serde_json::json!([
+        [
+            "X",
+            "X",
+            ["X", "X"],
+            null,
+            null,
+            1,
+            1,
+            "US:en",
+            null,
+            1,
+            null,
+            null,
+            null,
+            null,
+            null,
+            0,
+            1
+        ],
+        "X",
+        "X",
+        1,
+        [1, 1, 1],
+        1,
+        1,
+        null,
+        0,
+        0,
+        null,
+        0
+    ]);
+    let timestamp = match timestamp.parse::<i64>() {
+        Ok(value) => serde_json::Value::from(value),
+        Err(_) => serde_json::Value::String(timestamp.to_string()),
+    };
+    let inner = serde_json::json!(["garturlreq", context, article_id, timestamp, signature]);
+    let inner_json = serde_json::to_string(&inner)
+        .map_err(|e| format!("序列化 Google 新闻解析请求失败: {e}"))?;
+    let request = serde_json::json!([[["Fbv4je", inner_json, null, "0"]]]);
+    serde_json::to_string(&request).map_err(|e| format!("序列化 Google 新闻解析请求失败: {e}"))
+}
+
+fn parse_batchexecute_response(text: &str) -> Option<String> {
+    let body = match text.find(")]}'") {
+        Some(index) => &text[index + 4..],
+        None => text,
+    };
+    let body = body.trim_start();
+    let rows: serde_json::Value = serde_json::from_str(body).ok()?;
+
+    for row in rows.as_array()? {
+        let Some(row) = row.as_array() else {
+            continue;
+        };
+        if row.len() < 3 {
+            continue;
+        }
+        if row[0].as_str() != Some("wrb.fr") && row[1].as_str() != Some("Fbv4je") {
+            continue;
+        }
+        let Some(payload) = row[2].as_str() else {
+            continue;
+        };
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        let Some(parts) = payload.as_array() else {
+            continue;
+        };
+        if parts.first().and_then(|value| value.as_str()) != Some("garturlres") {
+            continue;
+        }
+        let Some(url) = parts.get(1).and_then(|value| value.as_str()) else {
+            continue;
+        };
+        if reqwest::Url::parse(url).is_ok() {
+            return Some(url.to_string());
         }
     }
     None
@@ -560,5 +797,41 @@ mod tests {
         assert_eq!(items[0].url, target);
         assert_eq!(items[0].url_norm, target);
         assert_eq!(items[0].published_at, "2026-11-26T08:30:00+00:00");
+    }
+
+    #[test]
+    fn extracts_google_news_article_id_and_signature_attrs() {
+        let raw = "https://news.google.com/rss/articles/CBMiabc123?oc=5";
+        assert_eq!(google_news_article_id(raw).as_deref(), Some("CBMiabc123"));
+
+        let html = r#"<c-wiz><div data-n-a-ts="1795866069" data-n-a-sg="AdwtSYPPdiZHWlzJuWltBbWw6o3G"></div></c-wiz>"#;
+        assert_eq!(
+            extract_attr(html, "data-n-a-ts").as_deref(),
+            Some("1795866069")
+        );
+        assert_eq!(
+            extract_attr(html, "data-n-a-sg").as_deref(),
+            Some("AdwtSYPPdiZHWlzJuWltBbWw6o3G")
+        );
+    }
+
+    #[test]
+    fn builds_batchexecute_payload_with_signature() {
+        let payload = build_resolve_payload("CBMiabc123", "1795866069", "sig-value").unwrap();
+        assert!(payload.starts_with("[[[\"Fbv4je\",\"[\\\"garturlreq\\\""));
+        assert!(payload.contains("CBMiabc123"));
+        assert!(payload.contains("1795866069"));
+        assert!(payload.contains("sig-value"));
+    }
+
+    #[test]
+    fn parses_batchexecute_response_for_publisher_url() {
+        let body = r#")]}'
+
+[["wrb.fr","Fbv4je","[\"garturlres\",\"https://tech.cnr.cn/techgd/20261127/t20261127_527885591.shtml\",1]",null,null,null,"0"],["di",31]]"#;
+        assert_eq!(
+            parse_batchexecute_response(body).as_deref(),
+            Some("https://tech.cnr.cn/techgd/20261127/t20261127_527885591.shtml")
+        );
     }
 }

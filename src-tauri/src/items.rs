@@ -1,6 +1,6 @@
 // 情报条目的入库与查询
 
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 
 /// 待入库的规范化条目
@@ -168,7 +168,12 @@ pub fn pushed_within_days_for_task(
                AND (i.url_norm = ?2 OR i.title_fp = ?3)
                AND b.created_at >= datetime('now', ?4)
         )",
-        params![task_id, url_norm, title_fp, format!("-{} days", days.max(1))],
+        params![
+            task_id,
+            url_norm,
+            title_fp,
+            format!("-{} days", days.max(1))
+        ],
         |row| row.get(0),
     )
 }
@@ -201,7 +206,10 @@ mod tests {
     fn dedupes_by_normalized_url_and_title() {
         let conn = memory_db();
 
-        assert_eq!(insert_many(&conn, &[sample("https://a.com/1", "Paper A")]).unwrap(), 1);
+        assert_eq!(
+            insert_many(&conn, &[sample("https://a.com/1", "Paper A")]).unwrap(),
+            1
+        );
         // 同一链接，仅多了跟踪参数
         assert_eq!(
             insert_many(&conn, &[sample("https://a.com/1?utm_source=x", "Paper A2")]).unwrap(),
@@ -213,7 +221,10 @@ mod tests {
             0
         );
         // 全新内容
-        assert_eq!(insert_many(&conn, &[sample("https://c.com/3", "Paper B")]).unwrap(), 1);
+        assert_eq!(
+            insert_many(&conn, &[sample("https://c.com/3", "Paper B")]).unwrap(),
+            1
+        );
         assert_eq!(count(&conn).unwrap(), 2);
     }
 
@@ -255,13 +266,23 @@ mod tests {
 
         push_into_brief(&conn, id, 3);
         assert!(
-            pushed_within_days(&conn, "https://a.com/1", &crate::providers::fingerprint("Paper A"), 30)
-                .unwrap(),
+            pushed_within_days(
+                &conn,
+                "https://a.com/1",
+                &crate::providers::fingerprint("Paper A"),
+                30
+            )
+            .unwrap(),
             "3 天前推送过，应判定为重复"
         );
         assert!(
-            !pushed_within_days(&conn, "https://b.com/2", &crate::providers::fingerprint("Other"), 30)
-                .unwrap(),
+            !pushed_within_days(
+                &conn,
+                "https://b.com/2",
+                &crate::providers::fingerprint("Other"),
+                30
+            )
+            .unwrap(),
             "未推送过的条目不应判定为重复"
         );
 
@@ -270,8 +291,13 @@ mod tests {
         let id2 = id_by_url_norm(&conn2, "https://a.com/1").unwrap().unwrap();
         push_into_brief(&conn2, id2, 40);
         assert!(
-            !pushed_within_days(&conn2, "https://a.com/1", &crate::providers::fingerprint("Paper A"), 30)
-                .unwrap(),
+            !pushed_within_days(
+                &conn2,
+                "https://a.com/1",
+                &crate::providers::fingerprint("Paper A"),
+                30
+            )
+            .unwrap(),
             "40 天前推送过，超出 30 天窗口，不应判定为重复"
         );
     }
@@ -283,9 +309,11 @@ mod tests {
         let item_id = id_by_url_norm(&conn, "https://a.com/1").unwrap().unwrap();
         let title_fp = crate::providers::fingerprint("Paper A");
 
-        conn.execute("INSERT INTO tasks (name) VALUES ('任务A')", []).unwrap();
+        conn.execute("INSERT INTO tasks (name) VALUES ('任务A')", [])
+            .unwrap();
         let task_a = conn.last_insert_rowid();
-        conn.execute("INSERT INTO tasks (name) VALUES ('任务B')", []).unwrap();
+        conn.execute("INSERT INTO tasks (name) VALUES ('任务B')", [])
+            .unwrap();
         let task_b = conn.last_insert_rowid();
 
         push_into_brief_for_task(&conn, task_a, item_id, 3);

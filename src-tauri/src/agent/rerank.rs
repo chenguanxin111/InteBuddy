@@ -11,7 +11,7 @@ use crate::llm;
 use crate::settings::LlmConfig;
 use crate::tasks::TaskConfig;
 
-use super::planner::{arxiv_english_phrases, PlannerProvider};
+use super::planner::{PlannerProvider, arxiv_english_phrases};
 
 // ---------- 容错反序列化 ----------
 
@@ -455,7 +455,8 @@ pub fn validate_decision(
             c.detail["recommendReason"] = json!(item.recommend_reason);
             c.detail["eventGroup"] = json!(item.event_group);
             c.detail["mergedIds"] = json!(clean_merged);
-            c.detail["sourceTier"] = json!(normalize_source_tier(&item.source_tier, &base.item.source));
+            c.detail["sourceTier"] =
+                json!(normalize_source_tier(&item.source_tier, &base.item.source));
             // 探索位最多 1 条：超出或开关关闭时强制为 false
             let is_exploration = exploration_enabled && item.is_exploration && !exploration_used;
             if is_exploration {
@@ -480,7 +481,10 @@ pub fn validate_decision(
         None
     };
     if degraded {
-        crate::logging::warn(&format!("语义重排校验未通过：{}", degrade_reason.as_deref().unwrap_or("未知")));
+        crate::logging::warn(&format!(
+            "语义重排校验未通过：{}",
+            degrade_reason.as_deref().unwrap_or("未知")
+        ));
     }
 
     // 7) 缺口诊断与精读点名：followUpQueries 复用信源/arXiv 校验（上限 3 条），
@@ -604,7 +608,11 @@ pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool)
             if picked_ids.contains(&c.id) || !can_pick_explore(c, community_count, paper_count) {
                 continue;
             }
-            let title_hits = c.detail.get("titleHits").and_then(|v| v.as_i64()).unwrap_or(0);
+            let title_hits = c
+                .detail
+                .get("titleHits")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
             if title_hits == 0 {
                 let mut e = c.clone();
                 e.detail["exploration"] = json!(true);
@@ -615,7 +623,8 @@ pub fn rule_based_selection(candidates: &[Candidate], exploration_enabled: bool)
         }
         if explore.is_none() {
             for c in candidates {
-                if picked_ids.contains(&c.id) || !can_pick_explore(c, community_count, paper_count) {
+                if picked_ids.contains(&c.id) || !can_pick_explore(c, community_count, paper_count)
+                {
                     continue;
                 }
                 let mut e = c.clone();
@@ -691,13 +700,28 @@ async fn request_decision_with_timeout(
                 });
                 if include_stage_a_hints {
                     if let Some(obj) = item.as_object_mut() {
-                        if let Some(v) = c.detail.get("eventGroup").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        if let Some(v) = c
+                            .detail
+                            .get("eventGroup")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
                             obj.insert("eventGroup".to_string(), json!(v));
                         }
-                        if let Some(v) = c.detail.get("sourceTier").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        if let Some(v) = c
+                            .detail
+                            .get("sourceTier")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
                             obj.insert("sourceTier".to_string(), json!(v));
                         }
-                        if let Some(v) = c.detail.get("recommendReason").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        if let Some(v) = c
+                            .detail
+                            .get("recommendReason")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
                             obj.insert("recommendReason".to_string(), json!(v));
                         }
                     }
@@ -722,14 +746,9 @@ async fn request_decision_with_timeout(
     .to_string();
 
     // 流式接收 + 空闲/总超时：长 JSON 或推理模型持续吐字期间不会被硬超时提前掐断
-    let content = llm::json_completion_stream(
-        cfg,
-        system,
-        &user,
-        idle_timeout_secs,
-        total_timeout_secs,
-    )
-    .await?;
+    let content =
+        llm::json_completion_stream(cfg, system, &user, idle_timeout_secs, total_timeout_secs)
+            .await?;
     parse_decision(&content)
 }
 
@@ -787,11 +806,8 @@ fn build_stage_a_fallback_outcome(
     }
 }
 
-/// 批量审校重排：返回 (Outcome, 是否降级)。
-/// - 候选 <= 10 条：单次流式审校（失败降载重试 1 次）；
-/// - 候选 > 10 条（常规 16-20 条）：自动走「2 批并发初审（每批 ≤10 条）→ 轻量全局终审」Map-Reduce 架构，
-///   大幅压缩单次思考量，并具备批次级局部容错。
-#[allow(clippy::too_many_arguments)]
+/// 批量审校重排（无进度回调兼容封装）
+#[allow(clippy::too_many_arguments, dead_code)]
 pub async fn rerank_candidates(
     cfg: &LlmConfig,
     task: &TaskConfig,
@@ -804,6 +820,45 @@ pub async fn rerank_candidates(
     today: &str,
     available: &[PlannerProvider],
 ) -> (RerankOutcome, bool) {
+    rerank_candidates_with_progress(
+        cfg,
+        task,
+        prefs_summary,
+        reading_style,
+        redlines,
+        interests,
+        candidates,
+        exploration_enabled,
+        today,
+        available,
+        |_, _| {},
+    )
+    .await
+}
+
+/// 批量审校重排（带实时子阶段心跳回调）：返回 (Outcome, 是否降级)。
+/// - 候选 <= 10 条：单次流式审校（失败降载重试 1 次）；
+/// - 候选 > 10 条（常规 16-24 条）：自动走「2 批并发初审 → 轻量全局终审」Map-Reduce 架构，
+///   每批完成时即时触发 on_stage，消除长耗时黑盒等待。
+#[allow(clippy::too_many_arguments)]
+pub async fn rerank_candidates_with_progress<F>(
+    cfg: &LlmConfig,
+    task: &TaskConfig,
+    prefs_summary: &str,
+    reading_style: &str,
+    redlines: &str,
+    interests: &str,
+    candidates: &[Candidate],
+    exploration_enabled: bool,
+    today: &str,
+    available: &[PlannerProvider],
+    mut on_stage: F,
+) -> (RerankOutcome, bool)
+where
+    F: FnMut(&str, Vec<crate::agent::RunTraceItem>),
+{
+    use crate::agent::RunTraceItem;
+
     let exploration_hint = if exploration_enabled {
         ""
     } else {
@@ -831,60 +886,148 @@ pub async fn rerank_candidates(
     if candidates.len() > 10 {
         let (batch_a, batch_b) = interleave_split(candidates);
         let stage_a_started = std::time::Instant::now();
-        let (res_a, res_b) = tokio::join!(
-            request_decision_with_timeout(
-                cfg,
-                RERANK_BATCH_PROMPT,
-                task,
-                prefs_summary,
-                reading_style,
-                redlines,
-                interests,
-                &batch_a,
-                today,
-                110,
-                35,
-                100,
-                false,
+        let mut stage_items = vec![
+            RunTraceItem::new(
+                Some("初审 批1"),
+                format!("{} 条候选", batch_a.len()),
+                Some("审校中…"),
+                Some("muted"),
             ),
-            request_decision_with_timeout(
-                cfg,
-                RERANK_BATCH_PROMPT,
-                task,
-                prefs_summary,
-                reading_style,
-                redlines,
-                interests,
-                &batch_b,
-                today,
-                110,
-                35,
-                100,
-                false,
+            RunTraceItem::new(
+                Some("初审 批2"),
+                format!("{} 条候选", batch_b.len()),
+                Some("审校中…"),
+                Some("muted"),
             ),
+            RunTraceItem::new(
+                Some("全局终审"),
+                "等待两批初审汇合",
+                Some("排队中"),
+                Some("muted"),
+            ),
+        ];
+        on_stage(
+            &format!("正在并发分批初审（2 批，共 {} 条候选）", candidates.len()),
+            stage_items.clone(),
         );
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, batch) in [(0usize, batch_a.clone()), (1usize, batch_b.clone())] {
+            let cfg_c = cfg.clone();
+            let task_c = task.clone();
+            let prefs_c = prefs_summary.to_string();
+            let style_c = reading_style.to_string();
+            let red_c = redlines.to_string();
+            let int_c = interests.to_string();
+            let today_c = today.to_string();
+            join_set.spawn(async move {
+                let started = std::time::Instant::now();
+                let res = request_decision_with_timeout(
+                    &cfg_c,
+                    RERANK_BATCH_PROMPT,
+                    &task_c,
+                    &prefs_c,
+                    &style_c,
+                    &red_c,
+                    &int_c,
+                    &batch,
+                    &today_c,
+                    110,
+                    35,
+                    100,
+                    false,
+                )
+                .await;
+                (idx, batch, res, started.elapsed().as_secs_f64())
+            });
+        }
+
+        let mut results: [Option<(Vec<Candidate>, Result<RerankDecision, String>, f64)>; 2] =
+            [None, None];
+        let mut finished_batches = 0usize;
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, batch, res, secs)) = joined {
+                finished_batches += 1;
+                let preview = match &res {
+                    Ok(dec) => RunTraceItem::new(
+                        Some(if idx == 0 {
+                            "初审 批1"
+                        } else {
+                            "初审 批2"
+                        }),
+                        format!("{} 条候选", batch.len()),
+                        Some(format!(
+                            "晋级 {} 条 · {:.1}s",
+                            dec.selected.len().min(7),
+                            secs
+                        )),
+                        Some("ok"),
+                    ),
+                    Err(_) => RunTraceItem::new(
+                        Some(if idx == 0 {
+                            "初审 批1"
+                        } else {
+                            "初审 批2"
+                        }),
+                        format!("{} 条候选", batch.len()),
+                        Some(format!("异常回退规则前 6 · {:.1}s", secs)),
+                        Some("warn"),
+                    ),
+                };
+                stage_items[idx] = preview;
+                results[idx] = Some((batch, res, secs));
+                if finished_batches == 1 {
+                    on_stage(
+                        &format!("分批初审已完成 1/2 批（{:.1}s），等待另一批汇合…", secs),
+                        stage_items.clone(),
+                    );
+                }
+            }
+        }
 
         let mut finalists: Vec<Candidate> = Vec::new();
         let mut stage_a_filtered: Vec<(i64, String)> = Vec::new();
         let mut ok_batches = 0usize;
         let mut batch_errors: Vec<String> = Vec::new();
 
-        for (label, batch, res) in [("批1", &batch_a, res_a), ("批2", &batch_b, res_b)] {
+        for (idx, slot) in results.into_iter().enumerate() {
+            let label = if idx == 0 { "批1" } else { "批2" };
+            let Some((batch, res, secs)) = slot else {
+                batch_errors.push(format!("{label}:任务异常退出"));
+                continue;
+            };
             match res {
                 Ok(decision) => {
-                    let mut out = validate_decision(decision, batch, false, &[]);
+                    let mut out = validate_decision(decision, &batch, false, &[]);
                     if out.degraded {
                         let reason = out
                             .degrade_reason
                             .unwrap_or_else(|| "校验未通过".to_string());
                         crate::logging::warn(&format!(
-                            "语义初审{label}校验未通过，该批局部回退规则前 5：{reason}"
+                            "语义初审{label}校验未通过，该批局部回退规则前 6：{reason}"
                         ));
                         batch_errors.push(format!("{label}:{reason}"));
-                        finalists.extend(rule_based_selection(batch, false).into_iter().take(6));
+                        stage_items[idx] = RunTraceItem::new(
+                            Some(format!("初审 {label}")),
+                            format!("{} 条候选", batch.len()),
+                            Some(format!("校验未通过，局部回退 · {:.1}s", secs)),
+                            Some("warn"),
+                        );
+                        finalists.extend(rule_based_selection(&batch, false).into_iter().take(6));
                     } else {
                         ok_batches += 1;
                         out.selected.truncate(7);
+                        stage_items[idx] = RunTraceItem::new(
+                            Some(format!("初审 {label}")),
+                            format!("{} 条候选", batch.len()),
+                            Some(format!(
+                                "晋级 {} 条，淘汰 {} 条 · {:.1}s",
+                                out.selected.len(),
+                                out.filtered.len(),
+                                secs
+                            )),
+                            Some("ok"),
+                        );
                         finalists.extend(out.selected);
                         stage_a_filtered.extend(out.filtered);
                     }
@@ -894,7 +1037,7 @@ pub async fn rerank_candidates(
                         "语义初审{label}失败，该批局部回退规则前 6：{e}"
                     ));
                     batch_errors.push(format!("{label}:{e}"));
-                    finalists.extend(rule_based_selection(batch, false).into_iter().take(6));
+                    finalists.extend(rule_based_selection(&batch, false).into_iter().take(6));
                 }
             }
         }
@@ -923,7 +1066,20 @@ pub async fn rerank_candidates(
             );
         }
 
-        // Stage B · 轻量全局终审（仅 ~10-12 条干净候选 + 80 字精简摘要 + 初审线索）
+        // Stage B · 轻量全局终审（仅 ~10-14 条干净候选 + 80 字精简摘要 + 初审线索）
+        stage_items[2] = RunTraceItem::new(
+            Some("全局终审"),
+            format!("对 {} 条晋级候选精选定稿与缺口诊断", finalists.len()),
+            Some("终审中…"),
+            Some("muted"),
+        );
+        on_stage(
+            &format!(
+                "两批初审完成（{} 条晋级），正在全局终审与缺口诊断…",
+                finalists.len()
+            ),
+            stage_items.clone(),
+        );
         let stage_b_started = std::time::Instant::now();
         let reduce_res = request_decision_with_timeout(
             cfg,
@@ -1131,13 +1287,18 @@ pub async fn reflect_queries(
     let plan = match parse_reflection(&content) {
         Ok(p) => p,
         Err(e) => {
-            crate::logging::warn(&format!("反思补搜失败：模型输出 JSON 解析失败 - {e}；原始输出片段：{}", truncate(&content, 500)));
+            crate::logging::warn(&format!(
+                "反思补搜失败：模型输出 JSON 解析失败 - {e}；原始输出片段：{}",
+                truncate(&content, 500)
+            ));
             return None;
         }
     };
     let queries = validate_supplementary_queries(plan, available, 3);
     if queries.is_empty() {
-        crate::logging::warn("反思补搜：模型返回合法 JSON 但校验后没有任何有效查询（非法信源或 arXiv 清洗后为空）");
+        crate::logging::warn(
+            "反思补搜：模型返回合法 JSON 但校验后没有任何有效查询（非法信源或 arXiv 清洗后为空）",
+        );
         None
     } else {
         Some(queries)
@@ -1217,7 +1378,10 @@ mod tests {
 
     #[test]
     fn rerank_prompt_contains_anti_bubble_exemption_and_exploration() {
-        assert!(RERANK_PROMPT.contains("【反茧房豁免】"), "缺少反茧房豁免规则");
+        assert!(
+            RERANK_PROMPT.contains("【反茧房豁免】"),
+            "缺少反茧房豁免规则"
+        );
         assert!(
             RERANK_PROMPT.contains("0.15"),
             "缺少弱负偏好（权重绝对值小于 0.15）豁免阈值"
@@ -1247,7 +1411,11 @@ mod tests {
 
     #[test]
     fn validate_filters_fake_ids_and_mutual_exclusion() {
-        let candidates = vec![sample_candidate(1), sample_candidate(2), sample_candidate(3)];
+        let candidates = vec![
+            sample_candidate(1),
+            sample_candidate(2),
+            sample_candidate(3),
+        ];
         let raw = r#"{"rejected":[{"id":2,"reason":"噪音"},{"id":999,"reason":"假id"}],"selected":[{"id":1,"recommendReason":"好"}]}"#;
         let d = parse_decision(raw).unwrap();
         let out = validate_decision(d, &candidates, true, &[]);
@@ -1272,7 +1440,8 @@ mod tests {
     #[test]
     fn validate_empty_selected_normal_filter_not_degraded() {
         let candidates = vec![sample_candidate(1), sample_candidate(2)];
-        let raw = r#"{"rejected":[{"id":1,"reason":"跑题"},{"id":2,"reason":"低质"}],"selected":[]}"#;
+        let raw =
+            r#"{"rejected":[{"id":1,"reason":"跑题"},{"id":2,"reason":"低质"}],"selected":[]}"#;
         let d = parse_decision(raw).unwrap();
         let out = validate_decision(d, &candidates, true, &[]);
         assert!(!out.degraded, "全部 rejected 属正常过滤，不应降级");
@@ -1412,7 +1581,9 @@ mod tests {
         assert_eq!(out.follow_up_queries.len(), 3, "追搜查询最多 3 条");
         assert_eq!(out.follow_up_queries[0].query, "官方发布");
         assert!(
-            out.follow_up_queries[1].query.contains("large language model")
+            out.follow_up_queries[1]
+                .query
+                .contains("large language model")
                 && !out.follow_up_queries[1].query.contains("固态电池"),
             "arXiv 查询应只保留英文短语"
         );
@@ -1426,7 +1597,8 @@ mod tests {
     #[test]
     fn validate_exploration_disabled_forces_false() {
         let candidates = vec![sample_candidate(1)];
-        let raw = r#"{"rejected":[],"selected":[{"id":1,"recommendReason":"r","isExploration":true}]}"#;
+        let raw =
+            r#"{"rejected":[],"selected":[{"id":1,"recommendReason":"r","isExploration":true}]}"#;
         let d = parse_decision(raw).unwrap();
         let out = validate_decision(d, &candidates, false, &[]);
         assert_eq!(out.selected[0].detail["isExploration"], json!(false));
@@ -1459,11 +1631,18 @@ mod tests {
 
         let with = rule_based_selection(&candidates, true);
         assert_eq!(with.len(), 8.min(candidates.len()));
-        assert!(with.iter().any(|c| c.detail.get("isExploration") == Some(&json!(true))));
+        assert!(
+            with.iter()
+                .any(|c| c.detail.get("isExploration") == Some(&json!(true)))
+        );
 
         let without = rule_based_selection(&candidates, false);
         assert_eq!(without.len(), 8.min(candidates.len()));
-        assert!(without.iter().all(|c| c.detail.get("isExploration").is_none()));
+        assert!(
+            without
+                .iter()
+                .all(|c| c.detail.get("isExploration").is_none())
+        );
     }
 
     #[test]
@@ -1621,8 +1800,14 @@ mod tests {
             .iter()
             .filter(|c| default_source_tier(&c.item.source) == "paper")
             .count();
-        assert!(comm_count <= 2, "社区占比不得超过 2 席，实际为 {comm_count}");
-        assert!(paper_count <= 2, "论文占比不得超过 2 席，实际为 {paper_count}");
+        assert!(
+            comm_count <= 2,
+            "社区占比不得超过 2 席，实际为 {comm_count}"
+        );
+        assert!(
+            paper_count <= 2,
+            "论文占比不得超过 2 席，实际为 {paper_count}"
+        );
         assert_eq!(picked.len(), 10, "候选充足时应选满 10 条");
     }
 }

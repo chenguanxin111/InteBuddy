@@ -267,7 +267,11 @@ pub async fn chat_turn(
         history
             .iter()
             .map(|(role, content)| {
-                let who = if role == "assistant" { "助手" } else { "用户" };
+                let who = if role == "assistant" {
+                    "助手"
+                } else {
+                    "用户"
+                };
                 format!("{who}：{}", truncate(content, 600))
             })
             .collect::<Vec<_>>()
@@ -318,10 +322,7 @@ pub async fn chat_turn(
 }
 
 fn endpoint(cfg: &LlmConfig) -> String {
-    format!(
-        "{}/chat/completions",
-        cfg.base_url.trim_end_matches('/')
-    )
+    format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'))
 }
 
 async fn post_chat(
@@ -435,24 +436,16 @@ async fn post_body_single(
                     let json: serde_json::Value = match serde_json::from_str(&payload) {
                         Ok(json) => json,
                         Err(e) => {
-                            return Err(CallFailure::Switchable(format!(
-                                "响应不是合法 JSON: {e}"
-                            )))
+                            return Err(CallFailure::Switchable(format!("响应不是合法 JSON: {e}")));
                         }
                     };
                     return json["choices"][0]["message"]["content"]
                         .as_str()
                         .map(|s| s.to_string())
-                        .ok_or_else(|| {
-                            CallFailure::Switchable("响应中缺少模型输出".to_string())
-                        });
+                        .ok_or_else(|| CallFailure::Switchable("响应中缺少模型输出".to_string()));
                 }
 
-                last_err = format!(
-                    "模型服务返回 {}：{}",
-                    status,
-                    truncate(&payload, 240)
-                );
+                last_err = format!("模型服务返回 {}：{}", status, truncate(&payload, 240));
                 // 仅 429 与 5xx 视为瞬时错误可重试/可切换，其余 4xx 业务错误直接失败
                 let retriable = status.as_u16() == 429 || status.is_server_error();
                 if retriable && attempt + 1 < attempts {
@@ -505,7 +498,10 @@ async fn post_body_with(
                 if failures.is_empty() {
                     return Err(msg);
                 }
-                return Err(format!("{msg}（此前已跳过 {} 个不可用供应商）", failures.len()));
+                return Err(format!(
+                    "{msg}（此前已跳过 {} 个不可用供应商）",
+                    failures.len()
+                ));
             }
             Err(CallFailure::Switchable(msg)) => {
                 crate::logging::warn(&format!(
@@ -871,8 +867,15 @@ where
     let mut failures: Vec<String> = Vec::new();
     for provider in chain {
         let mut emitted = false;
-        match stream_tools_single(provider, messages, tools, &mut on_delta, cancel, &mut emitted)
-            .await
+        match stream_tools_single(
+            provider,
+            messages,
+            tools,
+            &mut on_delta,
+            cancel,
+            &mut emitted,
+        )
+        .await
         {
             Ok(outcome) => {
                 if !failures.is_empty() {
@@ -887,7 +890,10 @@ where
                 if failures.is_empty() {
                     return Err(msg);
                 }
-                return Err(format!("{msg}（此前已跳过 {} 个不可用供应商）", failures.len()));
+                return Err(format!(
+                    "{msg}（此前已跳过 {} 个不可用供应商）",
+                    failures.len()
+                ));
             }
             Err(CallFailure::Switchable(msg)) => {
                 if emitted {
@@ -1139,11 +1145,7 @@ async fn chat(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, Strin
 }
 
 /// JSON 模式调用的薄封装：供 agent 层组装自己的 system/user prompt 使用。
-pub async fn json_completion(
-    cfg: &LlmConfig,
-    system: &str,
-    user: &str,
-) -> Result<String, String> {
+pub async fn json_completion(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, String> {
     post_chat(cfg, system, user, true).await
 }
 
@@ -1209,7 +1211,10 @@ pub async fn json_completion_stream(
                 if failures.is_empty() {
                     return Err(msg);
                 }
-                return Err(format!("{msg}（此前已跳过 {} 个不可用供应商）", failures.len()));
+                return Err(format!(
+                    "{msg}（此前已跳过 {} 个不可用供应商）",
+                    failures.len()
+                ));
             }
             Err(CallFailure::Switchable(msg)) => {
                 crate::logging::warn(&format!(
@@ -1262,13 +1267,13 @@ async fn json_stream_single(
             Err(_) => {
                 return Err(StreamFailure::Failed(format!(
                     "建立连接空闲超时（{idle_timeout_secs}s）"
-                )))
+                )));
             }
             Ok(Err(e)) => {
                 return Err(StreamFailure::Failed(format_reqwest_error(
                     "请求模型服务",
                     &e,
-                )))
+                )));
             }
             Ok(Ok(res)) => res,
         };
@@ -1297,13 +1302,13 @@ async fn json_stream_single(
                 Err(_) => {
                     return Err(StreamFailure::Failed(format!(
                         "流式响应空闲超时（{idle_timeout_secs}s）"
-                    )))
+                    )));
                 }
                 Ok(Err(e)) => {
                     return Err(StreamFailure::Failed(format_reqwest_error(
                         "读取流式响应",
                         &e,
-                    )))
+                    )));
                 }
                 Ok(Ok(None)) => {
                     for event in buffer.finish() {
@@ -1318,8 +1323,7 @@ async fn json_stream_single(
                     break;
                 }
                 Ok(Ok(Some(bytes))) => {
-                    raw_bytes_inner
-                        .fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
+                    raw_bytes_inner.fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
                     raw.push_str(&String::from_utf8_lossy(&bytes));
                     let mut done = false;
                     for event in buffer.feed(&bytes) {
@@ -1787,9 +1791,8 @@ async fn request_brief_batch(
     Ok(items)
 }
 
-/// 根据入选条目生成简报结构（全流式接收；>4 条时自动走 2 批并发撰稿 → 轻量总编汇总，局部容错不丢稿）。
-/// today / goal / angles 用于让模型对齐时效、监控目标与关注维度；
-/// identity 与 reading_style 只影响表达深度、术语解释与 relation 写法，绝不删减事实。
+/// 根据入选条目生成简报结构（无回调兼容封装）
+#[allow(clippy::too_many_arguments, dead_code)]
 pub async fn generate_brief(
     cfg: &LlmConfig,
     task_name: &str,
@@ -1800,6 +1803,39 @@ pub async fn generate_brief(
     identity: &str,
     reading_style: &str,
 ) -> Result<BriefDigest, String> {
+    generate_brief_with_progress(
+        cfg,
+        task_name,
+        today,
+        goal,
+        angles,
+        items,
+        identity,
+        reading_style,
+        |_, _| {},
+    )
+    .await
+}
+
+/// 根据入选条目生成简报结构（全流式接收 + 实时分批心跳回调；
+/// >4 条时自动走 2 批并发撰稿 → 轻量总编汇总，局部容错不丢稿）。
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_brief_with_progress<F>(
+    cfg: &LlmConfig,
+    task_name: &str,
+    today: &str,
+    goal: &str,
+    angles: &[String],
+    items: &serde_json::Value,
+    identity: &str,
+    reading_style: &str,
+    mut on_stage: F,
+) -> Result<BriefDigest, String>
+where
+    F: FnMut(&str, Vec<crate::agent::RunTraceItem>),
+{
+    use crate::agent::RunTraceItem;
+
     let mut header = format!("任务名称：{task_name}\n当前日期：{today}\n");
     if !goal.trim().is_empty() {
         header.push_str(&format!("监控目标：{}\n", goal.trim()));
@@ -1817,8 +1853,17 @@ pub async fn generate_brief(
     let arr = items.as_array();
     // 条目 <= 4 时单次流式生成即可，避免多余开销
     if arr.map(|list| list.len() <= 4).unwrap_or(true) {
-        let payload =
-            serde_json::to_string(items).map_err(|e| format!("序列化条目失败: {e}"))?;
+        let count = arr.map(|l| l.len()).unwrap_or(0);
+        on_stage(
+            &format!("正在流式撰写 {count} 条深度简报…"),
+            vec![RunTraceItem::new(
+                Some("单批综编"),
+                format!("{count} 条入选条目"),
+                Some("生成中…"),
+                Some("muted"),
+            )],
+        );
+        let payload = serde_json::to_string(items).map_err(|e| format!("序列化条目失败: {e}"))?;
         let user = format!("{header}精选候选条目：{payload}");
         let content = json_completion_stream(cfg, BRIEF_PROMPT, &user, 35, 120).await?;
         return parse_brief_digest(&content);
@@ -1833,11 +1878,83 @@ pub async fn generate_brief(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(task_name);
 
-    // Stage A · 2 路并发流式撰稿（每批 3-4 条），单批失败仅该批回退摘要，不拖垮另一批
-    let (res_a, res_b) = tokio::join!(
-        request_brief_batch(cfg, &header, batch_a),
-        request_brief_batch(cfg, &header, batch_b),
+    let mut stage_items = vec![
+        RunTraceItem::new(
+            Some("撰稿 批1"),
+            format!("{} 条精选条目", batch_a.len()),
+            Some("撰稿中…"),
+            Some("muted"),
+        ),
+        RunTraceItem::new(
+            Some("撰稿 批2"),
+            format!("{} 条精选条目", batch_b.len()),
+            Some("撰稿中…"),
+            Some("muted"),
+        ),
+        RunTraceItem::new(
+            Some("总编汇总"),
+            "等待分批摘要完成",
+            Some("排队中"),
+            Some("muted"),
+        ),
+    ];
+    on_stage(
+        &format!("正在并发分批撰写深度摘要（2 批，共 {} 条）", list.len()),
+        stage_items.clone(),
     );
+
+    // Stage A · 2 路并发流式撰稿，单批完成即时回传心跳，单批失败仅该批回退摘要
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, slice) in [(0usize, batch_a.to_vec()), (1usize, batch_b.to_vec())] {
+        let cfg_c = cfg.clone();
+        let header_c = header.clone();
+        join_set.spawn(async move {
+            let started = std::time::Instant::now();
+            let res = request_brief_batch(&cfg_c, &header_c, &slice).await;
+            (idx, slice.len(), res, started.elapsed().as_secs_f64())
+        });
+    }
+
+    let mut results: [Option<Result<Vec<BriefBatchItem>, String>>; 2] = [None, None];
+    let mut finished = 0usize;
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((idx, len, res, secs)) = joined {
+            finished += 1;
+            let tag = if idx == 0 {
+                "撰稿 批1"
+            } else {
+                "撰稿 批2"
+            };
+            stage_items[idx] = match &res {
+                Ok(written_items) => RunTraceItem::new(
+                    Some(tag),
+                    format!("{len} 条精选条目"),
+                    Some(format!("完成 {} 条 · {:.1}s", written_items.len(), secs)),
+                    Some("ok"),
+                ),
+                Err(_) => RunTraceItem::new(
+                    Some(tag),
+                    format!("{len} 条精选条目"),
+                    Some(format!("异常回退原摘要 · {:.1}s", secs)),
+                    Some("warn"),
+                ),
+            };
+            results[idx] = Some(res);
+            if finished == 1 {
+                on_stage(
+                    &format!("分批撰稿已完成 1/2 批（{:.1}s），等待另一批完成…", secs),
+                    stage_items.clone(),
+                );
+            }
+        }
+    }
+
+    let res_a = results[0]
+        .take()
+        .unwrap_or_else(|| Err("批1 任务异常退出".to_string()));
+    let res_b = results[1]
+        .take()
+        .unwrap_or_else(|| Err("批2 任务异常退出".to_string()));
 
     if let (Err(err_a), Err(err_b)) = (&res_a, &res_b) {
         return Err(format!("分批简报撰稿均失败：批1({err_a})；批2({err_b})"));
@@ -1887,6 +2004,16 @@ pub async fn generate_brief(
     }
 
     // Stage B · 轻量总编汇总（只传已写好的紧凑摘要，不传精读长原文）
+    stage_items[2] = RunTraceItem::new(
+        Some("总编汇总"),
+        format!("归类 {} 条摘要并提炼核心要点", reduce_entries.len()),
+        Some("汇总中…"),
+        Some("muted"),
+    );
+    on_stage(
+        "2 批撰稿已完成，正在总编汇总要点与分栏…",
+        stage_items.clone(),
+    );
     let reduce_payload = serde_json::to_string(&reduce_entries)
         .map_err(|e| format!("序列化总编汇总输入失败: {e}"))?;
     let reduce_user = format!(
@@ -2110,8 +2237,13 @@ fn normalize_with(draft: &mut TaskDraft, providers: &[ProviderOption], filter_so
     // 只保留当前真正启用的、已配置密钥的情报源；被停用的源不允许静默留在草稿里。
     // 局部修改既有任务时关闭该过滤，避免用户只改时间却把原信源冲掉。
     if filter_sources {
-        let allowed: Vec<&str> = providers.iter().map(|provider| provider.id.as_str()).collect();
-        draft.sources.retain(|source| allowed.contains(&source.as_str()));
+        let allowed: Vec<&str> = providers
+            .iter()
+            .map(|provider| provider.id.as_str())
+            .collect();
+        draft
+            .sources
+            .retain(|source| allowed.contains(&source.as_str()));
     }
 
     // 主题缺失回填：优先取 angles 的简短主词（最多 3 个），其次任务名；
@@ -2147,7 +2279,11 @@ fn normalize_with(draft: &mut TaskDraft, providers: &[ProviderOption], filter_so
     }
     draft.freq.time = normalize_time(&draft.freq.time).unwrap_or_else(|| "08:30".to_string());
     if draft.time_window_days <= 0 {
-        draft.time_window_days = if draft.freq.freq_type == "daily" { 3 } else { 7 };
+        draft.time_window_days = if draft.freq.freq_type == "daily" {
+            3
+        } else {
+            7
+        };
     }
     draft.time_window_days = draft.time_window_days.clamp(1, 90);
     if draft.max_per_source <= 0 {
@@ -2184,11 +2320,7 @@ pub(crate) fn normalize(draft: &mut TaskDraft, providers: &[ProviderOption]) {
 
 /// 从关注维度标签中提取括号前的简短主词，用于主题回填。
 fn short_topic_from_angle(angle: &str) -> Option<String> {
-    let head = angle
-        .split(['(', '（'])
-        .next()
-        .unwrap_or(angle)
-        .trim();
+    let head = angle.split(['(', '（']).next().unwrap_or(angle).trim();
     let head = if head.is_empty() { angle.trim() } else { head };
     if head.is_empty() {
         None
@@ -2208,9 +2340,27 @@ fn fallback_source(providers: &[ProviderOption], keywords: &[String]) -> Option<
         .iter()
         .any(|keyword| keyword.chars().any(|c| c.is_ascii_alphabetic()));
     let order: &[&str] = if has_ascii {
-        &["arxiv", "brightdata", "google_news", "tavily", "exa", "zhihu_global", "zhihu_site", "rss"]
+        &[
+            "arxiv",
+            "brightdata",
+            "google_news",
+            "tavily",
+            "exa",
+            "zhihu_global",
+            "zhihu_site",
+            "rss",
+        ]
     } else {
-        &["brightdata", "google_news", "tavily", "zhihu_global", "exa", "zhihu_site", "rss", "arxiv"]
+        &[
+            "brightdata",
+            "google_news",
+            "tavily",
+            "zhihu_global",
+            "exa",
+            "zhihu_site",
+            "rss",
+            "arxiv",
+        ]
     };
 
     order
@@ -2257,7 +2407,8 @@ mod tests {
         assert!(!parse_distill_result(r#"{"direction":"prefer"}"#).should_propose);
 
         // shouldPropose 为 true 但 ruleText 为空时也不能落库
-        let empty_rule = parse_distill_result(r#"{"shouldPropose":true,"direction":"prefer","ruleText":"   "}"#);
+        let empty_rule =
+            parse_distill_result(r#"{"shouldPropose":true,"direction":"prefer","ruleText":"   "}"#);
         assert!(!empty_rule.should_propose);
 
         // 字符串形式的布尔值也要兼容
@@ -2322,13 +2473,17 @@ mod tests {
         let mut buffer = SseBuffer::default();
         assert!(buffer.feed(b"\n\n").is_empty());
 
-        let events = buffer.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\r\ndata: [DONE]\n");
+        let events =
+            buffer.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\r\ndata: [DONE]\n");
         assert_eq!(deltas(&events), "A");
         assert!(events.contains(&SseEvent::Done));
 
         assert_eq!(parse_sse_line("event: ping"), SseEvent::Idle);
         assert_eq!(parse_sse_line("data: {oops}"), SseEvent::Idle);
-        assert_eq!(parse_sse_line("data: {\"choices\":[{\"delta\":{}}]}"), SseEvent::Idle);
+        assert_eq!(
+            parse_sse_line("data: {\"choices\":[{\"delta\":{}}]}"),
+            SseEvent::Idle
+        );
     }
 
     #[test]
@@ -2409,7 +2564,10 @@ mod tests {
             400,
             r#"{"error":{"message":"tools is not supported"}}"#
         ));
-        assert!(looks_like_tools_unsupported(422, "unknown parameter: function"));
+        assert!(looks_like_tools_unsupported(
+            422,
+            "unknown parameter: function"
+        ));
         assert!(!looks_like_tools_unsupported(500, "tool"));
         assert!(!looks_like_tools_unsupported(400, "invalid api key"));
         assert!(is_tools_unsupported_error(&format!(
@@ -2461,7 +2619,10 @@ mod tests {
 
     #[test]
     fn brief_prompt_enforces_layered_density_and_synthesis() {
-        assert!(BRIEF_PROMPT.contains("60-90 字"), "缺少常规快讯的 60-90 字分层");
+        assert!(
+            BRIEF_PROMPT.contains("60-90 字"),
+            "缺少常规快讯的 60-90 字分层"
+        );
         assert!(
             BRIEF_PROMPT.contains("100-160 字"),
             "缺少重点条目 100-160 字的扩展分层"

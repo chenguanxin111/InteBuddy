@@ -1,8 +1,8 @@
 // arXiv 适配器：检索、事件流解析 Atom、规范化字段
 // 内置零密钥源；只接受英文检索词。
 
-use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::events::Event;
 
 use super::{fingerprint, is_recent, normalize_url};
 use crate::items::NewItem;
@@ -160,7 +160,10 @@ pub fn parse_atom_entries(xml: &str) -> Result<Vec<NewItem>, String> {
 
 fn local_name(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
-    text.rsplit(':').next().unwrap_or(&text).to_ascii_lowercase()
+    text.rsplit(':')
+        .next()
+        .unwrap_or(&text)
+        .to_ascii_lowercase()
 }
 
 fn extract_link_attrs(e: &quick_xml::events::BytesStart<'_>) -> Option<(String, String)> {
@@ -353,9 +356,13 @@ mod tests {
   </entry>
 </feed>"#;
 
-        let items = parse_atom_entries(xml).expect("非连续 link/author 不应触发 duplicate field 错误");
+        let items =
+            parse_atom_entries(xml).expect("非连续 link/author 不应触发 duplicate field 错误");
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].title, "ROSE-Drive: Runtime Orchestration for Autonomous Driving");
+        assert_eq!(
+            items[0].title,
+            "ROSE-Drive: Runtime Orchestration for Autonomous Driving"
+        );
         assert_eq!(items[0].url, "http://arxiv.org/abs/2611.30438v1");
         assert_eq!(items[0].author, "Alice Zhang、Bob Li");
         assert_eq!(items[0].external_id, "2611.30438v1");

@@ -20,7 +20,7 @@ mod watchlist;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use tauri::{Emitter, Manager, State, WindowEvent};
 
 pub struct AppState {
@@ -68,7 +68,9 @@ async fn fetch_arxiv(
         items::insert_many(&conn, &found).map_err(|e| format!("入库失败: {e}"))?
     };
 
-    logging::info(&format!("arXiv 检索「{query}」抓取 {fetched} 条，新增 {inserted} 条"));
+    logging::info(&format!(
+        "arXiv 检索「{query}」抓取 {fetched} 条，新增 {inserted} 条"
+    ));
 
     Ok(serde_json::json!({
         "fetched": fetched,
@@ -78,7 +80,10 @@ async fn fetch_arxiv(
 }
 
 #[tauri::command]
-fn list_items(state: State<'_, AppState>, limit: Option<u32>) -> Result<Vec<items::ItemRow>, String> {
+fn list_items(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> Result<Vec<items::ItemRow>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     items::list(&conn, limit.unwrap_or(100)).map_err(|e| format!("读取条目失败: {e}"))
 }
@@ -220,8 +225,7 @@ fn save_zhihu_secret(state: State<'_, AppState>, secret: String) -> Result<(), S
 async fn test_zhihu(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let secret = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        settings::zhihu_secret(&conn)
-            .ok_or_else(|| "尚未配置知乎 Access Secret".to_string())?
+        settings::zhihu_secret(&conn).ok_or_else(|| "尚未配置知乎 Access Secret".to_string())?
     };
 
     let started = std::time::Instant::now();
@@ -330,10 +334,12 @@ async fn parse_watchlist_input(
         if !vision_ok {
             return Err("当前配置的模型未开启视觉输入，暂不支持直接读取图片；请在设置中的模型服务里切换支持视觉的模型并勾选支持视觉输入，或改传 Excel、CSV、PDF、Word 或文本文件。".to_string());
         }
-        let data_url = image_data_url
-            .ok_or_else(|| "缺少图片数据".to_string())?;
+        let data_url = image_data_url.ok_or_else(|| "缺少图片数据".to_string())?;
         let system = EXTRACT_VISION_SYSTEM;
-        let user_text = format!("用户背景：{}\n请从图片中提取赛事清单，严格按 JSON 返回。", effective_bg);
+        let user_text = format!(
+            "用户背景：{}\n请从图片中提取赛事清单，严格按 JSON 返回。",
+            effective_bg
+        );
         let content = llm::vision_completion(&cfg, system, &user_text, &data_url).await?;
         let items = watchlist::extract::parse_extract_json(&content);
         if items.is_empty() {
@@ -385,7 +391,9 @@ const EXTRACT_VISION_SYSTEM: &str = r#"你是赛事清单结构化助手。从�
 priority 严格按用户背景判断：P0 高度匹配 / P1 一般相关 / P2 基本不匹配。只输出 JSON，不要解释。"#;
 
 #[tauri::command]
-fn list_watchlists(state: State<'_, AppState>) -> Result<Vec<watchlist::store::WatchlistRow>, String> {
+fn list_watchlists(
+    state: State<'_, AppState>,
+) -> Result<Vec<watchlist::store::WatchlistRow>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     watchlist::store::list_watchlists(&conn).map_err(|e| e.to_string())
 }
@@ -412,7 +420,11 @@ fn create_watchlist_with_items(
     }
     let mut conn = state.db.lock().map_err(|e| e.to_string())?;
     watchlist::store::create_with_items(
-        &mut conn, name.trim(), source_file.as_deref(), description.as_deref(), &items,
+        &mut conn,
+        name.trim(),
+        source_file.as_deref(),
+        description.as_deref(),
+        &items,
     )
     .map_err(|e| e.to_string())
 }
@@ -424,7 +436,10 @@ fn delete_watchlist(state: State<'_, AppState>, watchlist_id: i64) -> Result<(),
 }
 
 #[tauri::command]
-fn toggle_watchlist_status(state: State<'_, AppState>, watchlist_id: i64) -> Result<String, String> {
+fn toggle_watchlist_status(
+    state: State<'_, AppState>,
+    watchlist_id: i64,
+) -> Result<String, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     watchlist::store::toggle_status(&conn, watchlist_id).map_err(|e| e.to_string())
 }
@@ -444,8 +459,14 @@ fn update_watchlist_item(
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     let before = watchlist::store::get_item(&conn, item_id).map_err(|e| e.to_string())?;
     watchlist::store::update_item(
-        &conn, item_id, name.as_deref(), priority.as_deref(), notes.as_deref(),
-        estimated_window.as_deref(), verified_url.as_deref(), triage_reason.as_deref(),
+        &conn,
+        item_id,
+        name.as_deref(),
+        priority.as_deref(),
+        notes.as_deref(),
+        estimated_window.as_deref(),
+        verified_url.as_deref(),
+        triage_reason.as_deref(),
     )
     .map_err(|e| e.to_string())?;
     // 分级变化时同步排期：P2 清空、P2→P0/P1 重算
@@ -471,8 +492,8 @@ fn batch_update_priority(
         .iter()
         .filter_map(|id| watchlist::store::get_item(&conn, *id).ok().flatten())
         .collect();
-    let count =
-        watchlist::store::batch_update_priority(&conn, &item_ids, &priority).map_err(|e| e.to_string())?;
+    let count = watchlist::store::batch_update_priority(&conn, &item_ids, &priority)
+        .map_err(|e| e.to_string())?;
     for item in before {
         watchlist::apply_priority_schedule(&conn, &item, &priority).map_err(|e| e.to_string())?;
     }
@@ -639,7 +660,14 @@ async fn probe_watchlist_batch(
         match watchlist::probe_and_persist(&db, &cfg, &configs, item.clone()).await {
             Ok(_) => {
                 succeeded += 1;
-                emit_watchlist_progress(&app, &item, index + 1, total, "核验完成", index + 1 == total);
+                emit_watchlist_progress(
+                    &app,
+                    &item,
+                    index + 1,
+                    total,
+                    "核验完成",
+                    index + 1 == total,
+                );
             }
             Err(e) => {
                 failed += 1;
@@ -675,7 +703,8 @@ fn rollover_watchlist_item(state: State<'_, AppState>, item_id: i64) -> Result<(
     let old_month = watchlist::state_machine::parse_date(item.exact_deadline.as_deref())
         .map(|d| chrono::Datelike::month(&d) as i32);
     let month_hint = item.estimated_month.or(old_month);
-    let (new_state, next) = watchlist::state_machine::rollover_state(today, &item.priority, month_hint);
+    let (new_state, next) =
+        watchlist::state_machine::rollover_state(today, &item.priority, month_hint);
     watchlist::store::rollover_item(&conn, item_id, &new_state, next.as_deref(), month_hint)
         .map_err(|e| e.to_string())
 }
@@ -972,8 +1001,18 @@ fn extra_content(content: &str, parent: &ChatParentItem) -> Option<String> {
         rest = rest.replace(needle, " ");
     }
     for label in [
-        "原文：", "原文:", "摘要：", "摘要:", "来源：", "来源:", "链接：", "链接:", "标题：",
-        "标题:", "所属任务：", "所属任务:",
+        "原文：",
+        "原文:",
+        "摘要：",
+        "摘要:",
+        "来源：",
+        "来源:",
+        "链接：",
+        "链接:",
+        "标题：",
+        "标题:",
+        "所属任务：",
+        "所属任务:",
     ] {
         rest = rest.replace(label, " ");
     }
@@ -1017,7 +1056,12 @@ fn truncate_chars(text: &str, max: usize) -> String {
 }
 
 fn extract_attachment_text(file: &ChatAttachment) -> String {
-    if let Some(text) = file.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(text) = file
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
         return text.to_string();
     }
     let Some(b64) = file.file_base64.as_deref() else {
@@ -1156,9 +1200,7 @@ async fn run_stream_turn(
     if image_data_url.is_some() {
         let conn = db.lock().map_err(|e| e.to_string())?;
         if !settings::llm_supports_vision(&conn) {
-            return Err(
-                "当前模型未开启视觉识图，请到设置页开启视觉能力后再发图片提问".to_string()
-            );
+            return Err("当前模型未开启视觉识图，请到设置页开启视觉能力后再发图片提问".to_string());
         }
     }
 
@@ -1166,7 +1208,13 @@ async fn run_stream_turn(
     let (session_id, history, cfg) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let sid = match session_id {
-            Some(id) if chat::get_session(&conn, id).map_err(|e| e.to_string())?.is_some() => id,
+            Some(id)
+                if chat::get_session(&conn, id)
+                    .map_err(|e| e.to_string())?
+                    .is_some() =>
+            {
+                id
+            }
             _ => chat::create_session(&conn, None).map_err(|e| e.to_string())?,
         };
         let history = chat::recent_messages(&conn, sid, 12).map_err(|e| e.to_string())?;
@@ -1188,11 +1236,7 @@ async fn run_stream_turn(
             )
             .map_err(|e| e.to_string())?;
         }
-        (
-            sid,
-            history,
-            settings::load_llm(&conn),
-        )
+        (sid, history, settings::load_llm(&conn))
     };
 
     // 2) 注册取消信号
@@ -1493,7 +1537,8 @@ fn apply_watchlist_triage_rows(
         if !matches!(priority.as_str(), "P0" | "P1" | "P2") {
             continue;
         }
-        let Some(item) = watchlist::store::get_item(conn, update.item_id).map_err(|e| e.to_string())?
+        let Some(item) =
+            watchlist::store::get_item(conn, update.item_id).map_err(|e| e.to_string())?
         else {
             continue;
         };
@@ -1574,8 +1619,7 @@ fn apply_rss_feeds_rows(
             .map_err(|e| e.to_string())?;
 
         if let Some((task_name, sources_json)) = found {
-            let mut sources: Vec<String> =
-                serde_json::from_str(&sources_json).unwrap_or_default();
+            let mut sources: Vec<String> = serde_json::from_str(&sources_json).unwrap_or_default();
             if !sources.iter().any(|item| item == "rss") {
                 sources.push("rss".to_string());
                 let updated_json =
@@ -1743,9 +1787,7 @@ fn list_briefs(
 }
 
 #[tauri::command]
-fn get_today_merged_brief(
-    state: State<'_, AppState>,
-) -> Result<Option<runner::BriefView>, String> {
+fn get_today_merged_brief(state: State<'_, AppState>) -> Result<Option<runner::BriefView>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     runner::today_merged_brief(&conn)
 }
@@ -1852,11 +1894,9 @@ async fn submit_feedback(
         let cfg = settings::load_llm(&conn);
         let task_name = task_id
             .and_then(|id| {
-                conn.query_row(
-                    "SELECT name FROM tasks WHERE id = ?1",
-                    params![id],
-                    |row| row.get::<_, String>(0),
-                )
+                conn.query_row("SELECT name FROM tasks WHERE id = ?1", params![id], |row| {
+                    row.get::<_, String>(0)
+                })
                 .optional()
                 .ok()
                 .flatten()
@@ -1869,8 +1909,8 @@ async fn submit_feedback(
         } else {
             match task_id {
                 Some(id) if !cfg.api_key.trim().is_empty() => {
-                    let pending = preferences::unaggregated_for_task(&conn, id)
-                        .map_err(|e| e.to_string())?;
+                    let pending =
+                        preferences::unaggregated_for_task(&conn, id).map_err(|e| e.to_string())?;
                     let has_vote = pending
                         .iter()
                         .any(|entry| entry.action == "up" || entry.action == "down");
@@ -1947,8 +1987,7 @@ fn list_brief_feedbacks(
     brief_id: i64,
 ) -> Result<Vec<preferences::BriefFeedbackState>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    preferences::list_brief_feedbacks(&conn, brief_id)
-        .map_err(|e| format!("读取反馈状态失败: {e}"))
+    preferences::list_brief_feedbacks(&conn, brief_id).map_err(|e| format!("读取反馈状态失败: {e}"))
 }
 
 /// 后台提炼的互斥守卫：无论正常结束、提前返回还是 panic，Drop 都会释放任务锁
@@ -2004,8 +2043,8 @@ async fn distill_task(
     // 锁内只做快速读写，绝不跨 await 持有连接锁
     let (evidence, existing_rules) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        let evidence = preferences::unaggregated_for_task(&conn, task_id)
-            .map_err(|e| e.to_string())?;
+        let evidence =
+            preferences::unaggregated_for_task(&conn, task_id).map_err(|e| e.to_string())?;
         if evidence.is_empty() {
             return Ok(());
         }
@@ -2029,8 +2068,7 @@ async fn distill_task(
         serde_json::to_string(&feedbacks_payload).unwrap_or_else(|_| "[]".to_string());
     let rules_json = serde_json::to_string(&existing_rules).unwrap_or_else(|_| "[]".to_string());
 
-    let result =
-        llm::distill_task_preference(cfg, task_name, &feedbacks_json, &rules_json).await?;
+    let result = llm::distill_task_preference(cfg, task_name, &feedbacks_json, &rules_json).await?;
 
     if !result.should_propose || result.rule_text.trim().is_empty() {
         // 攒够 3 条仍无规律才标记已处理，避免每点一次都反复重算同一批无关记录
@@ -2339,7 +2377,9 @@ async fn deep_dive_item(
 fn sanitize_file_stem(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
         .collect();
     let cleaned = cleaned.trim().trim_matches('.').trim();
     if cleaned.is_empty() {
@@ -2415,9 +2455,7 @@ fn save_export(
     if kind == "md" {
         std::fs::write(&path, data.as_bytes()).map_err(|e| format!("写入导出文件失败: {e}"))?;
     } else {
-        let payload = data
-            .strip_prefix("data:image/png;base64,")
-            .unwrap_or(&data);
+        let payload = data.strip_prefix("data:image/png;base64,").unwrap_or(&data);
         let bytes = decode_base64(payload)?;
         if bytes.is_empty() {
             return Err("导出图片为空".to_string());
@@ -2531,8 +2569,8 @@ fn list_annotations(state: State<'_, AppState>) -> Result<Vec<AnnotationRow>, St
             let action: Option<String> = row.get(2)?;
             let note: Option<String> = row.get(3)?;
             let anchor: Option<String> = row.get(4)?;
-            let parsed = anchor
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+            let parsed =
+                anchor.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
             let read_anchor = |key: &str| {
                 parsed
                     .as_ref()
@@ -2556,7 +2594,8 @@ fn list_annotations(state: State<'_, AppState>) -> Result<Vec<AnnotationRow>, St
         })
         .map_err(|e| e.to_string())?;
 
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3046,7 +3085,11 @@ mod tests {
             .unwrap();
         assert_eq!(kind, "rule");
         assert_eq!(target, "少推政府通稿");
-        assert_eq!(rule_text.as_deref(), Some("少推政府通稿"), "rule_text 与 target 同步写入");
+        assert_eq!(
+            rule_text.as_deref(),
+            Some("少推政府通稿"),
+            "rule_text 与 target 同步写入"
+        );
         assert!(delta < 0.0);
         assert_eq!(status, "active");
         assert_eq!(pinned, 1, "对话确认的规则默认置顶不衰减");
@@ -3148,7 +3191,11 @@ mod tests {
             .unwrap();
         assert_eq!(priority, "P0");
         assert!(next_check.is_some(), "P2 升回 P0 必须重新排期");
-        assert_eq!(reason.as_deref(), Some("今年暂缓"), "未传 reason 时保留原值");
+        assert_eq!(
+            reason.as_deref(),
+            Some("今年暂缓"),
+            "未传 reason 时保留原值"
+        );
 
         // 空字符串 reason 不能把原 triage_reason 抹掉
         let applied = apply_watchlist_triage_rows(
@@ -3169,7 +3216,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(priority, "P1");
-        assert_eq!(reason.as_deref(), Some("今年暂缓"), "空白 reason 必须保留原值");
+        assert_eq!(
+            reason.as_deref(),
+            Some("今年暂缓"),
+            "空白 reason 必须保留原值"
+        );
 
         // 非法分级与不存在的 id 直接跳过
         let applied = apply_watchlist_triage_rows(

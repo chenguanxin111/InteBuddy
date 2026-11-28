@@ -63,14 +63,23 @@ fn resume_before_next_year(today: NaiveDate, month: Option<i32>) -> String {
     match month_of(month) {
         Some(m) => {
             let target = next_occurrence_month_start(today, m) - Duration::days(45);
-            fmt_date(if target <= today { today + Duration::days(1) } else { target })
+            fmt_date(if target <= today {
+                today + Duration::days(1)
+            } else {
+                target
+            })
         }
         None => fmt_date(today + Duration::days(30)),
     }
 }
 
 /// 核心状态流转。priority 为 P0/P1/P2。返回 (新状态, 下次核验时间)。
-pub fn next_state(today: NaiveDate, priority: &str, state: &str, info: &TimeInfo) -> (String, Option<String>) {
+pub fn next_state(
+    today: NaiveDate,
+    priority: &str,
+    state: &str,
+    info: &TimeInfo,
+) -> (String, Option<String>) {
     // P2 永不排期、不耗额度，保持原状态
     if priority == "P2" {
         return (state.to_string(), None);
@@ -79,25 +88,33 @@ pub fn next_state(today: NaiveDate, priority: &str, state: &str, info: &TimeInfo
     // 只有证据明确写明本年度停办/取消才走这里；"通知尚未发布"不得进入 EXPIRED
     if info.cancelled_this_year {
         let month = month_of(info.estimated_month).or_else(|| month_of(info.old_deadline_month));
-        return ("EXPIRED".to_string(), Some(resume_before_next_year(today, month)));
+        return (
+            "EXPIRED".to_string(),
+            Some(resume_before_next_year(today, month)),
+        );
     }
 
     // 尚未锁定当前周期的状态：往年旧截止日只作月份线索，绝不据此判 EXPIRED
-    let deadline = parse_date(info.exact_deadline.as_deref()).filter(|d| {
-        !(matches!(state, "UNLOCATED" | "DORMANT" | "APPROACHING") && *d < today)
-    });
+    let deadline = parse_date(info.exact_deadline.as_deref())
+        .filter(|d| !(matches!(state, "UNLOCATED" | "DORMANT" | "APPROACHING") && *d < today));
 
     if let Some(deadline) = deadline {
         if today > deadline {
             let month = month_of(info.estimated_month)
                 .or_else(|| month_of(info.old_deadline_month))
                 .or_else(|| Some(deadline.month() as i32));
-            return ("EXPIRED".to_string(), Some(resume_before_next_year(today, month)));
+            return (
+                "EXPIRED".to_string(),
+                Some(resume_before_next_year(today, month)),
+            );
         }
         let days = (deadline - today).num_days();
         if days <= 7 {
             // 含当天，每天核验一次防临时延期
-            return ("URGENT".to_string(), Some(fmt_date(today + Duration::days(1))));
+            return (
+                "URGENT".to_string(),
+                Some(fmt_date(today + Duration::days(1))),
+            );
         }
         // 进入 7 天冲刺期的当天必须立刻联网核查一次
         let sprint = deadline - Duration::days(7);
@@ -106,29 +123,44 @@ pub fn next_state(today: NaiveDate, priority: &str, state: &str, info: &TimeInfo
     }
 
     // 月份线索：优先预计月份，其次从往年旧截止日推出的月份，进入休眠等窗口
-    if let Some(month) = month_of(info.estimated_month).or_else(|| month_of(info.old_deadline_month)) {
+    if let Some(month) =
+        month_of(info.estimated_month).or_else(|| month_of(info.old_deadline_month))
+    {
         let start = window_start(today, month);
         let days = (start - today).num_days().max(0);
         if days > 35 {
             // 睡不过头：最晚 30 天后醒，且窗口前 35 天必醒
             let wake = (today + Duration::days(30)).min(start - Duration::days(35));
-            return ("DORMANT".to_string(), Some(fmt_date(wake.max(today + Duration::days(1)))));
+            return (
+                "DORMANT".to_string(),
+                Some(fmt_date(wake.max(today + Duration::days(1)))),
+            );
         }
         let step = if priority == "P0" { 3 } else { 5 };
-        return ("APPROACHING".to_string(), Some(fmt_date(today + Duration::days(step))));
+        return (
+            "APPROACHING".to_string(),
+            Some(fmt_date(today + Duration::days(step))),
+        );
     }
 
     // 无截止日、无月份：刚导入立即入队；摸底后仍无线索才按分级推后复查
     if info.just_probed {
         let days = if priority == "P0" { 7 } else { 14 };
-        ("UNLOCATED".to_string(), Some(fmt_date(today + Duration::days(days))))
+        (
+            "UNLOCATED".to_string(),
+            Some(fmt_date(today + Duration::days(days))),
+        )
     } else {
         ("UNLOCATED".to_string(), None)
     }
 }
 
 /// 滚动至下一周期：清空精确日期，保留/补齐月份，按新周期重算状态。
-pub fn rollover_state(today: NaiveDate, priority: &str, month_hint: Option<i32>) -> (String, Option<String>) {
+pub fn rollover_state(
+    today: NaiveDate,
+    priority: &str,
+    month_hint: Option<i32>,
+) -> (String, Option<String>) {
     next_state(
         today,
         priority,
@@ -170,7 +202,11 @@ pub fn should_remind(current: i32, reminded: i32) -> bool {
 }
 
 /// 官方延期导致新截止日回到 7 天之外时，重置提醒阶梯。
-pub fn stage_after_new_deadline(today: NaiveDate, new_deadline: Option<NaiveDate>, old_stage: i32) -> i32 {
+pub fn stage_after_new_deadline(
+    today: NaiveDate,
+    new_deadline: Option<NaiveDate>,
+    old_stage: i32,
+) -> i32 {
     match new_deadline {
         Some(deadline) if (deadline - today).num_days() > 7 => 0,
         _ => old_stage,
@@ -187,21 +223,31 @@ mod tests {
 
     #[test]
     fn p2_never_scheduled() {
-        let (state, next) = next_state(d("2026-11-24"), "P2", "URGENT", &TimeInfo {
-            exact_deadline: Some("2026-11-25".into()),
-            ..Default::default()
-        });
+        let (state, next) = next_state(
+            d("2026-11-24"),
+            "P2",
+            "URGENT",
+            &TimeInfo {
+                exact_deadline: Some("2026-11-25".into()),
+                ..Default::default()
+            },
+        );
         assert_eq!(state, "URGENT");
         assert_eq!(next, None);
     }
 
     #[test]
     fn explicit_cancel_resumes_next_year_before_window() {
-        let (state, next) = next_state(d("2026-11-24"), "P0", "URGENT", &TimeInfo {
-            estimated_month: Some(3),
-            cancelled_this_year: true,
-            ..Default::default()
-        });
+        let (state, next) = next_state(
+            d("2026-11-24"),
+            "P0",
+            "URGENT",
+            &TimeInfo {
+                estimated_month: Some(3),
+                cancelled_this_year: true,
+                ..Default::default()
+            },
+        );
         assert_eq!(state, "EXPIRED");
         // 明年 3 月 1 日前 45 天 = 2027-01-15
         assert_eq!(next.as_deref(), Some("2027-01-15 00:00:00"));
@@ -210,25 +256,40 @@ mod tests {
     #[test]
     fn unpublished_notice_keeps_dormant_or_unlocated() {
         // 预计月份（10 月）今年已过：绝不判 EXPIRED，保持 DORMANT 等明年窗口
-        let (state, next) = next_state(d("2026-11-24"), "P1", "DORMANT", &TimeInfo {
-            estimated_month: Some(10),
-            ..Default::default()
-        });
+        let (state, next) = next_state(
+            d("2026-11-24"),
+            "P1",
+            "DORMANT",
+            &TimeInfo {
+                estimated_month: Some(10),
+                ..Default::default()
+            },
+        );
         assert_eq!(state, "DORMANT");
         assert_eq!(next.as_deref(), Some("2026-12-24 00:00:00"));
 
         // 预计月份就在当前窗口：按分级节拍蹲守
-        let (state, next) = next_state(d("2026-11-24"), "P1", "DORMANT", &TimeInfo {
-            estimated_month: Some(11),
-            ..Default::default()
-        });
+        let (state, next) = next_state(
+            d("2026-11-24"),
+            "P1",
+            "DORMANT",
+            &TimeInfo {
+                estimated_month: Some(11),
+                ..Default::default()
+            },
+        );
         assert_eq!(state, "APPROACHING");
         assert_eq!(next.as_deref(), Some("2026-11-29 00:00:00"));
 
-        let (state, next) = next_state(d("2026-11-24"), "P1", "UNLOCATED", &TimeInfo {
-            just_probed: true,
-            ..Default::default()
-        });
+        let (state, next) = next_state(
+            d("2026-11-24"),
+            "P1",
+            "UNLOCATED",
+            &TimeInfo {
+                just_probed: true,
+                ..Default::default()
+            },
+        );
         assert_eq!(state, "UNLOCATED");
         assert_eq!(next.as_deref(), Some("2026-12-08 00:00:00"));
     }
@@ -236,12 +297,17 @@ mod tests {
     #[test]
     fn unlocated_ignores_past_deadline() {
         // 刚导入的 UNLOCATED 若带了往年旧截止日，只能推后复查，绝不 EXPIRED
-        let (state, next) = next_state(d("2026-11-24"), "P0", "UNLOCATED", &TimeInfo {
-            exact_deadline: Some("2025-03-15".into()),
-            old_deadline_month: Some(3),
-            just_probed: true,
-            ..Default::default()
-        });
+        let (state, next) = next_state(
+            d("2026-11-24"),
+            "P0",
+            "UNLOCATED",
+            &TimeInfo {
+                exact_deadline: Some("2025-03-15".into()),
+                old_deadline_month: Some(3),
+                just_probed: true,
+                ..Default::default()
+            },
+        );
         assert_eq!(state, "DORMANT");
         assert!(next.is_some());
     }
@@ -256,46 +322,71 @@ mod tests {
     #[test]
     fn confirmed_checks_at_sprint_boundary() {
         // 距截止 20 天：today+7 与 deadline-7 取更早者
-        let (state, next) = next_state(d("2026-11-24"), "P0", "CONFIRMED", &TimeInfo {
-            exact_deadline: Some("2026-12-14".into()),
-            ..Default::default()
-        });
+        let (state, next) = next_state(
+            d("2026-11-24"),
+            "P0",
+            "CONFIRMED",
+            &TimeInfo {
+                exact_deadline: Some("2026-12-14".into()),
+                ..Default::default()
+            },
+        );
         assert_eq!(state, "CONFIRMED");
         // 取「今天 + 7 天」与「截止日前 7 天」较早者 = 2026-12-01
         assert_eq!(next.as_deref(), Some("2026-12-01 00:00:00"));
 
         // 距截止 8 天：明天即进入 7 天窗口
-        let (_, next) = next_state(d("2026-11-24"), "P0", "CONFIRMED", &TimeInfo {
-            exact_deadline: Some("2026-12-02".into()),
-            ..Default::default()
-        });
+        let (_, next) = next_state(
+            d("2026-11-24"),
+            "P0",
+            "CONFIRMED",
+            &TimeInfo {
+                exact_deadline: Some("2026-12-02".into()),
+                ..Default::default()
+            },
+        );
         assert_eq!(next.as_deref(), Some("2026-11-25 00:00:00"));
     }
 
     #[test]
     fn urgent_daily_and_expired_resume() {
-        let (state, next) = next_state(d("2026-11-24"), "P0", "CONFIRMED", &TimeInfo {
-            exact_deadline: Some("2026-11-30".into()),
-            ..Default::default()
-        });
+        let (state, next) = next_state(
+            d("2026-11-24"),
+            "P0",
+            "CONFIRMED",
+            &TimeInfo {
+                exact_deadline: Some("2026-11-30".into()),
+                ..Default::default()
+            },
+        );
         assert_eq!(state, "URGENT");
         assert_eq!(next.as_deref(), Some("2026-11-25 00:00:00"));
 
-        let (state, next) = next_state(d("2026-11-24"), "P1", "URGENT", &TimeInfo {
-            exact_deadline: Some("2026-11-20".into()),
-            estimated_month: Some(11),
-            ..Default::default()
-        });
+        let (state, next) = next_state(
+            d("2026-11-24"),
+            "P1",
+            "URGENT",
+            &TimeInfo {
+                exact_deadline: Some("2026-11-20".into()),
+                estimated_month: Some(11),
+                ..Default::default()
+            },
+        );
         assert_eq!(state, "EXPIRED");
         assert!(next.is_some());
     }
 
     #[test]
     fn dormant_wakes_before_window() {
-        let (state, next) = next_state(d("2026-01-01"), "P1", "DORMANT", &TimeInfo {
-            estimated_month: Some(3),
-            ..Default::default()
-        });
+        let (state, next) = next_state(
+            d("2026-01-01"),
+            "P1",
+            "DORMANT",
+            &TimeInfo {
+                estimated_month: Some(3),
+                ..Default::default()
+            },
+        );
         assert_eq!(state, "DORMANT");
         // min(1/31, 3/1 前 35 天 = 1/25)
         assert_eq!(next.as_deref(), Some("2026-01-25 00:00:00"));
@@ -304,10 +395,15 @@ mod tests {
     #[test]
     fn cross_year_window_and_rollover() {
         // 12 月，目标月 1 月：视为距下个 1 月 1 号 8 天 → APPROACHING
-        let (state, _) = next_state(d("2026-12-24"), "P0", "DORMANT", &TimeInfo {
-            estimated_month: Some(1),
-            ..Default::default()
-        });
+        let (state, _) = next_state(
+            d("2026-12-24"),
+            "P0",
+            "DORMANT",
+            &TimeInfo {
+                estimated_month: Some(1),
+                ..Default::default()
+            },
+        );
         assert_eq!(state, "APPROACHING");
 
         let (state, next) = rollover_state(d("2026-11-24"), "P0", Some(3));

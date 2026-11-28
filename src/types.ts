@@ -501,6 +501,8 @@ export type BriefView = {
   sections: BriefSection[];
   missingSources: string[];
   degraded: boolean;
+  /** 本期对应的 Agent 执行轨迹（老数据无轨迹时为空或省略） */
+  runTrace?: RunProgressEvent[];
 };
 
 export type BriefSummary = {
@@ -530,23 +532,37 @@ export type RunSummary = {
 };
 
 export type RunStep =
+  | "quota"
   | "plan"
   | "search"
   | "dedupe"
   | "rerank"
   | "reflect"
+  | "rerank_final"
   | "fetch"
   | "brief"
   | "done";
 
 export type RunStepStatus = "running" | "done" | "warn";
 
-/** run://progress 事件载荷：任务执行过程中的单个实时步骤 */
+/** 单条结构化轨迹明细（一路子查询、某源抓回条数、审校批次心跳、原文精读状态等） */
+export type RunTraceItem = {
+  tag?: string;
+  text: string;
+  sub?: string;
+  tone?: "ok" | "warn" | "muted" | string;
+};
+
+/** run://progress 事件载荷与持久化轨迹节点 */
 export type RunProgressEvent = {
   taskId: number;
   step: RunStep;
   status: RunStepStatus;
   detail: string;
+  summary?: string;
+  durationMs?: number;
+  items?: RunTraceItem[];
+  elapsedSecs?: number;
 };
 
 export type PreferenceEvidenceItem = {

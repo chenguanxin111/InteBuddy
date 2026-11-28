@@ -1,6 +1,6 @@
 // 追踪清单数据库读写（1.3）。所有函数接收 &Connection，便于事务与单元测试。
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::ItemDraft;
@@ -166,7 +166,10 @@ pub fn add_item(conn: &Connection, watchlist_id: i64, item: &ItemDraft) -> rusql
 
 /// 删除清单（条目通过外键级联删除）
 pub fn delete_watchlist(conn: &Connection, watchlist_id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM watchlists WHERE id = ?1", params![watchlist_id])?;
+    conn.execute(
+        "DELETE FROM watchlists WHERE id = ?1",
+        params![watchlist_id],
+    )?;
     Ok(())
 }
 
@@ -176,7 +179,11 @@ pub fn toggle_status(conn: &Connection, watchlist_id: i64) -> rusqlite::Result<S
         params![watchlist_id],
         |row| row.get(0),
     )?;
-    let next = if current == "active" { "paused" } else { "active" };
+    let next = if current == "active" {
+        "paused"
+    } else {
+        "active"
+    };
     conn.execute(
         "UPDATE watchlists SET status = ?1 WHERE id = ?2",
         params![next, watchlist_id],
@@ -206,7 +213,15 @@ pub fn update_item(
             triage_reason = COALESCE(?6, triage_reason),
             updated_at = datetime('now')
          WHERE id = ?7",
-        params![name, priority, notes, estimated_window, verified_url, triage_reason, item_id],
+        params![
+            name,
+            priority,
+            notes,
+            estimated_window,
+            verified_url,
+            triage_reason,
+            item_id
+        ],
     )?;
     Ok(())
 }
@@ -229,7 +244,10 @@ pub fn batch_update_priority(
 }
 
 pub fn delete_item(conn: &Connection, item_id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM watchlist_items WHERE id = ?1", params![item_id])?;
+    conn.execute(
+        "DELETE FROM watchlist_items WHERE id = ?1",
+        params![item_id],
+    )?;
     Ok(())
 }
 
@@ -467,7 +485,11 @@ mod tests {
             "校级认定竞赛",
             Some("名单.xlsx"),
             None,
-            &[draft("蓝桥杯", "P0"), draft("挑战杯", "P1"), draft("某竞赛", "P0")],
+            &[
+                draft("蓝桥杯", "P0"),
+                draft("挑战杯", "P1"),
+                draft("某竞赛", "P0"),
+            ],
         )
         .unwrap();
         let lists = list_watchlists(&conn).unwrap();
@@ -490,8 +512,14 @@ mod tests {
 
         let item_id = items[0].id;
         update_item(
-            &conn, item_id, Some("A改名"), Some("P2"), Some("备注"),
-            Some("每年5月"), Some("https://example.com"), Some("新理由"),
+            &conn,
+            item_id,
+            Some("A改名"),
+            Some("P2"),
+            Some("备注"),
+            Some("每年5月"),
+            Some("https://example.com"),
+            Some("新理由"),
         )
         .unwrap();
         let updated = get_item(&conn, item_id).unwrap().unwrap();
@@ -513,9 +541,18 @@ mod tests {
     #[test]
     fn delete_watchlist_cascades_items() {
         let mut conn = mem_db();
-        let id = create_with_items(&mut conn, "清单", None, None, &[draft("A", "P1"), draft("B", "P2")]).unwrap();
+        let id = create_with_items(
+            &mut conn,
+            "清单",
+            None,
+            None,
+            &[draft("A", "P1"), draft("B", "P2")],
+        )
+        .unwrap();
         delete_watchlist(&conn, id).unwrap();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM watchlist_items", [], |r| r.get(0)).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM watchlist_items", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(count, 0);
     }
 
@@ -566,9 +603,13 @@ mod tests {
         )
         .unwrap();
         // 另一个暂停清单里的 P0 也必须被过滤
-        let paused = create_with_items(&mut conn, "暂停清单", None, None, &[draft("P", "P0")]).unwrap();
-        conn.execute("UPDATE watchlists SET status = 'paused' WHERE id = ?1", params![paused])
-            .unwrap();
+        let paused =
+            create_with_items(&mut conn, "暂停清单", None, None, &[draft("P", "P0")]).unwrap();
+        conn.execute(
+            "UPDATE watchlists SET status = 'paused' WHERE id = ?1",
+            params![paused],
+        )
+        .unwrap();
 
         let now = "2026-11-24 10:00:00";
         let first = select_due_items(&conn, now, 5, None).unwrap();
@@ -609,7 +650,10 @@ mod tests {
         assert_eq!(item.reminded_stage, 0);
         assert_eq!(item.estimated_month, Some(3));
         assert_eq!(item.next_check_at.as_deref(), Some("2027-02-01 00:00:00"));
-        assert_eq!(item.latest_update.as_deref(), Some("已滚动至下一年度周期，等待新公告"));
+        assert_eq!(
+            item.latest_update.as_deref(),
+            Some("已滚动至下一年度周期，等待新公告")
+        );
     }
 
     #[test]
@@ -617,11 +661,17 @@ mod tests {
         let mut conn = mem_db();
         let list = create_with_items(&mut conn, "清单", None, None, &[draft("A", "P1")]).unwrap();
         let id = get_items(&conn, list).unwrap()[0].id;
-        conn.execute("UPDATE watchlist_items SET estimated_month = NULL WHERE id = ?1", params![id])
-            .unwrap();
+        conn.execute(
+            "UPDATE watchlist_items SET estimated_month = NULL WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
 
         rollover_item(&conn, id, "DORMANT", None, Some(5)).unwrap();
-        assert_eq!(get_item(&conn, id).unwrap().unwrap().estimated_month, Some(5));
+        assert_eq!(
+            get_item(&conn, id).unwrap().unwrap().estimated_month,
+            Some(5)
+        );
     }
 
     #[test]
@@ -632,7 +682,13 @@ mod tests {
             "清单",
             None,
             None,
-            &[draft("近", "P0"), draft("中", "P0"), draft("远", "P0"), draft("过", "P0"), draft("P2", "P2")],
+            &[
+                draft("近", "P0"),
+                draft("中", "P0"),
+                draft("远", "P0"),
+                draft("过", "P0"),
+                draft("P2", "P2"),
+            ],
         )
         .unwrap();
         for (name, deadline) in [

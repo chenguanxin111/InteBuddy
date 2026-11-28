@@ -1,6 +1,6 @@
 // 本地设置读写：当前用于 LLM 服务配置，后续可扩展通知、时间窗等
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
@@ -113,7 +113,10 @@ pub fn profile_summary(profile: &UserProfile) -> String {
     if lines.is_empty() {
         return String::new();
     }
-    lines.push(format!("防茧房模式：{}", anti_bubble_label(&profile.anti_bubble_mode)));
+    lines.push(format!(
+        "防茧房模式：{}",
+        anti_bubble_label(&profile.anti_bubble_mode)
+    ));
     lines.join("\n")
 }
 
@@ -129,7 +132,11 @@ pub struct LlmConfig {
 
 impl LlmConfig {
     /// 仅当前这一个供应商，不走 fallback（连接测试等场景使用）
-    pub fn single(base_url: impl Into<String>, model: impl Into<String>, api_key: impl Into<String>) -> Self {
+    pub fn single(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Self {
         Self {
             base_url: base_url.into(),
             model: model.into(),
@@ -185,7 +192,11 @@ impl LlmProvider {
     }
 
     fn to_config(&self) -> LlmConfig {
-        LlmConfig::single(self.base_url.clone(), self.model.clone(), self.api_key.clone())
+        LlmConfig::single(
+            self.base_url.clone(),
+            self.model.clone(),
+            self.api_key.clone(),
+        )
     }
 
     fn normalize(mut self) -> Self {
@@ -300,7 +311,11 @@ pub fn merge_provider_inputs(
         if api_key.is_empty() {
             return Err(format!(
                 "「{}」缺少 API Key",
-                if name.is_empty() { model.clone() } else { name.clone() }
+                if name.is_empty() {
+                    model.clone()
+                } else {
+                    name.clone()
+                }
             ));
         }
         merged.push(
@@ -542,7 +557,11 @@ pub fn save_scheduler_settings(
     start: u32,
     end: u32,
 ) -> rusqlite::Result<()> {
-    set(conn, "scheduler.quietEnabled", if enabled { "true" } else { "false" })?;
+    set(
+        conn,
+        "scheduler.quietEnabled",
+        if enabled { "true" } else { "false" },
+    )?;
     set(conn, "scheduler.quietStart", &start.min(23).to_string())?;
     set(conn, "scheduler.quietEnd", &end.min(23).to_string())?;
     Ok(())
@@ -621,7 +640,10 @@ mod tests {
         save_profile_text(&conn, "新身份：大三计算机专业学生").unwrap();
         let loaded = get_user_profile(&conn);
         assert_eq!(loaded.identity, "新身份：大三计算机专业学生");
-        assert_eq!(loaded.reading_style, "要一手来源和基准数据", "更新身份不应丢失其它字段");
+        assert_eq!(
+            loaded.reading_style, "要一手来源和基准数据",
+            "更新身份不应丢失其它字段"
+        );
         let hint = profile_hint(&conn);
         assert!(hint.contains("新身份：大三计算机专业学生"));
         assert!(hint.contains("要一手来源和基准数据"));
@@ -667,12 +689,22 @@ mod tests {
                 "搬运水文".to_string()
             ]
         );
-        assert_eq!(loaded.anti_bubble_mode, ANTI_BUBBLE_FOCUSED, "展示用模式行应保留原模式");
+        assert_eq!(
+            loaded.anti_bubble_mode, ANTI_BUBBLE_FOCUSED,
+            "展示用模式行应保留原模式"
+        );
 
         // 绝不能出现重复嵌套：身份行只能出现一次
         let hint = profile_hint(&conn);
-        assert_eq!(hint.matches("身份与专业背景：").count(), 1, "出现重复嵌套: {hint}");
-        assert!(!hint.contains("身份与专业背景：身份与专业背景"), "身份前缀被二次写入: {hint}");
+        assert_eq!(
+            hint.matches("身份与专业背景：").count(),
+            1,
+            "出现重复嵌套: {hint}"
+        );
+        assert!(
+            !hint.contains("身份与专业背景：身份与专业背景"),
+            "身份前缀被二次写入: {hint}"
+        );
 
         // 再回写一次也不应滚雪球
         save_profile_text(&conn, &get_user_profile(&conn).full_text()).unwrap();

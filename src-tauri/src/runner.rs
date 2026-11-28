@@ -3,15 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-
-use tauri::AppHandle;
 
 use crate::agent::planner::SubQuery;
 use crate::items::{self, NewItem};
 use crate::llm::{self, BriefDigest};
-use crate::providers::{self, rss, ProviderConfig, SearchRequest};
+use crate::providers::{self, ProviderConfig, SearchRequest, rss};
 use crate::settings::LlmConfig;
 use crate::tasks;
 
@@ -112,6 +110,9 @@ pub struct BriefView {
     pub sections: Vec<BriefSectionView>,
     pub missing_sources: Vec<String>,
     pub degraded: bool,
+    /// 本期对应的 Agent 执行轨迹（历史老数据无轨迹时为空数组）
+    #[serde(default)]
+    pub run_trace: Vec<crate::agent::RunProgress>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,6 +164,35 @@ fn format_query_source_counts(queries: &[SubQuery]) -> String {
         .join(" / ")
 }
 
+/// 截断用于轨迹面板展示的文本，避免单行过长撑破时间线
+fn clip_trace_text(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut iter = trimmed.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// 汇总候选集合中各信源占比，用于轨迹面板明细
+fn format_candidate_source_counts(candidates: &[crate::agent::Candidate]) -> String {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for c in candidates {
+        if !counts.contains_key(&c.item.source) {
+            order.push(c.item.source.clone());
+        }
+        *counts.entry(c.item.source.clone()).or_insert(0) += 1;
+    }
+    order
+        .into_iter()
+        .map(|src| format!("{src} {}", counts[&src]))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 /// 任务已启用 arXiv 时，给通用搜索引擎（Tavily / Exa）排除学术论文库，确保各司其职
 const ACADEMIC_EXCLUDE_DOMAINS: &[&str] = &[
     "arxiv.org",
@@ -171,7 +201,8 @@ const ACADEMIC_EXCLUDE_DOMAINS: &[&str] = &[
     "semanticscholar.org",
 ];
 
-/// 并发执行一组子查询（带三级配额二次核对与用量落库）；返回抓回条目与每个源的 (成功, 失败) 计数
+/// 并发执行一组子查询（带三级配额二次核对与用量落库，每路完成实时推送轨迹）；
+/// 返回 (抓回条目, 每个源的 (成功, 失败) 计数, 本批结构化轨迹项)
 #[allow(clippy::too_many_arguments)]
 async fn fetch_queries(
     db: &Mutex<Connection>,
@@ -183,7 +214,16 @@ async fn fetch_queries(
     since: i64,
     limit: u32,
     exclude_academic_for_web: bool,
-) -> (Vec<NewItem>, HashMap<String, (usize, usize)>) {
+    tracer: &mut crate::agent::RunTracer<'_>,
+    step_key: &str,
+    stage_label: &str,
+) -> (
+    Vec<NewItem>,
+    HashMap<String, (usize, usize)>,
+    Vec<crate::agent::RunTraceItem>,
+) {
+    use crate::agent::{RunTraceItem, status};
+
     let mut fetched: Vec<NewItem> = Vec::new();
     let mut source_results: HashMap<String, (usize, usize)> = HashMap::new();
     let mut join_set = tokio::task::JoinSet::new();
@@ -191,12 +231,19 @@ async fn fetch_queries(
     let feeds_owned: Vec<rss::RssFeed> = rss_feeds.to_vec();
 
     // 发射前集中核对剩余配额（日/月/单任务三者最小值），并做并发占座，防止两轮或同批并发超额
-    let mut allowed_queries: Vec<SubQuery> = Vec::new();
+    let mut trace_items: Vec<RunTraceItem> = Vec::with_capacity(queries.len());
+    let mut allowed_queries: Vec<(usize, SubQuery)> = Vec::new();
     {
         let conn = db.lock().ok();
-        for sub in queries {
+        for (idx, sub) in queries.iter().enumerate() {
             let source = &sub.provider_id;
             if !provider_configs.contains_key(source) {
+                trace_items.push(RunTraceItem::new(
+                    Some(source),
+                    clip_trace_text(&sub.query, 68),
+                    Some("信源未配置，跳过"),
+                    Some("warn"),
+                ));
                 continue;
             }
             if let Some(ref conn) = conn {
@@ -206,15 +253,39 @@ async fn fetch_queries(
                         "信源 {source} 已达到单任务或日/月配额上限，跳过子查询「{}」",
                         sub.query
                     ));
+                    trace_items.push(RunTraceItem::new(
+                        Some(source),
+                        clip_trace_text(&sub.query, 68),
+                        Some("配额已满，跳过"),
+                        Some("warn"),
+                    ));
                     continue;
                 }
             }
             *task_used.entry(source.clone()).or_insert(0) += 1;
-            allowed_queries.push(sub.clone());
+            trace_items.push(RunTraceItem::new(
+                Some(source),
+                clip_trace_text(&sub.query, 68),
+                Some("检索中…"),
+                Some("muted"),
+            ));
+            allowed_queries.push((idx, sub.clone()));
         }
     }
 
-    for sub in &allowed_queries {
+    let total_allowed = allowed_queries.len();
+    if total_allowed > 0 {
+        tracer.emit_rich(
+            step_key,
+            status::RUNNING,
+            &format!("{stage_label}：并发启动 {total_allowed} 路子查询"),
+            None,
+            trace_items.clone(),
+        );
+    }
+
+    for (idx, sub) in &allowed_queries {
+        let idx = *idx;
         let source = sub.provider_id.clone();
         let Some(pcfg) = provider_configs.get(&source).cloned() else {
             continue;
@@ -224,16 +295,15 @@ async fn fetch_queries(
         } else {
             sub.domains.clone()
         };
-        let exclude_domains = if exclude_academic_for_web
-            && matches!(source.as_str(), "tavily" | "exa")
-        {
-            ACADEMIC_EXCLUDE_DOMAINS
-                .iter()
-                .map(|d| (*d).to_string())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let exclude_domains =
+            if exclude_academic_for_web && matches!(source.as_str(), "tavily" | "exa") {
+                ACADEMIC_EXCLUDE_DOMAINS
+                    .iter()
+                    .map(|d| (*d).to_string())
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let request = SearchRequest {
             query: sub.query.clone(),
             limit,
@@ -248,34 +318,57 @@ async fn fetch_queries(
         };
         let feeds = feeds_owned.clone();
         join_set.spawn(async move {
+            let started = std::time::Instant::now();
             let result = providers::search(&source, &request, &pcfg, &feeds).await;
-            (source, result)
+            (idx, source, started.elapsed().as_secs_f64(), result)
         });
     }
+
+    let mut completed = 0usize;
     while let Some(joined) = join_set.join_next().await {
+        completed += 1;
         match joined {
-            Ok((source, Ok(mut list))) => {
+            Ok((idx, source, secs, Ok(mut list))) => {
                 // brightdata 仅 HTTP 2xx 成功返回记 1 次用量；tavily/exa 同样在有效响应时记 1 次
                 if providers::quota::is_metered(&source) {
                     if let Ok(conn) = db.lock() {
                         let _ = providers::quota::record_usage(&conn, &source, today, 1);
                     }
                 }
-                source_results.entry(source).or_insert((0, 0)).0 += 1;
+                let hit_count = list.len();
+                source_results.entry(source.clone()).or_insert((0, 0)).0 += 1;
                 fetched.append(&mut list);
+                if let Some(item) = trace_items.get_mut(idx) {
+                    item.sub = Some(format!("+{hit_count} 条 · {secs:.1}s"));
+                    item.tone = Some(if hit_count > 0 { "ok" } else { "muted" }.to_string());
+                }
             }
-            Ok((source, Err(e))) => {
+            Ok((idx, source, secs, Err(e))) => {
                 // 失败请求不扣减配额，回收本次占座计数
                 if let Some(used) = task_used.get_mut(&source) {
                     *used = used.saturating_sub(1);
                 }
                 crate::logging::warn(&format!("信源 {source} 失败: {e}"));
-                source_results.entry(source).or_insert((0, 0)).1 += 1;
+                source_results.entry(source.clone()).or_insert((0, 0)).1 += 1;
+                if let Some(item) = trace_items.get_mut(idx) {
+                    item.sub = Some(format!("失败 · {secs:.1}s · {}", clip_trace_text(&e, 44)));
+                    item.tone = Some("warn".to_string());
+                }
             }
             Err(e) => crate::logging::warn(&format!("检索任务异常: {e}")),
         }
+        tracer.emit_rich(
+            step_key,
+            status::RUNNING,
+            &format!(
+                "{stage_label}：已完成 {completed}/{total_allowed} 路，累计抓回 {} 条",
+                fetched.len()
+            ),
+            None,
+            trace_items.clone(),
+        );
     }
-    (fetched, source_results)
+    (fetched, source_results, trace_items)
 }
 
 /// 从 Planner 子查询中提取用于规则打分的扩展匹配词：
@@ -407,7 +500,11 @@ fn ingest_and_score(
             enriched_text: None,
         });
     }
-    scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     Ok((scored, filtered_count))
 }
 
@@ -416,10 +513,9 @@ fn ingest_and_score(
 async fn deep_read_selected(
     selected: &mut [crate::agent::Candidate],
     deep_read_ids: &[i64],
-    app: Option<&AppHandle>,
-    task_id: i64,
+    tracer: &mut crate::agent::RunTracer<'_>,
 ) {
-    use crate::agent::{emit_progress, step, status};
+    use crate::agent::{RunTraceItem, status, step};
 
     let mut indices: Vec<usize> = Vec::new();
     for id in deep_read_ids {
@@ -448,44 +544,113 @@ async fn deep_read_selected(
     }
 
     let target = indices.len();
-    emit_progress(app, task_id, step::FETCH, status::RUNNING, &format!("正在精读 {target} 篇原文补充关键细节"));
+    let mut trace_items: Vec<RunTraceItem> = indices
+        .iter()
+        .map(|&index| {
+            let item = &selected[index].item;
+            RunTraceItem::new(
+                Some(item.source.as_str()),
+                clip_trace_text(&item.title, 54),
+                Some("抓取原文中…"),
+                Some("muted"),
+            )
+        })
+        .collect();
+    tracer.emit_rich(
+        step::FETCH,
+        status::RUNNING,
+        &format!("正在并发精读 {target} 篇重点原文补充关键细节"),
+        None,
+        trace_items.clone(),
+    );
+
     let mut fetch_set = tokio::task::JoinSet::new();
-    for index in indices {
+    for (pos, index) in indices.into_iter().enumerate() {
         let url = selected[index].item.url.clone();
         fetch_set.spawn(async move {
-            let result = crate::tools::web_fetch::fetch_webpage(&url, 2500).await;
-            (index, result)
+            let started = std::time::Instant::now();
+            let resolved = crate::providers::google_news::resolve_google_news_url(&url).await;
+            if resolved != url {
+                crate::logging::info(&format!("Google 新闻跳转链接已解析: {resolved}"));
+            }
+            let result = crate::tools::web_fetch::fetch_webpage(&resolved, 2500).await;
+            (pos, index, started.elapsed().as_secs_f64(), result)
         });
     }
-    let mut enriched = 0;
-    let mut failed = 0;
+    let mut enriched = 0usize;
+    let mut failed = 0usize;
+    let mut completed = 0usize;
     while let Some(joined) = fetch_set.join_next().await {
+        completed += 1;
         match joined {
-            Ok((index, Ok(page))) if !page.text.trim().is_empty() => {
+            Ok((pos, index, secs, Ok(page))) if !page.text.trim().is_empty() => {
+                let char_count = page.text.chars().count();
                 selected[index].detail["webFetched"] = serde_json::json!(true);
                 selected[index].enriched_text = Some(page.text);
                 enriched += 1;
+                if let Some(entry) = trace_items.get_mut(pos) {
+                    entry.sub = Some(format!("已提炼 {char_count} 字 · {secs:.1}s"));
+                    entry.tone = Some("ok".to_string());
+                }
             }
-            Ok((_index, Ok(_page))) => {
+            Ok((pos, _index, secs, Ok(_page))) => {
                 crate::logging::warn("精读抓取返回空正文，保留原摘要");
                 failed += 1;
+                if let Some(entry) = trace_items.get_mut(pos) {
+                    entry.sub = Some(format!("正文为空，回退原摘要 · {secs:.1}s"));
+                    entry.tone = Some("warn".to_string());
+                }
             }
-            Ok((_index, Err(e))) => {
+            Ok((pos, _index, secs, Err(e))) => {
                 crate::logging::warn(&format!("精读抓取失败: {e}，保留原摘要"));
                 failed += 1;
+                if let Some(entry) = trace_items.get_mut(pos) {
+                    entry.sub = Some(format!(
+                        "回退原摘要 · {secs:.1}s · {}",
+                        clip_trace_text(&e, 36)
+                    ));
+                    entry.tone = Some("warn".to_string());
+                }
             }
             Err(e) => {
                 crate::logging::warn(&format!("精读抓取任务异常: {e}"));
                 failed += 1;
             }
         }
+        if completed < target {
+            tracer.emit_rich(
+                step::FETCH,
+                status::RUNNING,
+                &format!("正在精读原文：已完成 {completed}/{target} 篇（成功 {enriched} 篇）"),
+                None,
+                trace_items.clone(),
+            );
+        }
     }
     if enriched == 0 {
-        emit_progress(app, task_id, step::FETCH, status::WARN, &format!("精读 {target} 篇原文全部失败，已回退原摘要"));
+        tracer.emit_rich(
+            step::FETCH,
+            status::WARN,
+            &format!("精读 {target} 篇原文全部失败，已回退原摘要"),
+            None,
+            trace_items,
+        );
     } else if failed > 0 {
-        emit_progress(app, task_id, step::FETCH, status::DONE, &format!("精读成功 {enriched} 篇，{failed} 篇失败已回退原摘要"));
+        tracer.emit_rich(
+            step::FETCH,
+            status::DONE,
+            &format!("精读成功 {enriched} 篇，{failed} 篇失败已回退原摘要"),
+            None,
+            trace_items,
+        );
     } else {
-        emit_progress(app, task_id, step::FETCH, status::DONE, &format!("已精读 {enriched} 篇原文补充关键细节"));
+        tracer.emit_rich(
+            step::FETCH,
+            status::DONE,
+            &format!("已精读 {enriched} 篇原文补充关键细节"),
+            None,
+            trace_items,
+        );
     }
 }
 
@@ -538,7 +703,10 @@ fn write_rerank_run_items(
 }
 
 /// 按 score_detail.mergedIds 查出同事件其他信源报道
-fn related_links_for(conn: &Connection, detail: &serde_json::Value) -> Result<Vec<RelatedLink>, String> {
+fn related_links_for(
+    conn: &Connection,
+    detail: &serde_json::Value,
+) -> Result<Vec<RelatedLink>, String> {
     let ids: Vec<i64> = detail
         .get("mergedIds")
         .and_then(|v| v.as_array())
@@ -655,11 +823,11 @@ pub fn try_acquire_task(task_id: i64) -> Option<RunningTaskGuard> {
     Some(RunningTaskGuard(task_id))
 }
 
-fn mark_run_failed(db: &Mutex<Connection>, run_id: i64, error: &str) {
+fn mark_run_failed(db: &Mutex<Connection>, run_id: i64, error: &str, trace_json: &str) {
     if let Ok(conn) = db.lock() {
         let _ = conn.execute(
-            "UPDATE runs SET status = 'failed', finished_at = datetime('now'), error = ?2 WHERE id = ?1",
-            params![run_id, error],
+            "UPDATE runs SET status = 'failed', finished_at = datetime('now'), error = ?2, trace_json = ?3 WHERE id = ?1",
+            params![run_id, error, trace_json],
         );
     }
 }
@@ -672,10 +840,11 @@ pub async fn run_task(
     trigger: &str,
 ) -> Result<RunSummary, String> {
     use crate::agent::planner::{self, PlannerProvider};
-    use crate::agent::{emit_progress, step, status};
+    use crate::agent::{RunTraceItem, RunTracer, status, step};
 
     let _running_guard =
         try_acquire_task(task_id).ok_or_else(|| TASK_ALREADY_RUNNING_MSG.to_string())?;
+    let mut tracer = RunTracer::new(app, task_id);
 
     let (
         task,
@@ -780,27 +949,32 @@ pub async fn run_task(
         }
     }
 
-    let quota_notice = if quota_exhausted.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "{} 今日/本月配额已满，本轮已自动切换至其余可用源",
-            quota_exhausted.join("、")
-        )
-    };
-
-    // Step 1 · 查询策略规划
-    if quota_notice.is_empty() {
-        emit_progress(app, task_id, step::PLAN, status::RUNNING, "正在规划多路检索策略");
-    } else {
-        emit_progress(
-            app,
-            task_id,
-            step::PLAN,
-            status::RUNNING,
-            &format!("{quota_notice}；正在规划多路检索策略"),
+    if !quota_exhausted.is_empty() {
+        let quota_items: Vec<RunTraceItem> = quota_exhausted
+            .iter()
+            .map(|name| {
+                RunTraceItem::new(
+                    Some("配额"),
+                    name.clone(),
+                    Some("今日或本月配额已满，本轮自动跳过"),
+                    Some("warn"),
+                )
+            })
+            .collect();
+        tracer.emit_rich(
+            step::QUOTA,
+            status::WARN,
+            &format!(
+                "{} 今日/本月配额已满，本轮已自动切换至其余可用源",
+                quota_exhausted.join("、")
+            ),
+            None,
+            quota_items,
         );
     }
+
+    // Step 1 · 查询策略规划
+    tracer.emit(step::PLAN, status::RUNNING, "正在规划多路检索策略");
     if available.is_empty() {
         let empty_msg = if !quota_exhausted.is_empty() {
             format!(
@@ -810,7 +984,7 @@ pub async fn run_task(
         } else {
             "任务没有可用的情报源，请检查信源开关与密钥配置".to_string()
         };
-        emit_progress(app, task_id, step::PLAN, status::WARN, &empty_msg);
+        tracer.emit(step::PLAN, status::WARN, &empty_msg);
     }
     let recent_titles = {
         let conn = db.lock().map_err(|e| e.to_string())?;
@@ -844,31 +1018,52 @@ pub async fn run_task(
         }
     }
 
+    let plan_items: Vec<RunTraceItem> = plan
+        .queries
+        .iter()
+        .map(|q| {
+            let sub = if !q.angle.trim().is_empty() && !q.reason.trim().is_empty() {
+                Some(format!(
+                    "{} · {}",
+                    q.angle.trim(),
+                    clip_trace_text(&q.reason, 42)
+                ))
+            } else if !q.angle.trim().is_empty() {
+                Some(q.angle.trim().to_string())
+            } else if !q.reason.trim().is_empty() {
+                Some(clip_trace_text(&q.reason, 48))
+            } else {
+                None
+            };
+            RunTraceItem::new(
+                Some(q.provider_id.as_str()),
+                clip_trace_text(&q.query, 72),
+                sub,
+                Some("ok"),
+            )
+        })
+        .collect();
+
     if degraded {
-        let msg = if quota_notice.is_empty() {
-            "模型规划不可用，已降级为规则拆词检索".to_string()
-        } else {
-            format!("{quota_notice}；模型规划不可用，已降级为规则拆词检索")
-        };
-        emit_progress(app, task_id, step::PLAN, status::WARN, &msg);
+        tracer.emit_rich(
+            step::PLAN,
+            status::WARN,
+            "模型规划不可用，已降级为规则拆词检索",
+            None,
+            plan_items,
+        );
     } else if !available.is_empty() {
         let source_summary = format_query_source_counts(&plan.queries);
-        let prefix = if quota_notice.is_empty() {
-            String::new()
-        } else {
-            format!("{quota_notice}；")
-        };
-        emit_progress(
-            app,
-            task_id,
+        tracer.emit_rich(
             step::PLAN,
             status::DONE,
             &format!(
-                "{prefix}规划 {} 路检索，覆盖信源：{}；规划思路：{}",
+                "规划 {} 路检索，覆盖信源：{}",
                 plan.queries.len(),
-                source_summary,
-                plan.rationale
+                source_summary
             ),
+            Some(plan.rationale.clone()),
+            plan_items,
         );
     }
 
@@ -878,9 +1073,8 @@ pub async fn run_task(
     // Step 2 · 多源并发抓取：每路子查询独立容错与配额守门，单源全部失败才记入 missing
     let exclude_academic_for_web = task.sources.iter().any(|s| s == "arxiv");
     let mut task_used: HashMap<String, u32> = HashMap::new();
-    emit_progress(app, task_id, step::SEARCH, status::RUNNING, &format!("并发抓取 {} 路子查询", plan.queries.len()));
     let first_queries: Vec<String> = plan.queries.iter().map(|q| q.query.clone()).collect();
-    let (fetched, source_results) = fetch_queries(
+    let (fetched, source_results, search_items) = fetch_queries(
         db,
         &today,
         &mut task_used,
@@ -890,6 +1084,9 @@ pub async fn run_task(
         since,
         task.max_per_source,
         exclude_academic_for_web,
+        &mut tracer,
+        step::SEARCH,
+        "首轮并发检索",
     )
     .await;
     for (source, (ok, fail)) in &source_results {
@@ -900,8 +1097,27 @@ pub async fn run_task(
     let mut fetched_count = fetched.len();
 
     // Step 3 · 跨期去重 + 硬过滤 + 基础规则打分
-    emit_progress(app, task_id, step::SEARCH, status::DONE, &format!("并发抓回 {} 条", fetched_count));
-    emit_progress(app, task_id, step::DEDUPE, status::RUNNING, "正在跨期去重与基础过滤");
+    let failed_routes: usize = source_results.values().map(|(_, fail)| *fail).sum();
+    let search_detail = if failed_routes > 0 {
+        format!(
+            "并发抓回 {} 条（{} 路失败已容错跳过）",
+            fetched_count, failed_routes
+        )
+    } else {
+        format!("并发抓回 {} 条", fetched_count)
+    };
+    tracer.emit_rich(
+        step::SEARCH,
+        if fetched_count == 0 && !plan.queries.is_empty() {
+            status::WARN
+        } else {
+            status::DONE
+        },
+        &search_detail,
+        None,
+        search_items,
+    );
+    tracer.emit(step::DEDUPE, status::RUNNING, "正在跨期去重与基础过滤");
     let run_id = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         conn.execute(
@@ -926,18 +1142,63 @@ pub async fn run_task(
     }
     // 多源均衡配额：先按信源轮询保底，再按全局分数补齐到 24 条（为 10 条精选留足新闻池）
     let batch = select_balanced_batch(clustered.clone(), 24);
-    emit_progress(app, task_id, step::DEDUPE, status::DONE,
+    let mut dedupe_items: Vec<RunTraceItem> = Vec::new();
+    {
+        let mut raw_by_src: HashMap<String, usize> = HashMap::new();
+        for c in &clustered {
+            *raw_by_src.entry(c.item.source.clone()).or_insert(0) += 1;
+        }
+        let mut batch_order: Vec<String> = Vec::new();
+        let mut batch_by_src: HashMap<String, usize> = HashMap::new();
+        for c in &batch {
+            if !batch_by_src.contains_key(&c.item.source) {
+                batch_order.push(c.item.source.clone());
+            }
+            *batch_by_src.entry(c.item.source.clone()).or_insert(0) += 1;
+        }
+        for src in batch_order {
+            let entered = batch_by_src[&src];
+            let pool = raw_by_src.get(&src).copied().unwrap_or(entered);
+            let sub = if pool > entered {
+                Some(format!("聚类池共 {pool} 条"))
+            } else {
+                None
+            };
+            dedupe_items.push(RunTraceItem::new(
+                Some(src),
+                format!("进入审校 {entered} 条"),
+                sub,
+                Some("ok"),
+            ));
+        }
+        if filtered_count > 0 || !merged_away.is_empty() {
+            dedupe_items.push(RunTraceItem::new(
+                Some("过滤"),
+                format!(
+                    "近重复归并 {} 条 · 跨期去重/硬过滤累计 {} 条",
+                    merged_away.len(),
+                    filtered_count
+                ),
+                None::<String>,
+                Some("muted"),
+            ));
+        }
+    }
+    tracer.emit_rich(
+        step::DEDUPE,
+        status::DONE,
         &format!(
             "近重复归并 {} 条，{} 条均衡候选进入语义审校（聚类后共 {} 条）",
             merged_away.len(),
             batch.len(),
             clustered.len()
-        ));
+        ),
+        None,
+        dedupe_items,
+    );
 
     // Step 3 · Round 1 语义审校 + 缺口诊断（selected / filtered / missingAngles / followUpQueries / deepReadIds）
-    emit_progress(
-        app,
-        task_id,
+    tracer.emit(
         step::RERANK,
         status::RUNNING,
         if batch.len() > 10 {
@@ -957,7 +1218,7 @@ pub async fn run_task(
     let (outcome, rerank_degraded) = if batch.is_empty() {
         (crate::agent::rerank::RerankOutcome::default(), false)
     } else {
-        crate::agent::rerank::rerank_candidates(
+        crate::agent::rerank::rerank_candidates_with_progress(
             cfg,
             &task,
             &prefs_summary,
@@ -968,6 +1229,9 @@ pub async fn run_task(
             exploration_enabled,
             &today,
             &available,
+            |msg, items| {
+                tracer.emit_rich(step::RERANK, status::RUNNING, msg, None, items);
+            },
         )
         .await
     };
@@ -977,23 +1241,70 @@ pub async fn run_task(
         batch.len()
     ));
     if rerank_degraded {
-        let reason = outcome.degrade_reason.clone().unwrap_or_else(|| "未知原因".to_string());
-        emit_progress(app, task_id, step::RERANK, status::WARN,
-            &format!("语义重排不可用，已降级为规则排序：{reason}"));
+        let reason = outcome
+            .degrade_reason
+            .clone()
+            .unwrap_or_else(|| "未知原因".to_string());
+        tracer.emit(
+            step::RERANK,
+            status::WARN,
+            &format!("语义重排不可用，已降级为规则排序：{reason}"),
+        );
     } else {
-        let missing = if outcome.missing_angles.is_empty() {
+        let missing_text = if outcome.missing_angles.is_empty() {
             "无".to_string()
         } else {
             outcome.missing_angles.join("、")
         };
-        emit_progress(app, task_id, step::RERANK, status::DONE,
+        let mut rerank_items: Vec<RunTraceItem> = Vec::new();
+        if !outcome.selected.is_empty() {
+            rerank_items.push(RunTraceItem::new(
+                Some("入选"),
+                format!(
+                    "{} 条（{}）",
+                    outcome.selected.len(),
+                    format_candidate_source_counts(&outcome.selected)
+                ),
+                None::<String>,
+                Some("ok"),
+            ));
+        }
+        if !outcome.missing_angles.is_empty() {
+            rerank_items.push(RunTraceItem::new(
+                Some("缺口"),
+                outcome.missing_angles.join("、"),
+                Some("首轮尚未覆盖的关注维度"),
+                Some("warn"),
+            ));
+        }
+        if !outcome.deep_read_ids.is_empty() {
+            rerank_items.push(RunTraceItem::new(
+                Some("精读"),
+                format!("标出 {} 篇重点条目待原文精读", outcome.deep_read_ids.len()),
+                None::<String>,
+                Some("muted"),
+            ));
+        }
+        if !outcome.filtered.is_empty() {
+            rerank_items.push(RunTraceItem::new(
+                Some("淘汰"),
+                summarize_rejections(&outcome.filtered),
+                Some(format!("共 {} 条", outcome.filtered.len())),
+                Some("muted"),
+            ));
+        }
+        tracer.emit_rich(
+            step::RERANK,
+            status::DONE,
             &format!(
-                "语义审校完成：入选 {} 条，淘汰 {} 条，缺失维度 {}，追搜 {} 路",
+                "语义审校完成：入选 {} 条，淘汰 {} 条，缺失维度 {}",
                 outcome.selected.len(),
                 outcome.filtered.len(),
-                missing,
-                outcome.follow_up_queries.len()
-            ));
+                missing_text
+            ),
+            None,
+            rerank_items,
+        );
     }
     {
         let conn = db.lock().map_err(|e| e.to_string())?;
@@ -1067,8 +1378,13 @@ pub async fn run_task(
         } else {
             "入选不足 6 条".to_string()
         };
-        emit_progress(app, task_id, step::REFLECT, status::RUNNING,
-            &format!("首轮存在缺口（{missing_label}），正在反思补搜"));
+        tracer.emit_rich(
+            step::REFLECT,
+            status::RUNNING,
+            &format!("首轮存在缺口（{missing_label}），正在反思生成补搜策略"),
+            Some(format!("触发原因：{missing_label}")),
+            Vec::new(),
+        );
         let mut situation = format!(
             "首轮并行检索 {} 路、抓回 {} 条，去重过滤与语义审校后仅 {} 条入选，缺失维度：{}",
             first_queries.len(),
@@ -1107,7 +1423,13 @@ pub async fn run_task(
             .unwrap_or_default();
 
         if supplementary.is_empty() {
-            emit_progress(app, task_id, step::REFLECT, status::DONE, "未产出有效的补搜查询，沿用首轮结果");
+            tracer.emit_rich(
+                step::REFLECT,
+                status::DONE,
+                "未产出有效的补搜查询，沿用首轮结果",
+                Some(format!("触发原因：{missing_label}")),
+                Vec::new(),
+            );
         } else {
             let round2_started = std::time::Instant::now();
             let reflect_route_count = supplementary.len();
@@ -1126,7 +1448,7 @@ pub async fn run_task(
                 .collect();
             let mut reflect_terms = plan_terms.clone();
             reflect_terms.extend(plan_search_terms(&reflect_subqueries));
-            let (fetched2, results2) = fetch_queries(
+            let (fetched2, results2, reflect_items) = fetch_queries(
                 db,
                 &today,
                 &mut task_used,
@@ -1136,6 +1458,9 @@ pub async fn run_task(
                 reflect_since,
                 task.max_per_source,
                 exclude_academic_for_web,
+                &mut tracer,
+                step::REFLECT,
+                "Round 2 缺口补搜",
             )
             .await;
             // 抓回条数累加，避免汇报里出现"抓回 < 入选"的穿帮
@@ -1172,13 +1497,31 @@ pub async fn run_task(
 
             if scored2.is_empty() {
                 // 补搜没有带回任何新候选：不再对同一批首轮结果重复调用模型
-                emit_progress(app, task_id, step::REFLECT, status::DONE,
+                tracer.emit_rich(
+                    step::REFLECT,
+                    status::DONE,
                     &format!(
-                        "Round 2 补搜（{} 路）新抓回 {} 条，未发现新候选，沿用首轮筛选结果",
+                        "Round 2 补搜（{} 路）新抓回 {} 条，去重后无新候选，沿用首轮结果",
                         reflect_route_count,
                         fetched2.len()
-                    ));
+                    ),
+                    Some(format!("补搜目标：{missing_label}")),
+                    reflect_items,
+                );
             } else {
+                tracer.emit_rich(
+                    step::REFLECT,
+                    status::DONE,
+                    &format!(
+                        "Round 2 补搜完成：{} 路新抓回 {} 条，去重聚类后新增 {} 条候选",
+                        reflect_route_count,
+                        fetched2.len(),
+                        scored2.len()
+                    ),
+                    Some(format!("补搜目标：{missing_label}")),
+                    reflect_items,
+                );
+
                 // 合并候选：第一轮已入选条目 + 第二轮新候选（seen_ids 已排除第一轮出现过的 id）
                 let first_kept: Vec<crate::agent::Candidate> = selected.clone();
                 let first_kept_ids: HashSet<i64> = first_kept.iter().map(|c| c.id).collect();
@@ -1196,20 +1539,38 @@ pub async fn run_task(
                 batch2.extend(select_balanced_batch(scored2, remaining));
                 batch2.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
+                tracer.emit(
+                    step::RERANK_FINAL,
+                    status::RUNNING,
+                    &format!(
+                        "正在将首轮精选与补搜新候选合并定稿（共 {} 条参与终审）",
+                        batch2.len()
+                    ),
+                );
                 let final_rerank_started = std::time::Instant::now();
-                let (outcome2, rerank2_degraded) = crate::agent::rerank::rerank_candidates(
-                    cfg,
-                    &task,
-                    &prefs_summary,
-                    &profile.reading_style,
-                    &redlines_text,
-                    &interests_text,
-                    &batch2,
-                    exploration_enabled,
-                    &today,
-                    &available,
-                )
-                .await;
+                let (outcome2, rerank2_degraded) =
+                    crate::agent::rerank::rerank_candidates_with_progress(
+                        cfg,
+                        &task,
+                        &prefs_summary,
+                        &profile.reading_style,
+                        &redlines_text,
+                        &interests_text,
+                        &batch2,
+                        exploration_enabled,
+                        &today,
+                        &available,
+                        |msg, items| {
+                            tracer.emit_rich(
+                                step::RERANK_FINAL,
+                                status::RUNNING,
+                                msg,
+                                None,
+                                items,
+                            );
+                        },
+                    )
+                    .await;
                 crate::logging::info(&format!(
                     "[耗时] Round 2 定稿审校 {:.2}s（{} 条候选）",
                     final_rerank_started.elapsed().as_secs_f64(),
@@ -1221,47 +1582,79 @@ pub async fn run_task(
                 }
                 selected = outcome2.selected;
                 final_deep_read_ids = outcome2.deep_read_ids.clone();
-                // 只有发生了第二轮重排才更新 rerank 进度，按第二轮降级标志决定 warn/done，
-                // 不重复覆盖第一轮的 rerank 状态。
                 if rerank2_degraded {
-                    let reason = outcome2.degrade_reason.clone().unwrap_or_else(|| "未知原因".to_string());
-                    emit_progress(app, task_id, step::RERANK, status::WARN,
-                        &format!("补搜后定稿审校不可用，已保留合并后的规则精选：{reason}"));
+                    let reason = outcome2
+                        .degrade_reason
+                        .clone()
+                        .unwrap_or_else(|| "未知原因".to_string());
+                    tracer.emit(
+                        step::RERANK_FINAL,
+                        status::WARN,
+                        &format!("补搜后定稿审校不可用，已保留合并后的规则精选：{reason}"),
+                    );
                 } else {
-                    emit_progress(app, task_id, step::RERANK, status::DONE,
+                    let mut final_items: Vec<RunTraceItem> = Vec::new();
+                    if !selected.is_empty() {
+                        final_items.push(RunTraceItem::new(
+                            Some("定稿"),
+                            format!(
+                                "{} 条（{}）",
+                                selected.len(),
+                                format_candidate_source_counts(&selected)
+                            ),
+                            None::<String>,
+                            Some("ok"),
+                        ));
+                    }
+                    if !outcome2.deep_read_ids.is_empty() {
+                        final_items.push(RunTraceItem::new(
+                            Some("精读"),
+                            format!("标出 {} 篇重点原文", outcome2.deep_read_ids.len()),
+                            None::<String>,
+                            Some("muted"),
+                        ));
+                    }
+                    if !outcome2.filtered.is_empty() {
+                        final_items.push(RunTraceItem::new(
+                            Some("淘汰"),
+                            summarize_rejections(&outcome2.filtered),
+                            Some(format!("共 {} 条", outcome2.filtered.len())),
+                            Some("muted"),
+                        ));
+                    }
+                    tracer.emit_rich(
+                        step::RERANK_FINAL,
+                        status::DONE,
                         &format!(
-                            "补搜后定稿审校完成：入选 {} 条，精读 {} 篇",
+                            "定稿审校完成：最终入选 {} 条，计划精读 {} 篇",
                             selected.len(),
                             outcome2.deep_read_ids.len()
-                        ));
+                        ),
+                        None,
+                        final_items,
+                    );
                 }
-                emit_progress(app, task_id, step::REFLECT, status::DONE,
-                    &format!(
-                        "Round 2 补搜完成：{} 路补搜、新抓回 {} 条，最终入选 {} 条",
-                        reflect_route_count,
-                        fetched2.len(),
-                        selected.len()
-                    ));
             }
         }
     } else if rerank_degraded {
-        emit_progress(app, task_id, step::REFLECT, status::WARN,
-            "语义审校已降级，跳过缺口补搜");
+        tracer.emit(step::REFLECT, status::WARN, "语义审校已降级，跳过缺口补搜");
     } else if available.is_empty() || all_sources_failed {
-        emit_progress(app, task_id, step::REFLECT, status::WARN,
-            "可用信源异常（未配置或全部抓取失败），已跳过缺口补搜");
+        tracer.emit(
+            step::REFLECT,
+            status::WARN,
+            "可用信源异常（未配置或全部抓取失败），已跳过缺口补搜",
+        );
     } else if outcome.missing_angles.is_empty() {
-        emit_progress(
-            app,
-            task_id,
+        tracer.emit(
             step::REFLECT,
             status::DONE,
-            &format!("首轮覆盖充分（入选 {} 条，无缺失维度），无需缺口补搜", selected.len()),
+            &format!(
+                "首轮覆盖充分（入选 {} 条，无缺失维度），无需缺口补搜",
+                selected.len()
+            ),
         );
     } else {
-        emit_progress(
-            app,
-            task_id,
+        tracer.emit(
             step::REFLECT,
             status::DONE,
             &format!(
@@ -1274,7 +1667,7 @@ pub async fn run_task(
 
     // Step 5 · 撰稿前精准原文精读（最多 5 篇，失败静默回退原摘要）
     let fetch_started = std::time::Instant::now();
-    deep_read_selected(&mut selected, &final_deep_read_ids, app, task_id).await;
+    deep_read_selected(&mut selected, &final_deep_read_ids, &mut tracer).await;
     let enriched_count = selected
         .iter()
         .filter(|candidate| {
@@ -1322,15 +1715,13 @@ pub async fn run_task(
             false,
         )
     } else {
-        emit_progress(
-            app,
-            task_id,
+        tracer.emit(
             step::BRIEF,
             status::RUNNING,
             if selected.len() > 4 {
-                "正在流式分批撰写深度简报（2 批撰稿 → 总编汇总）"
+                "正在分批撰写深度简报（2 批并行撰稿 → 总编汇总）"
             } else {
-                "正在流式生成决策级简报"
+                "正在生成决策级深度简报"
             },
         );
         let payload = serde_json::json!(
@@ -1350,7 +1741,7 @@ pub async fn run_task(
         );
 
         let brief_started = std::time::Instant::now();
-        let (raw_digest, degraded) = match llm::generate_brief(
+        let (raw_digest, degraded) = match llm::generate_brief_with_progress(
             cfg,
             &task.name,
             &today,
@@ -1359,6 +1750,9 @@ pub async fn run_task(
             &payload,
             &profile.identity,
             &profile.reading_style,
+            |msg, items| {
+                tracer.emit_rich(step::BRIEF, status::RUNNING, msg, None, items);
+            },
         )
         .await
         {
@@ -1376,18 +1770,47 @@ pub async fn run_task(
         // 代码级防漏条：假 id/重复剔除 + 遗漏条目自动补回，确保 100% 覆盖
         let digest = reconcile_brief_digest(raw_digest, &selected, "其他动态");
         if degraded {
-            emit_progress(app, task_id, step::BRIEF, status::WARN, "简报生成失败，已降级为原始列表");
+            tracer.emit(step::BRIEF, status::WARN, "简报生成失败，已降级为原始列表");
         } else {
-            emit_progress(app, task_id, step::BRIEF, status::DONE,
-                &format!("深度简报综编完成：{} 条精选条目已全部纳入", selected.len()));
+            let mut brief_items: Vec<RunTraceItem> = digest
+                .sections
+                .iter()
+                .map(|s| {
+                    RunTraceItem::new(
+                        Some("分组"),
+                        s.topic.clone(),
+                        Some(format!("{} 条", s.items.len())),
+                        Some("ok"),
+                    )
+                })
+                .collect();
+            if !digest.key_points.is_empty() {
+                brief_items.push(RunTraceItem::new(
+                    Some("要点"),
+                    format!("提炼 {} 条核心判断", digest.key_points.len()),
+                    None::<String>,
+                    Some("muted"),
+                ));
+            }
+            tracer.emit_rich(
+                step::BRIEF,
+                status::DONE,
+                &format!(
+                    "深度简报综编完成：{} 个主题分组，{} 条精选条目全部纳入",
+                    digest.sections.len(),
+                    selected.len()
+                ),
+                None,
+                brief_items,
+            );
         }
         (digest, degraded)
     };
 
-    let view = {
+    let (brief_id, brief_status, sections) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
 
-        let status = if degraded { "degraded" } else { "ready" };
+        let brief_status = if degraded { "degraded" } else { "ready" };
         let digest_json =
             serde_json::to_string(&digest).map_err(|e| format!("序列化简报失败: {e}"))?;
         conn.execute(
@@ -1397,7 +1820,7 @@ pub async fn run_task(
                 trigger,
                 task_id,
                 run_id,
-                status,
+                brief_status,
                 digest_json,
                 serde_json::to_string(&missing).unwrap_or_else(|_| "[]".to_string())
             ],
@@ -1425,12 +1848,6 @@ pub async fn run_task(
             .iter()
             .map(|candidate| (candidate.id, candidate.detail.clone()))
             .collect();
-
-        conn.execute(
-            "UPDATE runs SET status = ?2, finished_at = datetime('now') WHERE id = ?1",
-            params![run_id, if missing.is_empty() { "success" } else { "partial" }],
-        )
-        .ok();
 
         let sections = digest
             .sections
@@ -1465,21 +1882,48 @@ pub async fn run_task(
             .filter(|section| !section.items.is_empty())
             .collect::<Vec<_>>();
 
-        BriefView {
-            id: brief_id,
-            task_id: Some(task_id),
-            task_name: task.name.clone(),
-            status: status.to_string(),
-            created_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
-            key_points: digest.key_points.clone(),
-            sections,
-            missing_sources: missing.clone(),
-            degraded,
-        }
+        (brief_id, brief_status, sections)
     };
 
     let included = selected.len();
-    emit_progress(app, task_id, step::DONE, status::DONE, &format!("执行完成：抓取 {}，入选 {}，过滤 {}", fetched_count, included, filtered_count));
+    tracer.emit(
+        step::DONE,
+        status::DONE,
+        &format!(
+            "执行完成：抓取 {}，入选 {}，过滤 {}（总耗时 {:.1}s）",
+            fetched_count,
+            included,
+            filtered_count,
+            tracer.elapsed_secs()
+        ),
+    );
+    let trace_json = tracer.to_json();
+    {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE runs SET status = ?2, finished_at = datetime('now'), trace_json = ?3 WHERE id = ?1",
+            params![
+                run_id,
+                if missing.is_empty() { "success" } else { "partial" },
+                trace_json
+            ],
+        )
+        .ok();
+    }
+
+    let view = BriefView {
+        id: brief_id,
+        task_id: Some(task_id),
+        task_name: task.name.clone(),
+        status: brief_status.to_string(),
+        created_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        key_points: digest.key_points.clone(),
+        sections,
+        missing_sources: missing.clone(),
+        degraded,
+        run_trace: tracer.entries().to_vec(),
+    };
+
     Ok(RunSummary {
         brief: view,
         fetched: fetched_count,
@@ -1490,13 +1934,20 @@ pub async fn run_task(
     .await;
 
     if let Err(ref err) = result {
-        mark_run_failed(db, run_id, err);
+        mark_run_failed(db, run_id, err, &tracer.to_json());
     }
     result
 }
 
 pub fn latest_brief(conn: &Connection) -> Result<Option<BriefView>, String> {
-    let row: Option<(i64, Option<i64>, Option<i64>, String, String, Option<String>)> = conn
+    let row: Option<(
+        i64,
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+        Option<String>,
+    )> = conn
         .query_row(
             "SELECT b.id, b.task_id, b.run_id, b.status, b.digest, b.missing_sources
                FROM briefs b ORDER BY b.id DESC LIMIT 1",
@@ -1528,7 +1979,15 @@ pub fn get_brief(conn: &Connection, id: i64) -> Result<Option<BriefView>, String
         .query_row(
             "SELECT task_id, run_id, status, digest, missing_sources FROM briefs WHERE id = ?1",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .map_err(|e| e.to_string())?;
@@ -1656,12 +2115,20 @@ pub fn list_briefs(
         })
         .map_err(|e| e.to_string())?;
 
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 /// 今日所有任务的合并简报（id 用 0 表示虚拟视图）
 pub fn today_merged_brief(conn: &Connection) -> Result<Option<BriefView>, String> {
-    let rows: Vec<(i64, Option<i64>, Option<i64>, String, String, Option<String>)> = {
+    let rows: Vec<(
+        i64,
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+        Option<String>,
+    )> = {
         let mut stmt = conn
             .prepare(
                 "SELECT id, task_id, run_id, status, digest, missing_sources
@@ -1682,7 +2149,8 @@ pub fn today_merged_brief(conn: &Connection) -> Result<Option<BriefView>, String
                 ))
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
     };
 
     if rows.is_empty() {
@@ -1728,7 +2196,24 @@ pub fn today_merged_brief(conn: &Connection) -> Result<Option<BriefView>, String
         sections,
         missing_sources: missing,
         degraded,
+        run_trace: Vec::new(),
     }))
+}
+
+fn load_run_trace(conn: &Connection, run_id: Option<i64>) -> Vec<crate::agent::RunProgress> {
+    let Some(run_id) = run_id else {
+        return Vec::new();
+    };
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT trace_json FROM runs WHERE id = ?1",
+            params![run_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    raw.and_then(|text| serde_json::from_str::<Vec<crate::agent::RunProgress>>(&text).ok())
+        .unwrap_or_default()
 }
 
 fn load_score_details(
@@ -1841,7 +2326,8 @@ fn build_brief_view(
         let rows = stmt
             .query_map(params![id], |row| row.get::<_, i64>(0))
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
     };
     if !restored_ids.is_empty() {
         let restored_rows = items::get_by_ids(conn, &restored_ids).map_err(|e| e.to_string())?;
@@ -1890,6 +2376,8 @@ fn build_brief_view(
         .map(|raw| db_utc_to_local(&raw))
         .unwrap_or_default();
 
+    let run_trace = load_run_trace(conn, run_id);
+
     Ok(BriefView {
         id,
         task_id,
@@ -1900,6 +2388,7 @@ fn build_brief_view(
         sections,
         missing_sources: missing,
         degraded: status == "degraded",
+        run_trace,
     })
 }
 
@@ -1948,7 +2437,8 @@ pub fn list_filtered_items(
         })
         .map_err(|e| e.to_string())?;
 
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 /// 把被过滤条目恢复到本期简报，置顶展示
@@ -1983,9 +2473,7 @@ pub fn restore_filtered_item(
         );
     }
 
-    crate::logging::info(&format!(
-        "手动恢复条目: brief={brief_id} item={item_id}"
-    ));
+    crate::logging::info(&format!("手动恢复条目: brief={brief_id} item={item_id}"));
     get_brief(conn, brief_id)
 }
 
@@ -2426,8 +2914,12 @@ fn reconcile_brief_digest(
             summary: brief_fallback_summary(candidate),
             relation: brief_fallback_relation(candidate),
         };
-        let target = event_group
-            .and_then(|group| digest.sections.iter().position(|section| section.topic == group));
+        let target = event_group.and_then(|group| {
+            digest
+                .sections
+                .iter()
+                .position(|section| section.topic == group)
+        });
         match target {
             Some(index) => digest.sections[index].items.push(item),
             None => {
@@ -2535,7 +3027,10 @@ mod tests {
             "少推极性或权重丢失: {summary}"
         );
         // 负权重绝不能退化成光秃秃的关键词，否则规划器会反向理解
-        assert!(!summary.contains("keyword:政策"), "不应再输出无极性格式: {summary}");
+        assert!(
+            !summary.contains("keyword:政策"),
+            "不应再输出无极性格式: {summary}"
+        );
     }
 
     #[test]
@@ -2554,8 +3049,14 @@ mod tests {
         ];
         let summary = format_prefs_summary(&prefs);
         // 必须带两位小数，模型才能判断 |weight| < 0.15 的弱负偏好是否豁免
-        assert!(summary.contains("【少推/避开|权重-0.08】政策通稿"), "{summary}");
-        assert!(summary.contains("【多推/偏好|权重+0.20】一手基准测试"), "{summary}");
+        assert!(
+            summary.contains("【少推/避开|权重-0.08】政策通稿"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("【多推/偏好|权重+0.20】一手基准测试"),
+            "{summary}"
+        );
     }
 
     fn sample(title: &str, snippet: &str) -> NewItem {
@@ -2621,7 +3122,8 @@ mod tests {
                 title_fp: crate::providers::fingerprint(title),
                 author: "tester".to_string(),
                 published_at: "2026-11-22T08:00:00Z".to_string(),
-                snippet: "用于测试的完整摘要内容，长度足够避免质量扣分，覆盖标题相关信息。".to_string(),
+                snippet: "用于测试的完整摘要内容，长度足够避免质量扣分，覆盖标题相关信息。"
+                    .to_string(),
             },
             id,
             score,
@@ -2633,7 +3135,12 @@ mod tests {
     #[test]
     fn cluster_near_duplicates_merges_similar_titles() {
         let candidates = vec![
-            candidate(1, "tavily", "OpenAI 发布新一代大模型 GPT-5，性能大幅提升", 0.9),
+            candidate(
+                1,
+                "tavily",
+                "OpenAI 发布新一代大模型 GPT-5，性能大幅提升",
+                0.9,
+            ),
             candidate(2, "exa", "OpenAI 发布新一代大模型 GPT-5 性能大幅提升", 0.8),
             candidate(3, "tavily", "存储芯片价格持续上涨带动产业链扩产", 0.7),
         ];
@@ -2652,7 +3159,14 @@ mod tests {
     #[test]
     fn select_balanced_batch_reserves_quota_for_minor_sources() {
         let mut candidates: Vec<crate::agent::Candidate> = (0..10)
-            .map(|i| candidate(i, "tavily", &format!("强源高分新闻 {i}"), 0.9 - i as f64 * 0.01))
+            .map(|i| {
+                candidate(
+                    i,
+                    "tavily",
+                    &format!("强源高分新闻 {i}"),
+                    0.9 - i as f64 * 0.01,
+                )
+            })
             .collect();
         candidates.push(candidate(100, "arxiv", "其他信源的论文", 0.2));
         candidates.push(candidate(101, "rss", "订阅源文章", 0.1));
@@ -2669,7 +3183,14 @@ mod tests {
     #[test]
     fn select_balanced_batch_caps_weak_source_quota_and_sorts_by_score() {
         let mut candidates: Vec<crate::agent::Candidate> = (0..20)
-            .map(|i| candidate(i, "tavily", &format!("强源高分新闻 {i}"), 0.9 - i as f64 * 0.01))
+            .map(|i| {
+                candidate(
+                    i,
+                    "tavily",
+                    &format!("强源高分新闻 {i}"),
+                    0.9 - i as f64 * 0.01,
+                )
+            })
             .collect();
         for i in 0..20 {
             candidates.push(candidate(
@@ -2765,7 +3286,11 @@ mod tests {
             .find(|section| section.topic == "其他动态")
             .expect("应创建其他动态分组");
         assert_eq!(
-            catch_all.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            catch_all
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
             vec![3, 4],
             "模型遗漏的真实 selected 条目应自动补回"
         );
@@ -2863,10 +3388,17 @@ mod tests {
     fn list_recent_runs_clamps_limit() {
         let conn = memory_db();
         for _ in 0..3 {
-            conn.execute("INSERT INTO runs (trigger, status) VALUES ('manual', 'success')", [])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO runs (trigger, status) VALUES ('manual', 'success')",
+                [],
+            )
+            .unwrap();
         }
-        assert_eq!(list_recent_runs(&conn, 0).unwrap().len(), 1, "limit 至少为 1");
+        assert_eq!(
+            list_recent_runs(&conn, 0).unwrap().len(),
+            1,
+            "limit 至少为 1"
+        );
         assert_eq!(list_recent_runs(&conn, 999).unwrap().len(), 3);
     }
 
@@ -2882,7 +3414,12 @@ mod tests {
             .unwrap();
             conn.last_insert_rowid()
         };
-        mark_run_failed(&db, run_id, "入库失败: 磁盘只读");
+        mark_run_failed(
+            &db,
+            run_id,
+            "入库失败: 磁盘只读",
+            "[{\"taskId\":1,\"step\":\"plan\",\"status\":\"done\",\"detail\":\"规划完成\"}]",
+        );
         let conn = db.lock().unwrap();
         let (status, finished_at, error): (String, Option<String>, Option<String>) = conn
             .query_row(
@@ -2894,6 +3431,9 @@ mod tests {
         assert_eq!(status, "failed");
         assert!(finished_at.is_some(), "失败后应写入 finished_at");
         assert_eq!(error.as_deref(), Some("入库失败: 磁盘只读"));
+        let loaded = load_run_trace(&conn, Some(run_id));
+        assert_eq!(loaded.len(), 1, "失败运行也应持久化已记录的执行轨迹");
+        assert_eq!(loaded[0].step, "plan");
     }
 
     fn seed_item(conn: &Connection, snippet: &str) -> i64 {
@@ -2972,7 +3512,12 @@ mod tests {
         assert_eq!(merged.task_name, "今日总览");
         assert_eq!(merged.key_points, vec!["要点一".to_string()]);
         assert_eq!(merged.sections[0].topic, "行业动态");
-        assert!(merged.sections[0].items[0].score_detail.get("authority").is_some());
+        assert!(
+            merged.sections[0].items[0]
+                .score_detail
+                .get("authority")
+                .is_some()
+        );
     }
 
     #[test]
@@ -3014,7 +3559,10 @@ mod tests {
         let err = run_task(&db, &cfg, task_id, None, "manual")
             .await
             .expect_err("并发重复执行应直接报错拒绝");
-        assert!(err.contains("正在执行中"), "错误信息应明确提示正在执行中: {err}");
+        assert!(
+            err.contains("正在执行中"),
+            "错误信息应明确提示正在执行中: {err}"
+        );
 
         let conn = db.lock().unwrap();
         let count: i64 = conn
@@ -3068,7 +3616,8 @@ mod tests {
         );
         assert_eq!(news_detail["secondaryPenalty"].as_f64().unwrap(), 0.0);
         assert!(
-            news_detail["freshness"].as_f64().unwrap() > stale_detail["freshness"].as_f64().unwrap() + 0.5,
+            news_detail["freshness"].as_f64().unwrap()
+                > stale_detail["freshness"].as_f64().unwrap() + 0.5,
             "24h 内新鲜度应显著高于 6 天前旧闻"
         );
         assert!(news_score > stale_score);

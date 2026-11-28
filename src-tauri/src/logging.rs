@@ -1,7 +1,7 @@
 // 简单文件日志：写入应用日志目录下的 intebuddy.log
 // 说明：M0 只做最小可用实现，后续如需要再替换为 log crate。
 
-use std::fs::{create_dir_all, OpenOptions};
+use std::fs::{OpenOptions, create_dir_all};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;

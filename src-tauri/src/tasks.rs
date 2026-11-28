@@ -1,6 +1,6 @@
 // 监控任务的入库与查询
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::llm::{DraftFrequency, TaskDraft};
@@ -71,7 +71,11 @@ pub fn active_ids(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
 
 /// 验收用：把任务恢复启用并把下次执行时间推到 delay 秒后。
 /// 只改 status / next_run_at，保留原 freq_type 与 freq_time，执行后由 scheduler 按原周期重算。
-pub fn schedule_test_run(conn: &Connection, id: i64, delay_seconds: i64) -> rusqlite::Result<String> {
+pub fn schedule_test_run(
+    conn: &Connection,
+    id: i64,
+    delay_seconds: i64,
+) -> rusqlite::Result<String> {
     let delay = delay_seconds.clamp(30, 600);
     let next = (chrono::Local::now() + chrono::Duration::seconds(delay))
         .format("%Y-%m-%d %H:%M:%S")
@@ -204,7 +208,10 @@ pub fn create(conn: &mut Connection, draft: &TaskDraft) -> rusqlite::Result<Task
         )?;
     }
     for (index, topic) in draft.topics.iter().enumerate() {
-        tx.execute("INSERT OR IGNORE INTO topics (name) VALUES (?1)", params![topic])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO topics (name) VALUES (?1)",
+            params![topic],
+        )?;
         let topic_id: i64 = tx.query_row(
             "SELECT id FROM topics WHERE name = ?1",
             params![topic],
@@ -218,11 +225,7 @@ pub fn create(conn: &mut Connection, draft: &TaskDraft) -> rusqlite::Result<Task
 
     tx.commit()?;
 
-    if let Some(next) = compute_next(
-        &draft.freq.freq_type,
-        &draft.freq.time,
-        &draft.freq_days,
-    ) {
+    if let Some(next) = compute_next(&draft.freq.freq_type, &draft.freq.time, &draft.freq_days) {
         conn.execute(
             "UPDATE tasks SET next_run_at = ?2 WHERE id = ?1",
             params![task_id, next],
@@ -298,7 +301,8 @@ pub fn load_draft(conn: &Connection, id: i64) -> rusqlite::Result<Option<TaskDra
         .query_map(params![id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
 
-    let mut stmt = conn.prepare("SELECT kind, value FROM task_terms WHERE task_id = ?1 ORDER BY id")?;
+    let mut stmt =
+        conn.prepare("SELECT kind, value FROM task_terms WHERE task_id = ?1 ORDER BY id")?;
     let mut keywords = Vec::new();
     let mut blocks = Vec::new();
     let rows = stmt.query_map(params![id], |row| {
@@ -325,7 +329,10 @@ pub fn load_draft(conn: &Connection, id: i64) -> rusqlite::Result<Option<TaskDra
         goal,
         angles: parse_string_list(&angles_text),
         sources,
-        freq: DraftFrequency { freq_type, time: freq_time },
+        freq: DraftFrequency {
+            freq_type,
+            time: freq_time,
+        },
         time_window_days: window_days,
         max_per_source,
         freq_days: parse_days(&freq_days_text),
@@ -376,11 +383,7 @@ pub fn update(conn: &mut Connection, id: i64, draft: &TaskDraft) -> rusqlite::Re
         |row| row.get(0),
     )?;
     let next = if status == "active" && draft.freq.freq_type != "manual" {
-        compute_next(
-            &draft.freq.freq_type,
-            &draft.freq.time,
-            &draft.freq_days,
-        )
+        compute_next(&draft.freq.freq_type, &draft.freq.time, &draft.freq_days)
     } else {
         None
     };
@@ -419,7 +422,11 @@ pub fn toggle_status(conn: &Connection, id: i64) -> rusqlite::Result<Option<Task
         return Ok(None);
     };
 
-    let next_status = if status == "active" { "paused" } else { "active" };
+    let next_status = if status == "active" {
+        "paused"
+    } else {
+        "active"
+    };
     let next_run = if next_status == "active" && freq_type != "manual" {
         compute_next(&freq_type, &freq_time, &parse_days(&freq_days_text))
     } else {
@@ -547,7 +554,11 @@ pub fn briefs(conn: &Connection) -> rusqlite::Result<Vec<crate::llm::TaskBrief>>
     Ok(out)
 }
 
-fn insert_children(tx: &rusqlite::Transaction<'_>, task_id: i64, draft: &TaskDraft) -> rusqlite::Result<()> {
+fn insert_children(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: i64,
+    draft: &TaskDraft,
+) -> rusqlite::Result<()> {
     for keyword in &draft.keywords {
         tx.execute(
             "INSERT INTO task_terms (task_id, kind, value, origin) VALUES (?1, 'keyword', ?2, 'llm')",
@@ -561,7 +572,10 @@ fn insert_children(tx: &rusqlite::Transaction<'_>, task_id: i64, draft: &TaskDra
         )?;
     }
     for (index, topic) in draft.topics.iter().enumerate() {
-        tx.execute("INSERT OR IGNORE INTO topics (name) VALUES (?1)", params![topic])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO topics (name) VALUES (?1)",
+            params![topic],
+        )?;
         let topic_id: i64 = tx.query_row(
             "SELECT id FROM topics WHERE name = ?1",
             params![topic],
@@ -645,8 +659,8 @@ mod tests {
         let id = conn.last_insert_rowid();
 
         let next = schedule_test_run(&conn, id, 120).unwrap();
-        let (status, freq_type, freq_time, next_run): (String, String, String, Option<String>) = conn
-            .query_row(
+        let (status, freq_type, freq_time, next_run): (String, String, String, Option<String>) =
+            conn.query_row(
                 "SELECT status, freq_type, freq_time, next_run_at FROM tasks WHERE id = ?1",
                 params![id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -659,18 +673,25 @@ mod tests {
 
         let parsed = NaiveDateTime::parse_from_str(&next, "%Y-%m-%d %H:%M:%S").unwrap();
         let diff = (parsed - chrono::Local::now().naive_local()).num_seconds();
-        assert!((110..=130).contains(&diff), "下次执行应约在 2 分钟后，实际 {diff}s");
+        assert!(
+            (110..=130).contains(&diff),
+            "下次执行应约在 2 分钟后，实际 {diff}s"
+        );
     }
 
     #[test]
     fn schedule_test_run_clamps_delay_to_range() {
         let conn = memory_db();
-        conn.execute("INSERT INTO tasks (name) VALUES ('日报B')", []).unwrap();
+        conn.execute("INSERT INTO tasks (name) VALUES ('日报B')", [])
+            .unwrap();
         let id = conn.last_insert_rowid();
         let next = schedule_test_run(&conn, id, 5).unwrap();
         let parsed = chrono::NaiveDateTime::parse_from_str(&next, "%Y-%m-%d %H:%M:%S").unwrap();
         let diff = (parsed - chrono::Local::now().naive_local()).num_seconds();
-        assert!((25..=40).contains(&diff), "小于 30 秒应被夹到 30 秒，实际 {diff}s");
+        assert!(
+            (25..=40).contains(&diff),
+            "小于 30 秒应被夹到 30 秒，实际 {diff}s"
+        );
     }
 
     #[test]
@@ -749,7 +770,10 @@ mod tests {
         assert!(created.next_run_at.is_some());
 
         let manual = update(&mut conn, created.id, &draft("manual", "09:00")).unwrap();
-        assert!(manual.next_run_at.is_none(), "改为手动后必须清空旧的下次执行时间");
+        assert!(
+            manual.next_run_at.is_none(),
+            "改为手动后必须清空旧的下次执行时间"
+        );
 
         conn.execute(
             "UPDATE tasks SET status = 'paused' WHERE id = ?1",
@@ -765,7 +789,10 @@ mod tests {
         )
         .unwrap();
         let resumed = update(&mut conn, created.id, &draft("daily", "09:00")).unwrap();
-        assert!(resumed.next_run_at.is_some(), "恢复后应重新计算下次执行时间");
+        assert!(
+            resumed.next_run_at.is_some(),
+            "恢复后应重新计算下次执行时间"
+        );
     }
 
     #[test]
@@ -780,11 +807,11 @@ mod tests {
         ];
 
         let created = create(&mut conn, &source).unwrap();
-        assert_eq!(created.goal, "盯住 HBM 与 DDR5 的价格和扩产信号，排除纯营销通稿");
         assert_eq!(
-            created.angles,
-            vec!["产能与扩产", "价格趋势", "技术路线"]
+            created.goal,
+            "盯住 HBM 与 DDR5 的价格和扩产信号，排除纯营销通稿"
         );
+        assert_eq!(created.angles, vec!["产能与扩产", "价格趋势", "技术路线"]);
 
         let loaded = load_draft(&conn, created.id).unwrap().unwrap();
         assert_eq!(loaded.goal, created.goal);
@@ -818,7 +845,10 @@ mod tests {
 
         let loaded = load_draft(&conn, id).unwrap().unwrap();
         assert_eq!(loaded.goal, "", "老任务 goal 应兼容为空字符串");
-        assert!(loaded.angles.is_empty(), "angles 为 NULL 时应安全回退为空数组");
+        assert!(
+            loaded.angles.is_empty(),
+            "angles 为 NULL 时应安全回退为空数组"
+        );
 
         let config = load_config(&conn, id).unwrap().unwrap();
         assert!(config.angles.is_empty());

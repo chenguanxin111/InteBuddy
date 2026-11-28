@@ -1,7 +1,7 @@
 // 2.1A 伴随对话：会话与消息的持久化读写。
 // 只做数据访问，流式编排与事件推送在 lib.rs。
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 /// 会话列表行（带消息条数）
@@ -45,7 +45,10 @@ pub fn create_session(conn: &Connection, title: Option<&str>) -> rusqlite::Resul
         .map(|t| t.trim())
         .filter(|t| !t.is_empty())
         .unwrap_or(DEFAULT_TITLE);
-    conn.execute("INSERT INTO chat_sessions (title) VALUES (?1)", params![title])?;
+    conn.execute(
+        "INSERT INTO chat_sessions (title) VALUES (?1)",
+        params![title],
+    )?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -169,7 +172,10 @@ pub fn update_message_proposals(
 
 /// 删除单条消息（放弃草稿时同步清理）
 pub fn delete_message(conn: &Connection, message_id: i64) -> rusqlite::Result<bool> {
-    let affected = conn.execute("DELETE FROM chat_messages WHERE id = ?1", params![message_id])?;
+    let affected = conn.execute(
+        "DELETE FROM chat_messages WHERE id = ?1",
+        params![message_id],
+    )?;
     Ok(affected > 0)
 }
 
@@ -276,7 +282,8 @@ mod tests {
         let conn = mem_db();
         let id = create_session(&conn, None).unwrap();
         append_message(&conn, id, "user", "问题", Some("[\"上下文\"]"), None, None).unwrap();
-        let mid = append_message(&conn, id, "assistant", "回答", None, Some("[]"), Some("{}")).unwrap();
+        let mid =
+            append_message(&conn, id, "assistant", "回答", None, Some("[]"), Some("{}")).unwrap();
 
         let rows = get_messages(&conn, id).unwrap();
         assert_eq!(rows.len(), 2);
@@ -303,9 +310,11 @@ mod tests {
         let conn = mem_db();
         let id = create_session(&conn, None).unwrap();
         append_message(&conn, id, "user", "第一问", None, None, None).unwrap();
-        let first_reply = append_message(&conn, id, "assistant", "第一答", None, None, None).unwrap();
+        let first_reply =
+            append_message(&conn, id, "assistant", "第一答", None, None, None).unwrap();
         append_message(&conn, id, "user", "第二问", None, None, None).unwrap();
-        let last_reply = append_message(&conn, id, "assistant", "第二答", None, None, None).unwrap();
+        let last_reply =
+            append_message(&conn, id, "assistant", "第二答", None, None, None).unwrap();
 
         let removed = delete_trailing_assistant(&conn, id).unwrap();
         assert_eq!(removed, 1);
@@ -349,7 +358,8 @@ mod tests {
     fn update_message_proposals_round_trips_and_clears() {
         let conn = mem_db();
         let id = create_session(&conn, None).unwrap();
-        let message_id = append_message(&conn, id, "assistant", "已生成确认卡", None, None, None).unwrap();
+        let message_id =
+            append_message(&conn, id, "assistant", "已生成确认卡", None, None, None).unwrap();
         assert!(get_messages(&conn, id).unwrap()[0].proposals_json.is_none());
 
         let json = r#"[{"id":"prop-1","kind":"profile_update","status":"pending","payload":{}}]"#;
@@ -358,10 +368,13 @@ mod tests {
         assert_eq!(rows[0].proposals_json.as_deref(), Some(json));
 
         // 确认或放弃后写回新状态，切换会话/重启不会复活旧卡片
-        let confirmed = r#"[{"id":"prop-1","kind":"profile_update","status":"confirmed","payload":{}}]"#;
+        let confirmed =
+            r#"[{"id":"prop-1","kind":"profile_update","status":"confirmed","payload":{}}]"#;
         assert!(update_message_proposals(&conn, message_id, Some(confirmed)).unwrap());
         assert_eq!(
-            get_messages(&conn, id).unwrap()[0].proposals_json.as_deref(),
+            get_messages(&conn, id).unwrap()[0]
+                .proposals_json
+                .as_deref(),
             Some(confirmed)
         );
 
