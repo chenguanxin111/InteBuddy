@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620">
+  <defs>
+    <style>
+      .f { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Segoe UI", sans-serif; }
+      .h1 { font-size: 16px; font-weight: 700; fill: #0F172A; }
+      .h2 { font-size: 14px; font-weight: 700; fill: #0F172A; }
+      .sub { font-size: 11.5px; font-weight: 500; fill: #64748B; }
+      .chip { font-size: 11.5px; font-weight: 700; fill: #FFFFFF; }
+      .amber { font-size: 12px; font-weight: 700; fill: #B45309; }
+      .teal { font-size: 12px; font-weight: 700; fill: #0F766E; }
+      .blue { font-size: 12px; font-weight: 700; fill: #1D4ED8; }
+    </style>
+    <linearGradient id="rib-amber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="rib-teal" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0D9488" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="rib-out" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563EB" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#0D9488" stop-opacity="0.22"/>
+    </linearGradient>
+    <filter id="sf" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <!-- Pure White Canvas -->
+  <rect width="1200" height="620" fill="#FFFFFF"/>
+
+  <!-- Column Headers -->
+  <text x="172" y="42" text-anchor="middle" class="f sub" style="font-weight:700;letter-spacing:1px">异构情报源 (6 路)</text>
+  <text x="580" y="42" text-anchor="middle" class="f sub" style="font-weight:700;letter-spacing:1px">配额阀门与数据清洗总线</text>
+  <text x="1010" y="42" text-anchor="middle" class="f sub" style="font-weight:700;letter-spacing:1px">场景化消费端</text>
+
+  <!-- ==================== SANKEY FLOW RIBBONS (BACKGROUND LAYER) ==================== -->
+  <!-- Metered ribbons -> Quota Shield -->
+  <path d="M 316 112 C 392 112, 392 178, 466 178" fill="none" stroke="#F59E0B" stroke-width="18" stroke-opacity="0.22"/>
+  <path d="M 316 196 C 392 196, 392 204, 466 204" fill="none" stroke="#F59E0B" stroke-width="14" stroke-opacity="0.22"/>
+
+  <!-- Quota Shield -> Normalization Bus -->
+  <path d="M 580 284 L 580 356" fill="none" stroke="#F59E0B" stroke-width="20" stroke-opacity="0.24"/>
+
+  <!-- Free ribbons -> Normalization Bus directly (Bypass Quota!) -->
+  <path d="M 316 322 C 398 322, 398 416, 466 416" fill="none" stroke="#0D9488" stroke-width="16" stroke-opacity="0.20"/>
+  <path d="M 316 406 C 398 406, 398 442, 466 442" fill="none" stroke="#0D9488" stroke-width="14" stroke-opacity="0.20"/>
+  <path d="M 316 508 C 402 508, 402 472, 466 472" fill="none" stroke="#2563EB" stroke-width="22" stroke-opacity="0.20"/>
+
+  <!-- Normalization Bus -> 3 Consumers -->
+  <path d="M 694 406 C 786 406, 786 146, 876 146" fill="none" stroke="#2563EB" stroke-width="20" stroke-opacity="0.18"/>
+  <path d="M 694 442 C 786 442, 786 324, 876 324" fill="none" stroke="#0D9488" stroke-width="18" stroke-opacity="0.20"/>
+  <path d="M 694 476 C 786 476, 786 498, 876 498" fill="none" stroke="#334155" stroke-width="14" stroke-opacity="0.16"/>
+
+  <!-- ==================== LEFT: 6 SOURCES WITH CLEAN ICON BADGES ==================== -->
+  <!-- Group label 1 -->
+  <text x="40" y="72" class="f amber">计费 / 密钥信源（过配额阀）</text>
+
+  <g filter="url(#sf)">
+    <rect x="40" y="84" width="276" height="60" rx="12" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.5"/>
+    <circle cx="72" cy="114" r="16" fill="#FFFBEB"/>
+    <circle cx="72" cy="114" r="7" fill="none" stroke="#D97706" stroke-width="1.8"/>
+    <line x1="77" y1="119" x2="82" y2="124" stroke="#D97706" stroke-width="2" stroke-linecap="round"/>
+    <text x="100" y="110" class="f h2">Bright Data SERP</text>
+    <text x="100" y="130" class="f sub">日报 news · 时刻表 web</text>
+
+    <rect x="40" y="164" width="276" height="60" rx="12" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.5"/>
+    <circle cx="72" cy="194" r="16" fill="#FFFBEB"/>
+    <rect x="64" y="186" width="16" height="12" rx="3" fill="none" stroke="#D97706" stroke-width="1.7"/>
+    <text x="100" y="190" class="f h2">知乎全网 / 站内</text>
+    <text x="100" y="210" class="f sub">中文深度讨论与线索</text>
+  </g>
+
+  <!-- Group label 2 -->
+  <text x="40" y="276" class="f teal">零密钥开放信源（免配额直通）</text>
+
+  <g filter="url(#sf)">
+    <rect x="40" y="290" width="276" height="60" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.4"/>
+    <circle cx="72" cy="320" r="16" fill="#F0FDFA"/>
+    <circle cx="72" cy="320" r="8" fill="none" stroke="#0D9488" stroke-width="1.7"/>
+    <line x1="64" y1="320" x2="80" y2="320" stroke="#0D9488" stroke-width="1.4"/>
+    <text x="100" y="316" class="f h2">Google News RSS</text>
+    <text x="100" y="336" class="f sub">中英路由 · 原站解包</text>
+
+    <rect x="40" y="370" width="276" height="60" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.4"/>
+    <circle cx="72" cy="400" r="16" fill="#F0FDFA"/>
+    <polygon points="72,391 82,397 72,403 62,397" fill="none" stroke="#0D9488" stroke-width="1.7"/>
+    <text x="100" y="396" class="f h2">arXiv 学术论文</text>
+    <text x="100" y="416" class="f sub">英文学术专属通道</text>
+
+    <rect x="40" y="450" width="276" height="114" rx="14" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.8"/>
+    <circle cx="72" cy="482" r="16" fill="#EFF6FF"/>
+    <circle cx="67" cy="487" r="2.2" fill="#2563EB"/>
+    <path d="M 67 480 A 7 7 0 0 1 74 487 M 67 474 A 13 13 0 0 1 80 487" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round"/>
+    <text x="100" y="479" class="f h2">RSS / Atom 订阅引擎</text>
+    <text x="100" y="498" class="f sub">39 预置 + 自定义订阅</text>
+    <rect x="56" y="514" width="118" height="32" rx="8" fill="#EFF6FF"/>
+    <text x="115" y="534" text-anchor="middle" class="f blue" style="font-size:11px">主题筛选 ≤12 路</text>
+    <rect x="184" y="514" width="118" height="32" rx="8" fill="#F0FDFA"/>
+    <text x="243" y="534" text-anchor="middle" class="f teal" style="font-size:11px">批内预拉缓存</text>
+  </g>
+
+  <!-- ==================== CENTER TOP: 3-TIER QUOTA SHIELD ==================== -->
+  <g filter="url(#sf)">
+    <rect x="466" y="84" width="228" height="202" rx="18" fill="#FFFBEB" stroke="#F59E0B" stroke-width="2"/>
+    <!-- Shield Emblem -->
+    <path d="M 580 100 L 602 108 L 602 124 C 602 138 580 148 580 148 C 580 148 558 138 558 124 L 558 108 Z" fill="#D97706"/>
+    <text x="580" y="130" text-anchor="middle" class="f chip" style="font-size:13px">¥</text>
+
+    <text x="580" y="174" text-anchor="middle" class="f h1" style="fill:#92400E">三级配额账本</text>
+
+    <!-- 3 Visual Gauge Pills -->
+    <rect x="484" y="192" width="58" height="36" rx="8" fill="#FFFFFF" stroke="#FCD34D"/>
+    <text x="513" y="215" text-anchor="middle" class="f amber">日上限</text>
+
+    <rect x="551" y="192" width="58" height="36" rx="8" fill="#FFFFFF" stroke="#FCD34D"/>
+    <text x="580" y="215" text-anchor="middle" class="f amber">月上限</text>
+
+    <rect x="618" y="192" width="58" height="36" rx="8" fill="#FFFFFF" stroke="#FCD34D"/>
+    <text x="647" y="215" text-anchor="middle" class="f amber">单任务</text>
+
+    <text x="580" y="254" text-anchor="middle" class="f sub" style="fill:#92400E">并发占座 · 失败自动回收</text>
+    <text x="580" y="272" text-anchor="middle" class="f sub" style="fill:#B45309">超额自动切换可用源</text>
+  </g>
+
+  <!-- ==================== CENTER BOTTOM: NORMALIZATION CORE ==================== -->
+  <g filter="url(#sf)">
+    <rect x="466" y="356" width="228" height="164" rx="18" fill="#1E293B"/>
+    <text x="580" y="394" text-anchor="middle" class="f h1" style="fill:#FFFFFF">容错与标准化总线</text>
+
+    <rect x="488" y="414" width="184" height="32" rx="8" fill="rgba(255,255,255,0.10)"/>
+    <text x="580" y="435" text-anchor="middle" class="f chip" style="font-weight:500">硬超时 · 指数退避预算</text>
+
+    <rect x="488" y="458" width="184" height="38" rx="8" fill="#0D9488"/>
+    <text x="580" y="482" text-anchor="middle" class="f chip">统一输出 Vec&lt;NewItem&gt;</text>
+  </g>
+
+  <!-- ==================== RIGHT: 3 SCENARIO CONSUMERS ==================== -->
+  <g filter="url(#sf)">
+    <!-- Consumer 1 -->
+    <rect x="876" y="84" width="284" height="126" rx="16" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.8"/>
+    <rect x="898" y="106" width="84" height="24" rx="12" fill="#2563EB"/>
+    <text x="940" y="122" text-anchor="middle" class="f chip" style="font-size:11px">情报简报</text>
+    <text x="898" y="158" class="f h1">情报 Agent 流水线</text>
+    <text x="898" y="182" class="f sub">Bright Data(news) + 全源聚合</text>
+
+    <!-- Consumer 2 -->
+    <rect x="876" y="262" width="284" height="126" rx="16" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.8"/>
+    <rect x="898" y="284" width="84" height="24" rx="12" fill="#0D9488"/>
+    <text x="940" y="300" text-anchor="middle" class="f chip" style="font-size:11px">事件核验</text>
+    <text x="898" y="336" class="f h1">通用时刻表摸底</text>
+    <text x="898" y="360" class="f sub">Bright Data(web) + 绑定 RSS</text>
+
+    <!-- Consumer 3 -->
+    <rect x="876" y="440" width="284" height="124" rx="16" fill="#FFFFFF" stroke="#334155" stroke-width="1.6"/>
+    <rect x="898" y="462" width="84" height="24" rx="12" fill="#1E293B"/>
+    <text x="940" y="478" text-anchor="middle" class="f chip" style="font-size:11px">即时核查</text>
+    <text x="898" y="514" class="f h1">Copilot ReAct 检索</text>
+    <text x="898" y="538" class="f sub">无域名白名单限制 · 按需调用</text>
+  </g>
+</svg>

@@ -1,0 +1,273 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680">
+  <defs>
+    <style>
+      .f { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Segoe UI", sans-serif; }
+      .sec { font-size: 13px; font-weight: 700; fill: #64748B; letter-spacing: 0.6px; }
+      .h1 { font-size: 16px; font-weight: 700; fill: #0F172A; }
+      .h2 { font-size: 14px; font-weight: 700; fill: #0F172A; }
+      .tag { font-size: 11.5px; font-weight: 500; fill: #475569; }
+      .tag-w { font-size: 11.5px; font-weight: 600; fill: #FFFFFF; }
+      .mini { font-size: 10.5px; font-weight: 600; fill: #334155; }
+      .mono { font-size: 11px; font-weight: 600; fill: #2563EB; }
+    </style>
+    <linearGradient id="g-indigo" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#334155"/>
+    </linearGradient>
+    <linearGradient id="g-blue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="g-teal" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0D9488"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+    <linearGradient id="g-ribbon" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#EFF6FF"/>
+      <stop offset="50%" stop-color="#F1F5F9"/>
+      <stop offset="100%" stop-color="#F0FDFA"/>
+    </linearGradient>
+    <filter id="soft" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <marker id="ar-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="ar-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563EB"/>
+    </marker>
+  </defs>
+
+  <!-- Pure White Canvas -->
+  <rect width="1200" height="680" fill="#FFFFFF"/>
+
+  <!-- Left Vertical Layer Rail Labels -->
+  <text x="34" y="106" class="f sec" transform="rotate(-90 34 106)" text-anchor="middle">交互层</text>
+  <line x1="50" y1="42" x2="50" y2="176" stroke="#E2E8F0" stroke-width="2" stroke-linecap="round"/>
+
+  <text x="34" y="340" class="f sec" transform="rotate(-90 34 340)" text-anchor="middle">编排层</text>
+  <line x1="50" y1="252" x2="50" y2="424" stroke="#2563EB" stroke-width="2.5" stroke-linecap="round"/>
+
+  <text x="34" y="562" class="f sec" transform="rotate(-90 34 562)" text-anchor="middle">数据层</text>
+  <line x1="50" y1="484" x2="50" y2="638" stroke="#0D9488" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- ==================== TIER 1: DESKTOP UI WIREFRAME ==================== -->
+  <g filter="url(#soft)">
+    <!-- Browser/App Window Frame -->
+    <rect x="74" y="34" width="840" height="148" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
+    <!-- Window Top Bar -->
+    <path d="M 74 48 Q 74 34 88 34 L 900 34 Q 914 34 914 48 L 914 62 L 74 62 Z" fill="#F8FAFC"/>
+    <line x1="74" y1="62" x2="914" y2="62" stroke="#E2E8F0" stroke-width="1"/>
+    <circle cx="96" cy="48" r="4.5" fill="#CBD5E1"/>
+    <circle cx="112" cy="48" r="4.5" fill="#CBD5E1"/>
+    <circle cx="128" cy="48" r="4.5" fill="#CBD5E1"/>
+    <text x="494" y="52" text-anchor="middle" class="f mini">InteBuddy 桌面工作台 · React 19 + TypeScript</text>
+
+    <!-- 3-Column Wireframe Interior -->
+    <!-- Col 1: Sidebar with real iconic nav items -->
+    <rect x="88" y="74" width="164" height="94" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <!-- Nav 1: 今日总览 (Active) -->
+    <rect x="96" y="82" width="148" height="24" rx="5" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="0.9"/>
+    <circle cx="110" cy="94" r="3.5" fill="none" stroke="#2563EB" stroke-width="1.4"/>
+    <text x="121" y="98" class="f mini" style="fill:#0F172A">今日总览 · 情报库</text>
+    <!-- Nav 2: 监控任务 (Running pulse dot) -->
+    <circle cx="110" cy="122" r="5" fill="#0D9488" fill-opacity="0.22"/>
+    <circle cx="110" cy="122" r="2.8" fill="#0D9488"/>
+    <text x="121" y="126" class="f mini">情报任务 · 运行中</text>
+    <!-- Nav 3: 时刻表清单 -->
+    <rect x="106" y="143" width="8" height="8" rx="1.5" fill="none" stroke="#64748B" stroke-width="1.3"/>
+    <line x1="106" y1="146" x2="114" y2="146" stroke="#64748B" stroke-width="1.1"/>
+    <text x="121" y="151" class="f mini" style="fill:#475569">时刻表追踪清单</text>
+
+    <!-- Col 2: Main Workspace (3 iconic view cards + real interactive strip) -->
+    <rect x="266" y="74" width="380" height="94" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+    <!-- Tab 1: 深度简报 -->
+    <rect x="280" y="85" width="110" height="32" rx="7" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+    <rect x="292" y="95" width="9" height="11" rx="1.5" fill="none" stroke="#2563EB" stroke-width="1.3"/>
+    <line x1="294.5" y1="99" x2="298.5" y2="99" stroke="#2563EB" stroke-width="1.1"/>
+    <line x1="294.5" y1="102.5" x2="298.5" y2="102.5" stroke="#2563EB" stroke-width="1.1"/>
+    <text x="307" y="105" class="f mini" style="fill:#1D4ED8">深度简报</text>
+
+    <!-- Tab 2: 通用时刻表 -->
+    <rect x="401" y="85" width="112" height="32" rx="7" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1"/>
+    <rect x="413" y="96" width="10" height="9" rx="1.5" fill="none" stroke="#0D9488" stroke-width="1.3"/>
+    <line x1="413" y1="99" x2="423" y2="99" stroke="#0D9488" stroke-width="1.1"/>
+    <text x="429" y="105" class="f mini" style="fill:#0F766E">通用时刻表</text>
+
+    <!-- Tab 3: 记忆与调度 -->
+    <rect x="524" y="85" width="108" height="32" rx="7" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+    <circle cx="539" cy="101" r="4.5" fill="none" stroke="#475569" stroke-width="1.3"/>
+    <path d="M 539 98.5 L 539 101 L 541 102.5" fill="none" stroke="#475569" stroke-width="1.2" stroke-linecap="round"/>
+    <text x="549" y="105" class="f mini">记忆与调度</text>
+
+    <!-- Real Interactive Capability Strip (replacing grey skeleton bars) -->
+    <rect x="280" y="127" width="352" height="30" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <!-- Item 1: 实时轨迹回放 -->
+    <circle cx="297" cy="142" r="3" fill="#2563EB"/>
+    <text x="305" y="146" class="f tag" style="font-size:10.5px;fill:#334155">实时轨迹回放</text>
+    <line x1="388" y1="134" x2="388" y2="150" stroke="#CBD5E1" stroke-width="1"/>
+    <!-- Item 2: 赞踩与划词 -->
+    <path d="M 405 144 L 408 141 L 411 144" fill="none" stroke="#0D9488" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="417" y="146" class="f tag" style="font-size:10.5px;fill:#334155">赞踩与划词批注</text>
+    <line x1="510" y1="134" x2="510" y2="150" stroke="#CBD5E1" stroke-width="1"/>
+    <!-- Item 3: MD / 长图导出 -->
+    <path d="M 527 138 L 527 145 M 524.5 142.5 L 527 145 L 529.5 142.5" fill="none" stroke="#475569" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="536" y="146" class="f tag" style="font-size:10.5px;fill:#334155">MD / 长图导出</text>
+
+    <!-- Col 3: Copilot Panel -->
+    <rect x="660" y="74" width="240" height="94" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="678" y="96" class="f mini">Copilot 对话协同</text>
+    <rect x="676" y="106" width="156" height="18" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="754" y="119" text-anchor="middle" class="f tag" style="font-size:10px">上下文胶囊 · 拖拽附件</text>
+    <rect x="698" y="132" width="186" height="24" rx="6" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1"/>
+    <text x="791" y="148" text-anchor="middle" class="f mini" style="fill:#B45309">结构化确认提案卡 ✓</text>
+  </g>
+
+  <!-- ==================== IPC BUS RIBBON ==================== -->
+  <rect x="130" y="202" width="728" height="32" rx="16" fill="url(#g-ribbon)" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="330" y="222" text-anchor="middle" class="f mono">Tauri v2 Invoke RPC</text>
+  <line x1="494" y1="208" x2="494" y2="228" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="676" y="222" text-anchor="middle" class="f mono" style="fill:#0D9488">实时事件流 · Progress / Delta</text>
+
+  <!-- Smooth Connectors Tier 1 <-> Bus <-> Tier 2 -->
+  <path d="M 330 182 L 330 200" stroke="#475569" stroke-width="1.8" marker-end="url(#ar-d)"/>
+  <path d="M 330 234 L 330 254" stroke="#475569" stroke-width="1.8" marker-end="url(#ar-d)"/>
+  <path d="M 676 254 L 676 236" stroke="#2563EB" stroke-width="1.8" marker-end="url(#ar-b)"/>
+  <path d="M 676 200 L 676 184" stroke="#2563EB" stroke-width="1.8" marker-end="url(#ar-b)"/>
+
+  <!-- ==================== TIER 2: RUST CORE ENGINES ==================== -->
+  <g filter="url(#soft)">
+    <!-- Engine 1: Intel Agent (Hero Dark Slate Accent) -->
+    <rect x="74" y="256" width="264" height="162" rx="14" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.8"/>
+    <rect x="74" y="256" width="264" height="44" rx="14" fill="url(#g-blue)"/>
+    <rect x="74" y="286" width="264" height="14" fill="url(#g-blue)"/>
+    <!-- Loop Icon -->
+    <circle cx="102" cy="278" r="11" fill="rgba(255,255,255,0.2)"/>
+    <path d="M 97 278 A 5 5 0 1 1 106 281" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round"/>
+    <text x="122" y="283" class="f h2" style="fill:#FFFFFF">情报 Agent 引擎</text>
+
+    <rect x="92" y="316" width="108" height="32" rx="8" fill="#EFF6FF"/>
+    <text x="146" y="336" text-anchor="middle" class="f mini">规划 · 反思闭环</text>
+    <rect x="212" y="316" width="108" height="32" rx="8" fill="#EFF6FF"/>
+    <text x="266" y="336" text-anchor="middle" class="f mini">Map-Reduce 审校</text>
+    <rect x="92" y="362" width="108" height="32" rx="8" fill="#F8FAFC"/>
+    <text x="146" y="382" text-anchor="middle" class="f mini">原文精读 · 防漏</text>
+    <rect x="212" y="362" width="108" height="32" rx="8" fill="#F8FAFC"/>
+    <text x="266" y="382" text-anchor="middle" class="f mini">全链路可中止</text>
+
+    <!-- Engine 2: Watchlist Engine -->
+    <rect x="362" y="256" width="264" height="162" rx="14" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.8"/>
+    <rect x="362" y="256" width="264" height="44" rx="14" fill="url(#g-teal)"/>
+    <rect x="362" y="286" width="264" height="14" fill="url(#g-teal)"/>
+    <!-- Calendar Icon -->
+    <circle cx="390" cy="278" r="11" fill="rgba(255,255,255,0.2)"/>
+    <rect x="385" y="274" width="10" height="9" rx="1.5" fill="none" stroke="#FFFFFF" stroke-width="1.6"/>
+    <text x="410" y="283" class="f h2" style="fill:#FFFFFF">通用时刻表引擎</text>
+
+    <rect x="380" y="316" width="108" height="32" rx="8" fill="#F0FDFA"/>
+    <text x="434" y="336" text-anchor="middle" class="f mini">多格式文档解析</text>
+    <rect x="500" y="316" width="108" height="32" rx="8" fill="#F0FDFA"/>
+    <text x="554" y="336" text-anchor="middle" class="f mini">清单级 RSS 绑定</text>
+    <rect x="380" y="362" width="108" height="32" rx="8" fill="#F8FAFC"/>
+    <text x="434" y="382" text-anchor="middle" class="f mini">后台分批摸底</text>
+    <rect x="500" y="362" width="108" height="32" rx="8" fill="#F8FAFC"/>
+    <text x="554" y="382" text-anchor="middle" class="f mini">跨年周期结转</text>
+
+    <!-- Engine 3: Copilot & Memory -->
+    <rect x="650" y="256" width="264" height="162" rx="14" fill="#FFFFFF" stroke="#1E293B" stroke-width="1.8"/>
+    <rect x="650" y="256" width="264" height="44" rx="14" fill="url(#g-indigo)"/>
+    <rect x="650" y="286" width="264" height="14" fill="url(#g-indigo)"/>
+    <!-- Sparkle Icon -->
+    <circle cx="678" cy="278" r="11" fill="rgba(255,255,255,0.18)"/>
+    <path d="M 678 272 L 680 276 L 684 278 L 680 280 L 678 284 L 676 280 L 672 278 L 676 276 Z" fill="#FFFFFF"/>
+    <text x="698" y="283" class="f h2" style="fill:#FFFFFF">Copilot 与记忆引擎</text>
+
+    <rect x="668" y="316" width="108" height="32" rx="8" fill="#F1F5F9"/>
+    <text x="722" y="336" text-anchor="middle" class="f mini">ReAct 工具循环</text>
+    <rect x="788" y="316" width="108" height="32" rx="8" fill="#F1F5F9"/>
+    <text x="842" y="336" text-anchor="middle" class="f mini">提案卡人机确认</text>
+    <rect x="668" y="362" width="108" height="32" rx="8" fill="#F8FAFC"/>
+    <text x="722" y="382" text-anchor="middle" class="f mini">异步品味提炼</text>
+    <rect x="788" y="362" width="108" height="32" rx="8" fill="#F8FAFC"/>
+    <text x="842" y="382" text-anchor="middle" class="f mini">防茧房偏好隔离</text>
+  </g>
+
+  <!-- Smooth Curved Connectors Tier 2 -> Tier 3 -->
+  <path d="M 206 418 C 206 452, 240 452, 240 480" fill="none" stroke="#64748B" stroke-width="1.6" marker-end="url(#ar-d)"/>
+  <path d="M 494 418 L 494 480" fill="none" stroke="#64748B" stroke-width="1.6" marker-end="url(#ar-d)"/>
+  <path d="M 782 418 C 782 452, 748 452, 748 480" fill="none" stroke="#64748B" stroke-width="1.6" marker-end="url(#ar-d)"/>
+
+  <!-- ==================== TIER 3: INFRASTRUCTURE & DATA ==================== -->
+  <g filter="url(#soft)">
+    <!-- Multi-LLM + Quota Block -->
+    <rect x="74" y="484" width="268" height="154" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3"/>
+    <text x="98" y="514" class="f h2">模型与配额治理</text>
+    <rect x="96" y="530" width="224" height="40" rx="8" fill="#EFF6FF"/>
+    <text x="208" y="555" text-anchor="middle" class="f mini" style="fill:#1D4ED8">多 LLM 优先级自动故障转移</text>
+    <rect x="96" y="582" width="224" height="40" rx="8" fill="#FFFBEB" stroke="#FDE68A" stroke-width="1"/>
+    <text x="208" y="607" text-anchor="middle" class="f mini" style="fill:#B45309">日 / 月 / 单任务 三级配额账本</text>
+
+    <!-- 6-Source Hub -->
+    <rect x="366" y="484" width="320" height="154" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3"/>
+    <text x="390" y="514" class="f h2">6 路异构情报采集层</text>
+    <rect x="388" y="530" width="132" height="40" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="454" y="554" text-anchor="middle" class="f mini">Bright Data 双模式</text>
+    <rect x="532" y="530" width="132" height="40" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="598" y="554" text-anchor="middle" class="f mini">Google News 解包</text>
+    <rect x="388" y="582" width="132" height="40" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="454" y="606" text-anchor="middle" class="f mini">RSS 主题智能筛选</text>
+    <rect x="532" y="582" width="132" height="40" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="598" y="606" text-anchor="middle" class="f mini">arXiv · 知乎全网/站内</text>
+
+    <!-- Local SQLite Database Cylinder Metaphor -->
+    <g transform="translate(712, 488)">
+      <path d="M 0 24 L 0 126 C 0 140 202 140 202 126 L 202 24 Z" fill="#F0FDFA" stroke="#0D9488" stroke-width="1.6"/>
+      <ellipse cx="101" cy="24" rx="101" ry="18" fill="#CCFBF1" stroke="#0D9488" stroke-width="1.6"/>
+      <text x="101" y="74" text-anchor="middle" class="f h2" style="fill:#0F766E">本地 SQLite</text>
+      <text x="101" y="96" text-anchor="middle" class="f tag" style="fill:#115E59">intebuddy.db</text>
+      <text x="101" y="120" text-anchor="middle" class="f tag" style="font-size:10.5px;fill:#0F766E">任务 · 简报 · 轨迹 · 记忆</text>
+    </g>
+  </g>
+
+  <!-- ==================== RIGHT DAEMON & PRIVACY SHIELD ==================== -->
+  <g filter="url(#soft)">
+    <rect x="946" y="34" width="222" height="604" rx="16" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4"/>
+    <!-- Top Shield Emblem -->
+    <path d="M 1057 58 L 1083 68 L 1083 88 C 1083 106 1057 118 1057 118 C 1057 118 1031 106 1031 88 L 1031 68 Z" fill="#1E293B"/>
+    <path d="M 1047 88 L 1054 95 L 1068 81" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="1057" y="144" text-anchor="middle" class="f h1">桌面守护与隐私</text>
+    <text x="1057" y="164" text-anchor="middle" class="f tag">Local-First Daemon</text>
+
+    <!-- 4 Crisp Iconic Pillar Badges -->
+    <rect x="968" y="190" width="178" height="86" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2"/>
+    <circle cx="994" cy="222" r="14" fill="#EFF6FF"/>
+    <path d="M 988 225 A 8 8 0 0 1 1000 225 M 991 228 A 4 4 0 0 1 997 228" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round"/>
+    <text x="1018" y="220" class="f h2">网络优先调度</text>
+    <text x="1018" y="242" class="f tag">联网优先于触发时间</text>
+    <text x="1018" y="260" class="f tag">离线保计划自动补跑</text>
+
+    <rect x="968" y="294" width="178" height="86" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2"/>
+    <circle cx="994" cy="326" r="14" fill="#F1F5F9"/>
+    <circle cx="994" cy="326" r="6" fill="none" stroke="#1E293B" stroke-width="1.8"/>
+    <line x1="994" y1="318" x2="994" y2="324" stroke="#1E293B" stroke-width="1.8" stroke-linecap="round"/>
+    <text x="1018" y="324" class="f h2">自启静默驻留</text>
+    <text x="1018" y="346" class="f tag">开机隐藏托盘运行</text>
+    <text x="1018" y="364" class="f tag">自动清理僵尸记录</text>
+
+    <rect x="968" y="398" width="178" height="86" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2"/>
+    <circle cx="994" cy="430" r="14" fill="#FFFBEB"/>
+    <path d="M 994 422 A 5 5 0 0 1 999 427 L 999 433 L 1001 435 L 987 435 L 989 433 L 989 427 A 5 5 0 0 1 994 422 Z" fill="none" stroke="#B45309" stroke-width="1.6"/>
+    <text x="1018" y="428" class="f h2">原生系统通知</text>
+    <text x="1018" y="450" class="f tag">定时 / 手动 / 截止</text>
+    <text x="1018" y="468" class="f tag">点击直达目标页面</text>
+
+    <rect x="968" y="502" width="178" height="114" rx="12" fill="#1E293B"/>
+    <text x="1057" y="538" text-anchor="middle" class="f h2" style="fill:#FFFFFF">100% 本地隐私</text>
+    <text x="1057" y="564" text-anchor="middle" class="f tag" style="fill:#CBD5E1">零自建云端服务器</text>
+    <text x="1057" y="584" text-anchor="middle" class="f tag" style="fill:#CBD5E1">密钥与画像全留本机</text>
+    <text x="1057" y="604" text-anchor="middle" class="f tag" style="fill:#94A3B8">离线可读历史与记忆</text>
+  </g>
+
+  <!-- Subtle Horizontal Link from Daemon to Core -->
+  <path d="M 946 336 L 917 336" stroke="#475569" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#ar-d)"/>
+</svg>

@@ -1,0 +1,193 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1290 660" width="1290" height="660">
+  <defs>
+    <style>
+      .f { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Segoe UI", sans-serif; }
+      .big { font-size: 15px; font-weight: 700; fill: #0F172A; }
+      .mid { font-size: 13.5px; font-weight: 700; fill: #0F172A; }
+      .sub { font-size: 11.5px; font-weight: 500; fill: #475569; }
+      .pill { font-size: 11.5px; font-weight: 600; fill: #1E293B; }
+      .w-title { font-size: 14px; font-weight: 700; fill: #FFFFFF; }
+      .w-sub { font-size: 11px; font-weight: 500; fill: #DBEAFE; }
+      .amber { font-size: 12px; font-weight: 700; fill: #B45309; }
+      .teal { font-size: 12px; font-weight: 700; fill: #0F766E; }
+    </style>
+    <linearGradient id="funnel-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F1F5F9"/>
+      <stop offset="100%" stop-color="#EFF6FF"/>
+    </linearGradient>
+    <linearGradient id="hero-blue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="hero-dark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <filter id="ds" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <marker id="ma" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="ma-amb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="ma-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0D9488"/>
+    </marker>
+  </defs>
+
+  <!-- Pure White Canvas -->
+  <rect width="1290" height="660" fill="#FFFFFF"/>
+
+  <!-- ==================== TOP ARC: SELF-CORRECTING REFLECTION LOOP ==================== -->
+  <!-- Graceful Arch Loop from Gap Diagnosis back to Search/Funnel -->
+  <path d="M 744 246 C 744 96, 368 96, 368 232" fill="none" stroke="#F59E0B" stroke-width="2.6" stroke-dasharray="7 5" marker-end="url(#ma-amb)"/>
+
+  <!-- Reflection Floating Hub on the Arch -->
+  <g filter="url(#ds)">
+    <rect x="442" y="54" width="232" height="82" rx="41" fill="#FFFBEB" stroke="#F59E0B" stroke-width="2"/>
+    <circle cx="482" cy="95" r="18" fill="#F59E0B"/>
+    <!-- Loop Refresh Icon -->
+    <path d="M 476 93 A 7 7 0 1 1 487 99" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/>
+    <polygon points="487,93 491,100 483,100" fill="#FFFFFF"/>
+    <text x="512" y="90" class="f big" style="fill:#92400E">Round 2 反思补搜</text>
+    <text x="512" y="111" class="f sub" style="fill:#B45309">缺维度 / 社区溯源一手</text>
+  </g>
+  <rect x="678" y="138" width="120" height="24" rx="12" fill="#FFFFFF" stroke="#FDE68A" stroke-width="1"/>
+  <text x="738" y="154" text-anchor="middle" class="f amber">检测到信息缺口</text>
+
+  <!-- ==================== LEFT: CONTEXT & MULTI-SOURCE STREAMS ==================== -->
+  <!-- Context Pills Stack -->
+  <g filter="url(#ds)">
+    <rect x="34" y="190" width="154" height="44" rx="22" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+    <text x="111" y="217" text-anchor="middle" class="f pill">画像与极性偏好</text>
+
+    <rect x="34" y="252" width="154" height="44" rx="22" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+    <text x="111" y="279" text-anchor="middle" class="f pill">近 2 期简报防重</text>
+
+    <rect x="34" y="314" width="154" height="44" rx="22" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.2"/>
+    <text x="111" y="341" text-anchor="middle" class="f pill" style="fill:#92400E">三级配额守门</text>
+
+    <rect x="34" y="376" width="154" height="44" rx="22" fill="#F0FDFA" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="111" y="403" text-anchor="middle" class="f pill" style="fill:#0F766E">RSS 筛选 ≤12 路</text>
+  </g>
+
+  <!-- Converging Bézier Flow Ribbons into Planner -->
+  <path d="M 188 212 C 218 212, 218 292, 240 292" fill="none" stroke="#94A3B8" stroke-width="2"/>
+  <path d="M 188 274 C 214 274, 216 300, 240 300" fill="none" stroke="#94A3B8" stroke-width="2"/>
+  <path d="M 188 336 C 214 336, 216 312, 240 312" fill="none" stroke="#F59E0B" stroke-width="2"/>
+  <path d="M 188 398 C 218 398, 218 320, 240 320" fill="none" stroke="#0D9488" stroke-width="2"/>
+
+  <!-- ==================== STAGE 1: PLANNER HUB ==================== -->
+  <g filter="url(#ds)">
+    <rect x="242" y="240" width="154" height="132" rx="16" fill="url(#hero-blue)"/>
+    <text x="319" y="284" text-anchor="middle" class="f w-title">策略规划</text>
+    <text x="319" y="305" text-anchor="middle" class="f w-sub">Query Planner</text>
+    <line x1="274" y1="320" x2="364" y2="320" stroke="rgba(255,255,255,0.28)" stroke-width="1"/>
+    <text x="319" y="344" text-anchor="middle" class="f w-sub" style="fill:#FFFFFF">多源并行检索</text>
+  </g>
+
+  <!-- ==================== STAGE 2: GEOMETRIC DISTILLATION FUNNEL ==================== -->
+  <!-- Actual Tapered Funnel Polygon: Visually communicates filtering N -> 24 -> 10 -->
+  <g filter="url(#ds)">
+    <polygon points="424,208 614,250 614,362 424,404" fill="url(#funnel-grad)" stroke="#94A3B8" stroke-width="1.6" stroke-linejoin="round"/>
+    <!-- Internal Stage Divider -->
+    <line x1="518" y1="229" x2="518" y2="383" stroke="#CBD5E1" stroke-width="1.4" stroke-dasharray="4 3"/>
+
+    <!-- Left half of funnel -->
+    <text x="470" y="294" text-anchor="middle" class="f mid">去重聚类</text>
+    <text x="470" y="317" text-anchor="middle" class="f sub">30天去重</text>
+    <text x="470" y="336" text-anchor="middle" class="f sub">近重复合并</text>
+
+    <!-- Right half of funnel -->
+    <text x="566" y="294" text-anchor="middle" class="f mid" style="fill:#1D4ED8">均衡抽样</text>
+    <text x="566" y="319" text-anchor="middle" class="f big" style="fill:#2563EB">24 条</text>
+    <text x="566" y="339" text-anchor="middle" class="f sub">多源保底</text>
+  </g>
+  <line x1="396" y1="306" x2="421" y2="306" stroke="#475569" stroke-width="2" marker-end="url(#ma)"/>
+
+  <!-- ==================== STAGE 3: MAP-REDUCE SEMANTIC RERANK ==================== -->
+  <g filter="url(#ds)">
+    <rect x="644" y="246" width="184" height="120" rx="16" fill="#FFFFFF" stroke="#2563EB" stroke-width="2"/>
+    <text x="736" y="276" text-anchor="middle" class="f big" style="fill:#1D4ED8">语义审校与诊断</text>
+    <!-- Mini Map-Reduce visual inside card -->
+    <rect x="662" y="292" width="66" height="26" rx="6" fill="#EFF6FF" stroke="#BFDBFE"/>
+    <text x="695" y="309" text-anchor="middle" class="f sub" style="fill:#1E40AF;font-size:10.5px">批 1 初审</text>
+    <rect x="662" y="324" width="66" height="26" rx="6" fill="#EFF6FF" stroke="#BFDBFE"/>
+    <text x="695" y="341" text-anchor="middle" class="f sub" style="fill:#1E40AF;font-size:10.5px">批 2 初审</text>
+    <path d="M 728 305 L 746 318 M 728 337 L 746 324" stroke="#2563EB" stroke-width="1.5"/>
+    <rect x="748" y="302" width="64" height="38" rx="8" fill="#2563EB"/>
+    <text x="780" y="325" text-anchor="middle" class="f w-title" style="font-size:11.5px">全局终审</text>
+  </g>
+  <line x1="614" y1="306" x2="641" y2="306" stroke="#475569" stroke-width="2" marker-end="url(#ma)"/>
+
+  <!-- ==================== STAGE 4: DEEP READ + SYNTHESIS + SHIELD ==================== -->
+  <!-- Route cleanly from Rerank into Step 1 of vertical stack (精准原文精读) -->
+  <path d="M 828 306 L 856 306 L 856 229 L 892 229" fill="none" stroke="#0D9488" stroke-width="2.2" marker-end="url(#ma-teal)"/>
+  <rect x="832" y="256" width="60" height="22" rx="11" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1"/>
+  <text x="862" y="271" text-anchor="middle" class="f teal" style="font-size:11px">覆盖充分</text>
+
+  <!-- Vertical Mini-Stack: Deep Read -> Synthesis -> Code Reconcile -->
+  <g filter="url(#ds)">
+    <rect x="896" y="198" width="174" height="62" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
+    <text x="983" y="225" text-anchor="middle" class="f mid">精准原文精读</text>
+    <text x="983" y="246" text-anchor="middle" class="f sub">≤5 篇 · 原站解包</text>
+
+    <rect x="896" y="276" width="174" height="62" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
+    <text x="983" y="303" text-anchor="middle" class="f mid" style="fill:#1D4ED8">分批深度撰稿</text>
+    <text x="983" y="324" text-anchor="middle" class="f sub">Map-Reduce 总编汇总</text>
+
+    <rect x="896" y="354" width="174" height="62" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="1.6"/>
+    <text x="983" y="381" text-anchor="middle" class="f mid" style="fill:#0F766E">100% 防漏校对</text>
+    <text x="983" y="402" text-anchor="middle" class="f sub">代码级去幻觉 ID</text>
+  </g>
+  <line x1="983" y1="260" x2="983" y2="273" stroke="#475569" stroke-width="1.6" marker-end="url(#ma)"/>
+  <line x1="983" y1="338" x2="983" y2="351" stroke="#0D9488" stroke-width="1.6" marker-end="url(#ma-teal)"/>
+
+  <!-- ==================== STAGE 5: FINISHED BRIEF DOCUMENT SILHOUETTE ==================== -->
+  <!-- Route cleanly from 100% 防漏校对 into Brief Sheet -->
+  <path d="M 1070 385 L 1090 385 L 1090 306 L 1106 306" fill="none" stroke="#0D9488" stroke-width="2.2" marker-end="url(#ma-teal)"/>
+
+  <g filter="url(#ds)" transform="translate(1110, 212)">
+    <!-- Document Sheet with Folded Corner -->
+    <path d="M 12 0 L 114 0 L 148 34 L 148 178 Q 148 190 136 190 L 12 190 Q 0 190 0 178 L 0 12 Q 0 0 12 0 Z" fill="#FFFFFF" stroke="#0D9488" stroke-width="2"/>
+    <path d="M 114 0 L 114 26 Q 114 34 122 34 L 148 34 Z" fill="#CCFBF1" stroke="#0D9488" stroke-width="1.4"/>
+    <text x="74" y="64" text-anchor="middle" class="f big" style="fill:#0F766E">深度简报</text>
+    <!-- Stylized content lines -->
+    <rect x="20" y="82" width="108" height="10" rx="5" fill="#1E293B"/>
+    <rect x="20" y="102" width="92" height="7" rx="3.5" fill="#CBD5E1"/>
+    <rect x="20" y="116" width="104" height="7" rx="3.5" fill="#E2E8F0"/>
+    <rect x="20" y="130" width="80" height="7" rx="3.5" fill="#E2E8F0"/>
+    <!-- Bottom Tag -->
+    <rect x="20" y="152" width="108" height="24" rx="12" fill="#0D9488"/>
+    <text x="74" y="168" text-anchor="middle" class="f w-sub" style="fill:#FFFFFF;font-weight:700">落库 + 弹窗触达</text>
+  </g>
+
+  <!-- ==================== BOTTOM SLEEK GUARDRAIL TIMELINE ==================== -->
+  <g filter="url(#ds)">
+    <rect x="34" y="514" width="1222" height="104" rx="16" fill="url(#hero-dark)"/>
+    <!-- Progress Track Line -->
+    <line x1="90" y1="546" x2="1200" y2="546" stroke="#334155" stroke-width="3" stroke-linecap="round"/>
+    <line x1="90" y1="546" x2="840" y2="546" stroke="#38BDF8" stroke-width="3" stroke-linecap="round"/>
+    <!-- Step Nodes on Track -->
+    <circle cx="150" cy="546" r="6" fill="#38BDF8"/>
+    <circle cx="360" cy="546" r="6" fill="#38BDF8"/>
+    <circle cx="580" cy="546" r="6" fill="#38BDF8"/>
+    <circle cx="840" cy="546" r="7" fill="#FFFFFF" stroke="#38BDF8" stroke-width="3"/>
+    <circle cx="1080" cy="546" r="6" fill="#475569"/>
+
+    <text x="90" y="588" class="f w-title">全链路可观测轨迹 · run://progress</text>
+    <text x="358" y="588" class="f w-sub" style="fill:#94A3B8">实时展示每路查询、审校与精读耗时，落库 trace_json 支持回放</text>
+
+    <!-- Stop Pill Button Emblem -->
+    <rect x="1004" y="566" width="214" height="34" rx="17" fill="#EF4444" fill-opacity="0.16" stroke="#F87171" stroke-width="1.2"/>
+    <rect x="1024" y="577" width="12" height="12" rx="2.5" fill="#F87171"/>
+    <text x="1046" y="588" class="f w-title" style="font-size:12.5px;fill:#FCA5A5">tokio::select! 随时中止</text>
+  </g>
+
+  <!-- Subtle vertical dashed taps from pipeline down to observability bar -->
+  <line x1="319" y1="372" x2="319" y2="514" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <line x1="736" y1="366" x2="736" y2="514" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <line x1="983" y1="416" x2="983" y2="514" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="4 4"/>
+</svg>
