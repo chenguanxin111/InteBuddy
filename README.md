@@ -20,7 +20,8 @@ InteBuddy 是一款面向研究生、开发者、研究者与信息高频追踪�
 
 ## 一、系统架构与设计
 
-> 完整 Mermaid 源码与矢量原图集见：[docs/figures/ARCHITECTURE.md](docs/figures/ARCHITECTURE.md)（含 SVG / 300 DPI PNG）。
+> 完整技术架构与核心机制说明见：[docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md)  
+> 全部 Mermaid 架构与流程图集见：[docs/figures/ARCHITECTURE.md](docs/figures/ARCHITECTURE.md)（同目录附 SVG / 300 DPI PNG 矢量与高清原图）。
 
 ### 1. 总体分层架构
 
@@ -98,7 +99,9 @@ AIwork/
 │   │   └── db.rs / runner.rs / scheduler.rs / autostart.rs / tray.rs ...
 │   ├── Cargo.toml / Cargo.lock
 │   └── tauri.conf.json
-├── docs/figures/               # 系统与核心架构图（Mermaid 文档 + SVG / PNG 原图）
+├── docs/
+│   ├── TECHNICAL_DESIGN.md     # 系统技术架构与核心机制文档
+│   └── figures/                # 架构图集（Mermaid 文档 + SVG / PNG 原图）
 ├── scripts/                    # 独立信源连通性验证脚本
 ├── .env.example                # 环境变量配置示例（无真实密钥）
 └── package.json
